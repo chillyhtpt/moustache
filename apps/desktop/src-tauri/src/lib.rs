@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use core_audio::OnDemandAudioEngine;
 use core_context::ContextDatabase;
-use core_platform::os::HostBackend;
+use core_platform::os::{HostBackend, create_host_backend};
 use core_platform::{HudState, NativeHud, WaveformMeter};
 use core_voice::{FileModelManager, LocalParakeetStt, LocalWhisperTurboStt};
 use tauri::Manager;
@@ -44,7 +44,7 @@ impl AppRuntime {
         let parakeet = LocalParakeetStt::new(Arc::clone(&models));
         let whisper_turbo = LocalWhisperTurboStt::new(Arc::clone(&models));
 
-        let platform = HostBackend;
+        let platform = create_host_backend();
         let _ = platform.set_position(settings.hud);
 
         Ok(Self {
@@ -54,7 +54,7 @@ impl AppRuntime {
             parakeet,
             whisper_turbo,
             platform,
-            hook_guard: Mutex::new(HostBackend),
+            hook_guard: Mutex::new(create_host_backend()),
             meter: WaveformMeter::new(),
             settings: Mutex::new(settings),
             hud_state: Mutex::new(HudState::Idle),
@@ -80,15 +80,37 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(runtime)
         .manage(Arc::clone(&orchestrator))
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            if has_configured_updater_pubkey(app.config()) {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             builder.mount_events(app);
             orchestrator.bind_app(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error running Moustache");
+}
+
+fn has_configured_updater_pubkey(config: &tauri::Config) -> bool {
+    let Some(pubkey) = config
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+    else {
+        return false;
+    };
+    let trimmed = pubkey.trim();
+    !trimmed.is_empty()
+        && trimmed.len() >= 16
+        && !trimmed.contains("PLACEHOLDER")
+        && !trimmed.contains("YOUR_")
+        && !trimmed.starts_with("REPLACE")
+        && !trimmed.chars().any(char::is_whitespace)
 }

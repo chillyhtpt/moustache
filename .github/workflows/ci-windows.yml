@@ -57,7 +57,7 @@ jobs:
 
       - name: Build Unsigned Per-User NSIS Test Installer
         working-directory: apps/desktop
-        run: pnpm tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+        run: pnpm tauri build --bundles nsis --config src-tauri/tauri.ci.conf.json
 
       - name: Verify Non-UIAccess Per-User PE Manifest
         shell: pwsh

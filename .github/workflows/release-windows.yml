@@ -72,7 +72,7 @@ jobs:
           pnpm install --no-frozen-lockfile
           pnpm typecheck && pnpm build
           if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY)) {
-            pnpm tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+            pnpm tauri build --bundles nsis --config src-tauri/tauri.ci.conf.json
           } else {
             pnpm tauri build --bundles nsis
           }

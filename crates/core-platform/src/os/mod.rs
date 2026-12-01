@@ -12,3 +12,9 @@ pub use macos_stub::MacOsStubBackend as HostBackend;
 pub mod linux_stub;
 #[cfg(target_os = "linux")]
 pub use linux_stub::LinuxStubBackend as HostBackend;
+
+/// Constructs the active OS backend cleanly across unit-struct stubs and stateful desktop backends.
+#[allow(clippy::default_constructed_unit_structs)]
+pub fn create_host_backend() -> HostBackend {
+    HostBackend::default()
+}
