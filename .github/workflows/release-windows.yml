@@ -41,9 +41,10 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile "sherpa.tar.bz2"
           tar -xjf sherpa.tar.bz2
           New-Item -ItemType Directory -Force -Path "apps/desktop/src-tauri/resources/bin" | Out-Null
-          Copy-Item "sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts/bin/*.dll" "apps/desktop/src-tauri/resources/bin/"
+          Copy-Item "sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts/lib/*.dll" "apps/desktop/src-tauri/resources/bin/"
           if (-not (Test-Path "apps/desktop/src-tauri/resources/bin/sherpa-onnx-c-api.dll")) { throw "Missing sherpa-onnx-c-api.dll" }
           if (-not (Test-Path "apps/desktop/src-tauri/resources/bin/onnxruntime.dll")) { throw "Missing onnxruntime.dll" }
+          if (-not (Test-Path "apps/desktop/src-tauri/resources/bin/onnxruntime_providers_shared.dll")) { throw "Missing onnxruntime_providers_shared.dll" }
           Remove-Item -Recurse -Force "sherpa.tar.bz2", "sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts"
 
       - name: Run Clippy & Tests (Windows MSVC)
@@ -83,12 +84,17 @@ jobs:
           ./scripts/windows/verify-per-user.ps1 -ExePath $exe.FullName
 
       - name: Optional SignPath OSS Code Signing Hook
-        if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        if: vars.SIGNPATH_PROJECT_SLUG != ''
         shell: pwsh
-        run: |
-          Write-Host "SignPath CI hook ready for project $($env:SIGNPATH_PROJECT_SLUG) (configure signpath/github-action-submit-signing-request when enrolled)."
         env:
           SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if (-not [string]::IsNullOrEmpty($env:SIGNPATH_API_TOKEN)) {
+            Write-Host "SignPath CI hook ready for project $($env:SIGNPATH_PROJECT_SLUG) (configure signpath/github-action-submit-signing-request when enrolled)."
+          } else {
+            Write-Host "Skipping SignPath submission because SIGNPATH_API_TOKEN secret is not configured."
+          }
 
       - name: Collect Artifacts & Generate SHA256SUMS.txt
         shell: pwsh
