@@ -422,7 +422,7 @@ pub fn resolve_shared_onnxruntime_path() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-fn open_library_isolated(path: &Path) -> Result<Library, VoiceError> {
+pub(crate) fn open_library_isolated(path: &Path) -> Result<Library, VoiceError> {
     #[cfg(target_os = "windows")]
     {
         use libloading::os::windows::{
@@ -780,7 +780,7 @@ impl SherpaOfflineRecognizer {
     }
 }
 
-fn cstr(path: &Path) -> Result<CString, VoiceError> {
+pub(crate) fn cstr(path: &Path) -> Result<CString, VoiceError> {
     let s = path
         .to_str()
         .ok_or_else(|| VoiceError::Inference(format!("non-UTF8 path: {}", path.display())))?;

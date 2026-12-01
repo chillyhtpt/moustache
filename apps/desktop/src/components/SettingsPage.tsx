@@ -12,6 +12,7 @@ import { formatBytes, formatError } from "../lib/format";
 import {
   CORE_VOICE_PACK,
   EXTRA_LANGUAGES_PACK,
+  MEETING_PACK,
   LANGUAGES,
   LOCAL_AI_TIERS,
   TRIGGER_KEYS,
@@ -452,6 +453,34 @@ function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
         description="Adds 99+ languages, including Chinese, Japanese and Arabic."
         ids={EXTRA_LANGUAGES_PACK}
       />
+      <PackCard
+        title="Meeting Notes Pack"
+        badge="Optional"
+        description="Tells voices apart in meetings and recognises people you named before. Loaded only during and right after a meeting."
+        ids={MEETING_PACK}
+      />
+      <div className="card">
+        <SettingRow
+          title="Offer notes when a call starts"
+          sub="Moustache checks which app uses your microphone (Teams, Zoom, Meet, Slack, Discord, Webex). It never listens until you click Take notes."
+        >
+          <Toggle
+            on={settings.meetingDetection}
+            onChange={(v) => saveSettings({ meetingDetection: v })}
+            label="Offer notes when a call starts"
+          />
+        </SettingRow>
+        <SettingRow
+          title="Remove call audio from my microphone"
+          sub="Echo cancellation for online calls, so the other people are not also written down as you."
+        >
+          <Toggle
+            on={settings.meetingEchoCancellation}
+            onChange={(v) => saveSettings({ meetingEchoCancellation: v })}
+            label="Echo cancellation"
+          />
+        </SettingRow>
+      </div>
       <div className="card">
         <label className="label" htmlFor="lang">
           Language you speak

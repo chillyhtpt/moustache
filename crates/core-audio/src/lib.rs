@@ -4,15 +4,26 @@
 //! The SPSC `ringbuf`, `rubato` SIMD resampler, cached device endpoint, and
 //! worker thread remain warm so stream activation completes within ~15–40 ms.
 
+#[cfg(feature = "phase3-meetings")]
+pub mod aec;
 pub mod capture;
 pub mod config;
 pub mod loopback;
+#[cfg(feature = "phase3-meetings")]
+pub mod meeting;
 pub mod resampler;
 pub mod ring;
 
+#[cfg(feature = "phase3-meetings")]
+pub use aec::SonoraAec;
 pub use capture::{CaptureEngine, CaptureHandle, OnDemandAudioEngine};
 pub use config::{AudioDeviceInfo, TARGET_SAMPLE_RATE, VAD_FRAME_SAMPLES};
-pub use loopback::{AecProcessor, DualStreamFrame, LoopbackCapture};
+pub use loopback::AecProcessor;
+#[cfg(feature = "phase3-meetings")]
+pub use meeting::{
+    MeetingCaptureConfig, MeetingCaptureHandle, MeetingCaptureMode, MeetingFrame,
+    start_meeting_capture,
+};
 pub use resampler::StreamingResampler;
 pub use ring::{PreallocatedAudioRing, RingConsumer, RingProducer};
 

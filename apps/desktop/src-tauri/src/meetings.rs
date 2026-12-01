@@ -1,0 +1,1142 @@
+//! Phase 3 bot-less meetings: capture -> live transcript with speakers ->
+//! post-call diarization refinement (Pyannote + CAM++ + VBx) -> hybrid notes.
+//!
+//! Audio flow while a meeting runs:
+//! `core_audio::start_meeting_capture` (mic + process loopback + AEC3, 10 ms frames)
+//! -> bounded channel -> worker thread (raw PCM files, VAD segmenters per stream)
+//! -> async job queue (Parakeet STT, CAM++ voiceprint, speaker match, SQLite, UI event).
+//!
+//! Nothing records while no meeting is active. Temporary audio lives in
+//! `<data>/meetings/<id>/` and is deleted after refinement.
+
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use core_audio::{
+    MeetingCaptureConfig, MeetingCaptureHandle, MeetingCaptureMode, MeetingFrame,
+    start_meeting_capture,
+};
+use core_context::{
+    MeetingDetail, MeetingMode, MeetingSegment, MeetingSpeaker, MeetingStatus, clean_fillers,
+    format_transcript, rank_hotwords,
+};
+use core_platform::{DetectedCall, probe_active_call};
+use core_voice::{
+    DiarizationTurn, DiarizeOptions, LlmPreset, LlmProvider, LocalLlmProvider, MeetingModels,
+    ModelId, OpenAiCompatProvider, SileroVadSession, SpeakerMatcher, SttRequest, VadDetector,
+    cosine_similarity, keyring_account_name, read_api_key, supports_parakeet_language,
+};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tauri::{AppHandle, Manager};
+use tauri_specta::Event;
+
+use crate::AppRuntime;
+use crate::meeting_notes::generate_notes;
+use crate::meeting_segmenter::{FRAME, Segmenter, SpeechSegment, energy_is_speech};
+
+/// Same speaker within one meeting when the voiceprints are this similar.
+const SESSION_MATCH: f32 = 0.6;
+/// Post-call refinement is skipped for very long recordings (RAM bound).
+const MAX_REFINE_SECONDS: usize = 3 * 3600;
+/// Frames buffered between the audio thread and the worker (30 s).
+const FRAME_QUEUE: usize = 3_000;
+const DETECT_INTERVAL: Duration = Duration::from_secs(4);
+pub const CALL_PROMPT_LABEL: &str = "call-prompt";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveMeetingInfo {
+    #[specta(type = f64)]
+    pub id: i64,
+    pub mode: MeetingMode,
+    #[specta(type = f64)]
+    pub started_at: i64,
+    pub source_app: Option<String>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingSegmentEvent {
+    #[specta(type = f64)]
+    pub meeting_id: i64,
+    pub segment: MeetingSegment,
+    pub speaker: MeetingSpeaker,
+}
+
+/// The active meeting changed (`None` = no meeting is recording).
+#[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct MeetingStateEvent(pub Option<ActiveMeetingInfo>);
+
+/// A stored meeting changed (status, speakers, notes).
+#[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct MeetingUpdatedEvent(#[specta(type = f64)] pub i64);
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct CallDetectedEvent(pub DetectedCall);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Mic,
+    Remote,
+}
+
+enum Job {
+    Segment(Stream, SpeechSegment),
+    End(tokio::sync::oneshot::Sender<()>),
+}
+
+struct ActiveMeeting {
+    info: ActiveMeetingInfo,
+    capture: MeetingCaptureHandle,
+    worker: std::thread::JoinHandle<()>,
+    jobs: tokio::sync::mpsc::UnboundedSender<Job>,
+    auto_stop: bool,
+}
+
+#[derive(Default)]
+struct DetectorState {
+    prompted_for: Option<String>,
+    misses: u32,
+}
+
+pub struct MeetingEngine {
+    runtime: Arc<AppRuntime>,
+    models: Arc<MeetingModels>,
+    app: Mutex<Option<AppHandle>>,
+    active: tokio::sync::Mutex<Option<ActiveMeeting>>,
+    detector: Mutex<DetectorState>,
+}
+
+fn temp_dir(runtime: &AppRuntime, id: i64) -> PathBuf {
+    runtime.data_root.join("meetings").join(id.to_string())
+}
+
+fn write_pcm(out: &mut BufWriter<File>, samples: &[f32]) {
+    let bytes: Vec<u8> = samples
+        .iter()
+        .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32_767.0) as i16).to_le_bytes())
+        .collect();
+    let _ = out.write_all(&bytes);
+}
+
+fn read_pcm(path: &Path) -> Vec<f32> {
+    let mut bytes = Vec::new();
+    if File::open(path)
+        .and_then(|mut f| f.read_to_end(&mut bytes))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32_768.0)
+        .collect()
+}
+
+/// One stream: 10 ms frames in, VAD decisions per 512 samples, segments out.
+struct StreamSplitter {
+    stream: Stream,
+    pending: Vec<f32>,
+    vad: Option<SileroVadSession>,
+    segmenter: Segmenter,
+    pcm: Option<BufWriter<File>>,
+}
+
+impl StreamSplitter {
+    fn new(stream: Stream, vad_model: Option<&Path>, pcm_path: &Path) -> Self {
+        Self {
+            stream,
+            pending: Vec::with_capacity(FRAME * 2),
+            vad: vad_model.and_then(|p| SileroVadSession::load(p, 0.4).ok()),
+            segmenter: Segmenter::new(),
+            pcm: File::create(pcm_path).ok().map(BufWriter::new),
+        }
+    }
+
+    fn push(&mut self, samples: &[f32], jobs: &tokio::sync::mpsc::UnboundedSender<Job>) {
+        if let Some(out) = self.pcm.as_mut() {
+            write_pcm(out, samples);
+        }
+        self.pending.extend_from_slice(samples);
+        while self.pending.len() >= FRAME {
+            let frame: Vec<f32> = self.pending.drain(..FRAME).collect();
+            let speech = match self.vad.as_mut() {
+                Some(vad) => {
+                    let s = vad
+                        .process_512_samples(&frame)
+                        .map(|d| d.is_speech)
+                        .unwrap_or_else(|_| energy_is_speech(&frame));
+                    // The segmenter keeps its own audio; drop sherpa's copy.
+                    let _ = vad.drain_speech();
+                    s
+                }
+                None => energy_is_speech(&frame),
+            };
+            if let Some(seg) = self.segmenter.push(&frame, speech) {
+                let _ = jobs.send(Job::Segment(self.stream, seg));
+            }
+        }
+    }
+
+    fn finish(&mut self, jobs: &tokio::sync::mpsc::UnboundedSender<Job>) {
+        if let Some(seg) = self.segmenter.flush() {
+            let _ = jobs.send(Job::Segment(self.stream, seg));
+        }
+        if let Some(mut out) = self.pcm.take() {
+            let _ = out.flush();
+        }
+    }
+}
+
+/// Speakers of the running meeting with their voiceprint centroids.
+struct SessionSpeakers {
+    you: Option<MeetingSpeaker>,
+    others: Vec<(MeetingSpeaker, Vec<f32>, u32)>,
+    fallback: Option<MeetingSpeaker>,
+    last_remote: Option<usize>,
+    next_number: u32,
+}
+
+impl SessionSpeakers {
+    fn speaker_by_profile(&self, profile_id: i64) -> Option<usize> {
+        self.others
+            .iter()
+            .position(|(s, _, _)| s.profile_id == Some(profile_id))
+    }
+}
+
+fn normalize(v: &mut [f32]) {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > f32::EPSILON {
+        v.iter_mut().for_each(|x| *x /= n);
+    }
+}
+
+impl MeetingEngine {
+    pub fn new(runtime: Arc<AppRuntime>) -> Arc<Self> {
+        let models = Arc::new(MeetingModels::new(Arc::clone(&runtime.models)));
+        if let Ok(n) = runtime.db.recover_interrupted_meetings()
+            && n > 0
+        {
+            tracing::info!("marked {n} interrupted meeting(s) as ready");
+        }
+        let _ = std::fs::remove_dir_all(runtime.data_root.join("meetings"));
+        Arc::new(Self {
+            runtime,
+            models,
+            app: Mutex::new(None),
+            active: tokio::sync::Mutex::new(None),
+            detector: Mutex::new(DetectorState::default()),
+        })
+    }
+
+    pub fn bind_app(self: &Arc<Self>, app: AppHandle) {
+        *self.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn(async move { this.detector_loop().await });
+    }
+
+    fn app(&self) -> Option<AppHandle> {
+        self.app.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn meeting_pack_installed(&self) -> bool {
+        self.models.is_installed()
+    }
+
+    pub async fn active_info(&self) -> Option<ActiveMeetingInfo> {
+        self.active.lock().await.as_ref().map(|a| a.info.clone())
+    }
+
+    fn emit_state(&self, info: Option<ActiveMeetingInfo>) {
+        if let Some(app) = self.app() {
+            let _ = MeetingStateEvent(info).emit(&app);
+        }
+    }
+
+    fn emit_updated(&self, id: i64) {
+        if let Some(app) = self.app() {
+            let _ = MeetingUpdatedEvent(id).emit(&app);
+        }
+    }
+
+    pub async fn start(
+        self: &Arc<Self>,
+        mode: MeetingMode,
+        source_app: Option<String>,
+        auto_stop: bool,
+    ) -> Result<ActiveMeetingInfo, String> {
+        let mut guard = self.active.lock().await;
+        if let Some(active) = guard.as_ref() {
+            return Ok(active.info.clone());
+        }
+        if self
+            .runtime
+            .models
+            .installed_primary_file(ModelId::ParakeetTdtV3Int8)
+            .is_none()
+        {
+            return Err("Install the Core Voice Pack first (Settings > Voice & AI Models).".into());
+        }
+        if mode == MeetingMode::InPerson && !self.models.is_installed() {
+            return Err(
+                "In-person meetings need the Meeting Notes Pack to tell voices apart. Download it in Settings > Voice & AI Models."
+                    .into(),
+            );
+        }
+        let settings = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let title = match (&source_app, mode) {
+            (Some(app), _) => format!("{app} call"),
+            (None, MeetingMode::OnlineCall) => "Online call".to_owned(),
+            (None, MeetingMode::InPerson) => "In-person meeting".to_owned(),
+        };
+        let db = &self.runtime.db;
+        let id = db
+            .create_meeting(&title, mode, source_app.as_deref())
+            .map_err(|e| e.to_string())?;
+        let you = if mode == MeetingMode::OnlineCall {
+            let sid = db
+                .add_meeting_speaker(id, "You", true, None, None)
+                .map_err(|e| e.to_string())?;
+            Some(MeetingSpeaker {
+                id: sid,
+                label: "You".into(),
+                profile_id: None,
+                is_self: true,
+            })
+        } else {
+            None
+        };
+
+        let dir = temp_dir(&self.runtime, id);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let vad_model = self
+            .runtime
+            .models
+            .model_dir(ModelId::SileroVadV6)
+            .join("silero_vad.onnx");
+        let vad_model = vad_model.exists().then_some(vad_model);
+
+        let (jobs_tx, jobs_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel::<MeetingFrame>(FRAME_QUEUE);
+        let worker = {
+            let jobs = jobs_tx.clone();
+            let dir = dir.clone();
+            std::thread::Builder::new()
+                .name("moustache-meeting-split".into())
+                .spawn(move || split_worker(mode, frames_rx, &jobs, vad_model.as_deref(), &dir))
+                .map_err(|e| e.to_string())?
+        };
+
+        let dropped = Arc::new(AtomicU64::new(0));
+        let on_frame = {
+            let dropped = Arc::clone(&dropped);
+            let tx: SyncSender<MeetingFrame> = frames_tx;
+            Box::new(move |frame: MeetingFrame| {
+                if let Err(TrySendError::Full(_)) = tx.try_send(frame) {
+                    let n = dropped.fetch_add(1, Ordering::Relaxed);
+                    if n.is_multiple_of(500) {
+                        tracing::warn!("meeting worker is behind; dropped {} frames", n + 1);
+                    }
+                }
+            })
+        };
+        let capture = start_meeting_capture(
+            MeetingCaptureConfig {
+                mode: match mode {
+                    MeetingMode::OnlineCall => MeetingCaptureMode::OnlineCall,
+                    MeetingMode::InPerson => MeetingCaptureMode::InPerson,
+                },
+                mic_device_id: settings.selected_input_device.clone(),
+                echo_cancellation: settings.meeting_echo_cancellation,
+            },
+            Arc::clone(&self.runtime.meter),
+            on_frame,
+        );
+        let capture = match capture {
+            Ok(c) => c,
+            Err(err) => {
+                drop(jobs_tx);
+                let _ = worker.join();
+                let _ = db.delete_meeting(id);
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(format!("Could not start recording: {err}"));
+            }
+        };
+
+        let info = ActiveMeetingInfo {
+            id,
+            mode,
+            started_at: chrono::Utc::now().timestamp(),
+            source_app,
+            title,
+        };
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            this.job_loop(id, mode, you, jobs_rx).await;
+        });
+        *guard = Some(ActiveMeeting {
+            info: info.clone(),
+            capture,
+            worker,
+            jobs: jobs_tx,
+            auto_stop,
+        });
+        drop(guard);
+        self.close_call_prompt();
+        self.emit_state(Some(info.clone()));
+        Ok(info)
+    }
+
+    pub async fn stop(self: &Arc<Self>) -> Result<Option<i64>, String> {
+        let Some(active) = self.active.lock().await.take() else {
+            return Ok(None);
+        };
+        let id = active.info.id;
+        self.emit_state(None);
+        let ActiveMeeting {
+            capture,
+            worker,
+            jobs,
+            ..
+        } = active;
+        // Stopping the capture drops the frame sender; the worker then flushes.
+        let _ = tokio::task::spawn_blocking(move || {
+            capture.stop();
+            let _ = worker.join();
+        })
+        .await;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let _ = jobs.send(Job::End(done_tx));
+        drop(jobs);
+        let _ = tokio::time::timeout(Duration::from_secs(600), done_rx).await;
+
+        let _ = self
+            .runtime
+            .db
+            .set_meeting_status(id, MeetingStatus::Refining);
+        self.emit_updated(id);
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            this.finish_meeting(id).await;
+        });
+        Ok(Some(id))
+    }
+
+    async fn job_loop(
+        self: Arc<Self>,
+        id: i64,
+        mode: MeetingMode,
+        you: Option<MeetingSpeaker>,
+        mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>,
+    ) {
+        let mut speakers = SessionSpeakers {
+            you,
+            others: Vec::new(),
+            fallback: None,
+            last_remote: None,
+            next_number: 1,
+        };
+        let enrolled = self.runtime.db.speaker_voiceprints().unwrap_or_default();
+        let enrolled: Vec<(i64, String, Vec<f32>)> = enrolled;
+        while let Some(job) = jobs.recv().await {
+            match job {
+                Job::Segment(stream, seg) => {
+                    self.handle_segment(id, mode, stream, seg, &mut speakers, &enrolled)
+                        .await;
+                }
+                Job::End(done) => {
+                    for (speaker, centroid, _) in &speakers.others {
+                        let _ = self
+                            .runtime
+                            .db
+                            .set_meeting_speaker_embedding(speaker.id, centroid);
+                    }
+                    let _ = done.send(());
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn handle_segment(
+        &self,
+        id: i64,
+        mode: MeetingMode,
+        stream: Stream,
+        seg: SpeechSegment,
+        speakers: &mut SessionSpeakers,
+        enrolled: &[(i64, String, Vec<f32>)],
+    ) {
+        let settings = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dict = self.runtime.db.list_dictionary().unwrap_or_default();
+        let req = SttRequest {
+            language_hint: settings.language_hint.clone(),
+            hotwords: rank_hotwords(&dict, &[]),
+        };
+        let stt = if supports_parakeet_language(req.language_hint.as_deref()) {
+            self.runtime
+                .parakeet
+                .transcribe_16khz_with_diagnostics(&seg.samples, &req)
+                .await
+        } else {
+            self.runtime
+                .whisper_turbo
+                .transcribe_16khz_with_diagnostics(&seg.samples, &req)
+                .await
+        };
+        let text = match stt {
+            Ok((t, _)) => clean_fillers(&t.text),
+            Err(err) => {
+                tracing::warn!("meeting STT failed: {err}");
+                return;
+            }
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+
+        let speaker = if mode == MeetingMode::OnlineCall && stream == Stream::Mic {
+            speakers.you.clone()
+        } else {
+            self.resolve_remote_speaker(id, &seg.samples, speakers, enrolled)
+                .await
+        };
+        let Some(speaker) = speaker else { return };
+        match self.runtime.db.insert_meeting_segment(
+            id,
+            Some(speaker.id),
+            seg.start_ms,
+            seg.end_ms,
+            &text,
+        ) {
+            Ok(segment) => {
+                if let Some(app) = self.app() {
+                    let _ = MeetingSegmentEvent {
+                        meeting_id: id,
+                        segment,
+                        speaker,
+                    }
+                    .emit(&app);
+                }
+            }
+            Err(err) => tracing::warn!("could not store meeting segment: {err}"),
+        }
+    }
+
+    fn new_speaker(
+        &self,
+        id: i64,
+        label: String,
+        profile_id: Option<i64>,
+        embedding: Option<&[f32]>,
+    ) -> Option<MeetingSpeaker> {
+        let sid = self
+            .runtime
+            .db
+            .add_meeting_speaker(id, &label, false, profile_id, embedding)
+            .ok()?;
+        Some(MeetingSpeaker {
+            id: sid,
+            label,
+            profile_id,
+            is_self: false,
+        })
+    }
+
+    async fn resolve_remote_speaker(
+        &self,
+        id: i64,
+        samples: &[f32],
+        speakers: &mut SessionSpeakers,
+        enrolled: &[(i64, String, Vec<f32>)],
+    ) -> Option<MeetingSpeaker> {
+        let embedding = if self.models.is_installed() {
+            self.models.embed(samples.to_vec()).await.ok().flatten()
+        } else {
+            None
+        };
+        let Some(emb) = embedding else {
+            // Too short for a voiceprint, or no Meeting Notes Pack: keep the last speaker.
+            if let Some(i) = speakers.last_remote {
+                return Some(speakers.others[i].0.clone());
+            }
+            if speakers.fallback.is_none() {
+                let label = if speakers.you.is_some() {
+                    "Others"
+                } else {
+                    "Speaker 1"
+                };
+                speakers.fallback = self.new_speaker(id, label.into(), None, None);
+            }
+            return speakers.fallback.clone();
+        };
+
+        // 1) A speaker already heard in this meeting.
+        let best = speakers
+            .others
+            .iter()
+            .enumerate()
+            .map(|(i, (_, c, _))| (i, cosine_similarity(c, &emb)))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, sim)) = best
+            && sim >= SESSION_MATCH
+        {
+            let (_, centroid, n) = &mut speakers.others[i];
+            let w = *n as f32;
+            for (c, e) in centroid.iter_mut().zip(&emb) {
+                *c = (*c * w + e) / (w + 1.0);
+            }
+            normalize(centroid);
+            *n += 1;
+            speakers.last_remote = Some(i);
+            return Some(speakers.others[i].0.clone());
+        }
+
+        // 2) An enrolled voice from an earlier meeting.
+        let prints: Vec<(i64, Vec<f32>)> =
+            enrolled.iter().map(|(p, _, e)| (*p, e.clone())).collect();
+        let matched = SpeakerMatcher::default().best_match(&prints, &emb);
+        let (label, profile_id) = match matched {
+            Some(m) => match speakers.speaker_by_profile(m.profile_id) {
+                Some(i) => {
+                    speakers.last_remote = Some(i);
+                    return Some(speakers.others[i].0.clone());
+                }
+                None => (
+                    enrolled
+                        .iter()
+                        .find(|(p, _, _)| *p == m.profile_id)
+                        .map(|(_, n, _)| n.clone())
+                        .unwrap_or_default(),
+                    Some(m.profile_id),
+                ),
+            },
+            None => {
+                let n = speakers.next_number;
+                speakers.next_number += 1;
+                (format!("Speaker {n}"), None)
+            }
+        };
+        let speaker = self.new_speaker(id, label, profile_id, Some(&emb))?;
+        speakers.others.push((speaker.clone(), emb, 1));
+        speakers.last_remote = Some(speakers.others.len() - 1);
+        Some(speaker)
+    }
+
+    async fn finish_meeting(self: Arc<Self>, id: i64) {
+        let dir = temp_dir(&self.runtime, id);
+        if self.models.is_installed()
+            && let Err(err) = self.refine_speakers(id, &dir).await
+        {
+            tracing::warn!("speaker refinement skipped: {err}");
+        }
+        self.models.unload().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        self.emit_updated(id);
+        if let Err(err) = self.write_ai_notes(id).await {
+            tracing::warn!("AI meeting notes skipped: {err}");
+        }
+        let _ = self.runtime.db.set_meeting_status(id, MeetingStatus::Ready);
+        self.emit_updated(id);
+    }
+
+    /// Post-call: diarize the whole remote (or shared-mic) recording with
+    /// Pyannote + CAM++ + VBx and move segments to the refined speakers.
+    async fn refine_speakers(&self, id: i64, dir: &Path) -> Result<(), String> {
+        let Some(detail) = self
+            .runtime
+            .db
+            .meeting_detail(id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        let file = match detail.meeting.mode {
+            MeetingMode::OnlineCall => dir.join("remote.pcm"),
+            MeetingMode::InPerson => dir.join("mic.pcm"),
+        };
+        let samples = read_pcm(&file);
+        if samples.len() < 16_000 * 5 {
+            return Ok(());
+        }
+        if samples.len() > 16_000 * MAX_REFINE_SECONDS {
+            return Err("recording is longer than 3 hours".into());
+        }
+        let turns = self
+            .models
+            .diarize(samples.clone(), DiarizeOptions::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        let plan = plan_reassignment(&detail, &turns);
+        if plan.segment_cluster.is_empty() {
+            return Ok(());
+        }
+
+        // Clusters with no live speaker get a new one; its voiceprint comes
+        // from up to 30 s of that cluster's audio.
+        let mut cluster_speaker: std::collections::HashMap<i32, i64> = plan
+            .cluster_to_speaker
+            .iter()
+            .map(|(c, s)| (*c, *s))
+            .collect();
+        let first = detail
+            .speakers
+            .iter()
+            .filter(|s| s.label.starts_with("Speaker "))
+            .count()
+            + 1;
+        for (next, cluster) in (first..).zip(&plan.unmapped_clusters) {
+            let audio = cluster_audio(&samples, &turns, *cluster, 30);
+            let emb = self.models.embed(audio).await.ok().flatten();
+            let sid = self
+                .runtime
+                .db
+                .add_meeting_speaker(id, &format!("Speaker {next}"), false, None, emb.as_deref())
+                .map_err(|e| e.to_string())?;
+            cluster_speaker.insert(*cluster, sid);
+        }
+        let changes: Vec<(i64, i64)> = plan
+            .segment_cluster
+            .iter()
+            .filter_map(|(seg, cluster)| cluster_speaker.get(cluster).map(|s| (*seg, *s)))
+            .collect();
+        self.runtime
+            .db
+            .reassign_segment_speakers(&changes)
+            .map_err(|e| e.to_string())?;
+        // Refresh voiceprints of mapped speakers from the refined clusters.
+        for (cluster, sid) in &plan.cluster_to_speaker {
+            let audio = cluster_audio(&samples, &turns, *cluster, 30);
+            if let Ok(Some(emb)) = self.models.embed(audio).await {
+                let _ = self.runtime.db.set_meeting_speaker_embedding(*sid, &emb);
+            }
+        }
+        self.runtime
+            .db
+            .prune_unused_meeting_speakers(id)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn write_ai_notes(&self, id: i64) -> Result<(), String> {
+        let Some(detail) = self
+            .runtime
+            .db
+            .meeting_detail(id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        let transcript = format_transcript(&detail);
+        if transcript.trim().is_empty() {
+            return Ok(());
+        }
+        let Some(provider) = self.notes_provider().await? else {
+            return Ok(());
+        };
+        let notes = generate_notes(provider.as_ref(), &detail.user_notes, &transcript).await?;
+        self.runtime
+            .db
+            .set_meeting_ai_notes(id, Some(&notes))
+            .map_err(|e| e.to_string())?;
+        self.emit_updated(id);
+        Ok(())
+    }
+
+    /// The active AI provider for notes, or `None` when AI Polish is off.
+    async fn notes_provider(&self) -> Result<Option<Box<dyn LlmProvider>>, String> {
+        let llm = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .llm
+            .clone();
+        Ok(match llm.preset {
+            LlmPreset::Off => None,
+            LlmPreset::Local => {
+                if !self.runtime.local_llm.is_available(llm.local_tier) {
+                    return Err("the Built-In Local AI model is not downloaded".into());
+                }
+                Some(Box::new(LocalLlmProvider::new(
+                    Arc::clone(&self.runtime.local_llm),
+                    llm.local_tier,
+                )))
+            }
+            LlmPreset::OpenRouter => {
+                let key = keyring_account_name(LlmPreset::OpenRouter)
+                    .and_then(read_api_key)
+                    .ok_or("the OpenRouter key is missing")?;
+                Some(Box::new(OpenAiCompatProvider::openrouter(
+                    key,
+                    llm.remote_model(LlmPreset::OpenRouter).to_owned(),
+                )))
+            }
+            LlmPreset::Ollama => Some(Box::new(OpenAiCompatProvider::ollama(
+                llm.ollama_base_url.as_deref(),
+                llm.remote_model(LlmPreset::Ollama).to_owned(),
+            ))),
+        })
+    }
+
+    pub fn meeting_markdown(detail: &MeetingDetail) -> String {
+        let mut out = format!("# {}\n\n", detail.meeting.title);
+        if let Some(app) = &detail.meeting.source_app {
+            out.push_str(&format!("Source: {app}\n\n"));
+        }
+        if !detail.user_notes.trim().is_empty() {
+            out.push_str("## My notes\n\n");
+            out.push_str(detail.user_notes.trim());
+            out.push_str("\n\n");
+        }
+        if let Some(ai) = &detail.ai_notes {
+            out.push_str("## Notes\n\n");
+            out.push_str(ai.trim());
+            out.push_str("\n\n");
+        }
+        out.push_str("## Transcript\n\n");
+        out.push_str(&format_transcript(detail));
+        out
+    }
+
+    /* Call detection */
+
+    async fn detector_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(DETECT_INTERVAL).await;
+            let (enabled, onboarded) = {
+                let s = self
+                    .runtime
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (s.meeting_detection, s.onboarding_completed)
+            };
+            if !enabled || !onboarded {
+                continue;
+            }
+            let found = tokio::task::spawn_blocking(probe_active_call)
+                .await
+                .ok()
+                .flatten();
+            self.on_probe(found).await;
+        }
+    }
+
+    async fn on_probe(self: &Arc<Self>, found: Option<DetectedCall>) {
+        let (active_auto, active) = {
+            let guard = self.active.lock().await;
+            (guard.as_ref().is_some_and(|a| a.auto_stop), guard.is_some())
+        };
+        match found {
+            Some(call) => {
+                let prompt = {
+                    let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
+                    st.misses = 0;
+                    let fresh = st.prompted_for.as_deref() != Some(call.app.as_str());
+                    if fresh {
+                        st.prompted_for = Some(call.app.clone());
+                    }
+                    fresh && !active
+                };
+                if prompt {
+                    if let Some(app) = self.app() {
+                        let _ = CallDetectedEvent(call.clone()).emit(&app);
+                    }
+                    self.show_call_prompt();
+                }
+            }
+            None => {
+                let ended = {
+                    let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
+                    st.misses += 1;
+                    if st.misses >= 3 && st.prompted_for.is_some() {
+                        st.prompted_for = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if ended {
+                    self.close_call_prompt();
+                    if active_auto {
+                        let _ = self.stop().await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Last detected call app, for the prompt window.
+    pub fn detected_app(&self) -> Option<String> {
+        self.detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prompted_for
+            .clone()
+    }
+
+    fn show_call_prompt(&self) {
+        let Some(app) = self.app() else { return };
+        if let Some(w) = app.get_webview_window(CALL_PROMPT_LABEL) {
+            let _ = w.show();
+            return;
+        }
+        let (width, height) = (360.0, 132.0);
+        let mut builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            CALL_PROMPT_LABEL,
+            tauri::WebviewUrl::App("index.html#call-prompt".into()),
+        )
+        .title("Moustache")
+        .inner_size(width, height)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(false);
+        if let Ok(Some(monitor)) = app.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let size = monitor.size().to_logical::<f64>(scale);
+            builder = builder.position(size.width - width - 24.0, size.height - height - 72.0);
+        }
+        if let Err(err) = builder.build() {
+            tracing::warn!("call prompt window failed: {err}");
+        }
+    }
+
+    pub fn close_call_prompt(&self) {
+        if let Some(w) = self
+            .app()
+            .and_then(|app| app.get_webview_window(CALL_PROMPT_LABEL))
+        {
+            let _ = w.close();
+        }
+    }
+}
+
+fn split_worker(
+    mode: MeetingMode,
+    frames: Receiver<MeetingFrame>,
+    jobs: &tokio::sync::mpsc::UnboundedSender<Job>,
+    vad_model: Option<&Path>,
+    dir: &Path,
+) {
+    let mut mic = StreamSplitter::new(Stream::Mic, vad_model, &dir.join("mic.pcm"));
+    let mut remote = (mode == MeetingMode::OnlineCall)
+        .then(|| StreamSplitter::new(Stream::Remote, vad_model, &dir.join("remote.pcm")));
+    while let Ok(frame) = frames.recv() {
+        mic.push(&frame.mic, jobs);
+        if let Some(r) = remote.as_mut() {
+            r.push(&frame.loopback, jobs);
+        }
+    }
+    mic.finish(jobs);
+    if let Some(r) = remote.as_mut() {
+        r.finish(jobs);
+    }
+}
+
+/// Up to `max_s` seconds of audio from one diarization cluster.
+fn cluster_audio(
+    samples: &[f32],
+    turns: &[DiarizationTurn],
+    cluster: i32,
+    max_s: usize,
+) -> Vec<f32> {
+    let mut out = Vec::new();
+    for t in turns.iter().filter(|t| t.speaker == cluster) {
+        let a = ((t.start_s.max(0.0) * 16_000.0) as usize).min(samples.len());
+        let b = ((t.end_s.max(0.0) * 16_000.0) as usize).min(samples.len());
+        out.extend_from_slice(&samples[a..b]);
+        if out.len() >= max_s * 16_000 {
+            out.truncate(max_s * 16_000);
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ReassignPlan {
+    /// (segment id, cluster) for every non-self segment that overlaps a turn.
+    segment_cluster: Vec<(i64, i32)>,
+    /// Cluster -> existing meeting speaker (majority of its live segments).
+    cluster_to_speaker: Vec<(i32, i64)>,
+    /// Clusters that no existing speaker matches.
+    unmapped_clusters: Vec<i32>,
+}
+
+fn plan_reassignment(detail: &MeetingDetail, turns: &[DiarizationTurn]) -> ReassignPlan {
+    use std::collections::{BTreeMap, BTreeSet};
+    let self_ids: BTreeSet<i64> = detail
+        .speakers
+        .iter()
+        .filter(|s| s.is_self)
+        .map(|s| s.id)
+        .collect();
+    let mut plan = ReassignPlan::default();
+    // votes[cluster][speaker] = overlapping milliseconds
+    let mut votes: BTreeMap<i32, BTreeMap<i64, i64>> = BTreeMap::new();
+    for seg in &detail.segments {
+        if seg.speaker_id.is_some_and(|s| self_ids.contains(&s)) {
+            continue;
+        }
+        let mut best: Option<(i32, i64)> = None;
+        for t in turns {
+            let a = (t.start_s * 1000.0) as i64;
+            let b = (t.end_s * 1000.0) as i64;
+            let overlap = seg.end_ms.min(b) - seg.start_ms.max(a);
+            if overlap > 0 && best.is_none_or(|(_, o)| overlap > o) {
+                best = Some((t.speaker, overlap));
+            }
+        }
+        if let Some((cluster, overlap)) = best {
+            plan.segment_cluster.push((seg.id, cluster));
+            if let Some(sid) = seg.speaker_id {
+                *votes.entry(cluster).or_default().entry(sid).or_default() += overlap;
+            }
+        }
+    }
+    let clusters: BTreeSet<i32> = plan.segment_cluster.iter().map(|(_, c)| *c).collect();
+    // Greedy unique mapping, strongest votes first.
+    let mut pairs: Vec<(i64, i32, i64)> = votes
+        .iter()
+        .flat_map(|(c, m)| m.iter().map(move |(s, v)| (*v, *c, *s)))
+        .collect();
+    pairs.sort_by_key(|p| std::cmp::Reverse(p.0));
+    let mut used_c = BTreeSet::new();
+    let mut used_s = BTreeSet::new();
+    for (_, c, s) in pairs {
+        if used_c.contains(&c) || used_s.contains(&s) {
+            continue;
+        }
+        used_c.insert(c);
+        used_s.insert(s);
+        plan.cluster_to_speaker.push((c, s));
+    }
+    plan.unmapped_clusters = clusters
+        .into_iter()
+        .filter(|c| !used_c.contains(c))
+        .collect();
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_context::{MeetingStatus, MeetingSummary};
+
+    fn seg(id: i64, speaker: i64, a: i64, b: i64) -> MeetingSegment {
+        MeetingSegment {
+            id,
+            speaker_id: Some(speaker),
+            start_ms: a,
+            end_ms: b,
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn plan_maps_clusters_to_live_speakers_and_keeps_you() {
+        let sp = |id, is_self| MeetingSpeaker {
+            id,
+            label: String::new(),
+            profile_id: None,
+            is_self,
+        };
+        let detail = MeetingDetail {
+            meeting: MeetingSummary {
+                id: 1,
+                created_at: 0,
+                ended_at: None,
+                title: String::new(),
+                mode: MeetingMode::OnlineCall,
+                source_app: None,
+                status: MeetingStatus::Refining,
+                snippet: None,
+            },
+            user_notes: String::new(),
+            ai_notes: None,
+            speakers: vec![sp(1, true), sp(2, false), sp(3, false)],
+            segments: vec![
+                seg(10, 1, 0, 1_000),     // You: never touched
+                seg(11, 2, 1_000, 3_000), // live speaker 2, cluster 0
+                seg(12, 2, 3_000, 5_000), // live speaker 2 but really cluster 1
+                seg(13, 3, 5_000, 7_000), // live speaker 3, cluster 1
+                seg(14, 3, 7_000, 9_000), // cluster 2: new speaker
+            ],
+        };
+        let turns = vec![
+            DiarizationTurn {
+                start_s: 1.0,
+                end_s: 3.0,
+                speaker: 0,
+            },
+            DiarizationTurn {
+                start_s: 3.0,
+                end_s: 7.0,
+                speaker: 1,
+            },
+            DiarizationTurn {
+                start_s: 7.0,
+                end_s: 9.0,
+                speaker: 2,
+            },
+        ];
+        let plan = plan_reassignment(&detail, &turns);
+        assert!(!plan.segment_cluster.iter().any(|(s, _)| *s == 10));
+        assert_eq!(plan.segment_cluster.len(), 4);
+        assert!(plan.cluster_to_speaker.contains(&(0, 2)));
+        assert!(plan.cluster_to_speaker.contains(&(1, 3)));
+        assert_eq!(plan.unmapped_clusters, vec![2]);
+    }
+
+    #[test]
+    fn pcm_round_trip_and_cluster_audio() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.pcm");
+        let mut w = BufWriter::new(File::create(&path).expect("create"));
+        write_pcm(&mut w, &[0.0, 0.5, -0.5, 1.0]);
+        drop(w);
+        let back = read_pcm(&path);
+        assert_eq!(back.len(), 4);
+        assert!((back[1] - 0.5).abs() < 1e-3);
+        let samples = vec![0.1; 16_000 * 4];
+        let turns = vec![
+            DiarizationTurn {
+                start_s: 0.0,
+                end_s: 1.0,
+                speaker: 0,
+            },
+            DiarizationTurn {
+                start_s: 2.0,
+                end_s: 3.5,
+                speaker: 0,
+            },
+        ];
+        assert_eq!(cluster_audio(&samples, &turns, 0, 30).len(), 16_000 * 5 / 2);
+        assert_eq!(cluster_audio(&samples, &turns, 0, 1).len(), 16_000);
+        assert!(cluster_audio(&samples, &turns, 7, 30).is_empty());
+    }
+}

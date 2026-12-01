@@ -23,7 +23,7 @@ use crate::{
     StreamingResampler,
 };
 
-const RING_CAPACITY_SAMPLES: usize = 48_000 * 10;
+pub(crate) const RING_CAPACITY_SAMPLES: usize = 48_000 * 10;
 const WORKER_DRAIN_SLICE: usize = 2048;
 
 pub trait CaptureHandle: Send {
@@ -328,23 +328,36 @@ fn drain_ring_into_state(cons: &mut RingConsumer, scratch: &mut [f32], st: &mut 
             break;
         }
         let slice = &scratch[..n];
-        let sum_sq: f32 = slice.iter().map(|s| s * s).sum();
-        let rms = (sum_sq / (n as f32)).sqrt();
-        let norm = (rms * 8.0).clamp(0.0, 1.0);
-        st.meter.push_level(norm);
-        st.phase += 0.35;
-        let mut bars = [0.0f32; WAVEFORM_BARS];
-        for (idx, bar) in bars.iter_mut().enumerate() {
-            let env = 0.55 + 0.45 * (st.phase + (idx as f32) * 0.45).sin().abs();
-            *bar = (norm * env).clamp(0.0, 1.0);
-        }
-        st.meter.push_bars(&bars);
+        push_meter_levels(&st.meter, slice, &mut st.phase);
         st.resampler
             .downmix_and_resample(slice, &mut st.collected_16k);
     }
 }
 
-fn open_cpal_stream(
+/// Pushes the RMS level and synthetic waveform bars of one raw input slice to the HUD meter.
+///
+/// `phase` animates the bar envelope and is advanced on every call.
+pub(crate) fn push_meter_levels(meter: &WaveformMeter, slice: &[f32], phase: &mut f32) {
+    if slice.is_empty() {
+        return;
+    }
+    let sum_sq: f32 = slice.iter().map(|s| s * s).sum();
+    let rms = (sum_sq / (slice.len() as f32)).sqrt();
+    let norm = (rms * 8.0).clamp(0.0, 1.0);
+    meter.push_level(norm);
+    *phase += 0.35;
+    let mut bars = [0.0f32; WAVEFORM_BARS];
+    for (idx, bar) in bars.iter_mut().enumerate() {
+        let env = 0.55 + 0.45 * (*phase + (idx as f32) * 0.45).sin().abs();
+        *bar = (norm * env).clamp(0.0, 1.0);
+    }
+    meter.push_bars(&bars);
+}
+
+/// Opens and starts a `cpal` input stream on the device with `device_id`
+/// (default input device when `None` or not found) that pushes raw interleaved
+/// samples into `prod`. Returns the stream and a resampler for its native format.
+pub(crate) fn open_cpal_stream(
     device_id: Option<&str>,
     mut prod: RingProducer,
     _meter: Arc<WaveformMeter>,

@@ -6,6 +6,8 @@ export const CORE_VOICE_PACK: ModelId[] = [
   "parakeet-tdt-v3-int8",
 ];
 export const EXTRA_LANGUAGES_PACK: ModelId[] = ["whisper-large-v3-turbo-int8"];
+/** 3D-Speaker CAM++ voiceprints + Pyannote Segmentation 3.0 (meetings only). */
+export const MEETING_PACK: ModelId[] = ["camp-plus-speaker-id", "pyannote-segmentation3-int8"];
 
 export const LOCAL_AI_TIERS: {
   tier: LocalLlmTier;

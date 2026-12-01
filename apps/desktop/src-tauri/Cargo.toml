@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 chrono = { workspace = true }
-core-audio = { workspace = true }
+core-audio = { workspace = true, features = ["phase3-meetings"] }
 core-context = { workspace = true }
 core-platform = { workspace = true }
 core-voice = { workspace = true }

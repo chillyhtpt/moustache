@@ -6,6 +6,7 @@ pub mod focus;
 pub mod gestures;
 pub mod hooks;
 pub mod hud;
+pub mod meetings;
 pub mod os;
 pub mod paste;
 pub mod permissions;
@@ -17,6 +18,7 @@ pub use gestures::{
 };
 pub use hooks::{HookEvent, HookOptions, KeyboardHook, TriggerKey};
 pub use hud::{HudClickAction, HudError, HudPosition, HudState, NativeHud, WaveformMeter};
+pub use meetings::{DetectedCall, MicUser, classify_call, probe_active_call};
 pub use paste::{PasteConfig, PasteEngine, PasteError, PasteOutcome};
 pub use permissions::{HostOs, PermissionGrant, PermissionOverview, PermissionTracker};
 

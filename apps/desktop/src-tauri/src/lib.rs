@@ -8,6 +8,9 @@
 //! - `app_local_data_dir()/data/moustache.db` SQLite database
 
 pub mod ipc;
+pub mod meeting_notes;
+pub mod meeting_segmenter;
+pub mod meetings;
 pub mod orchestrator;
 pub mod system;
 pub mod updater;
@@ -181,6 +184,8 @@ pub fn run() {
             let orchestrator = orchestrator::Orchestrator::new(Arc::clone(&runtime));
             app.manage(Arc::clone(&runtime));
             app.manage(Arc::clone(&orchestrator));
+            let meetings = meetings::MeetingEngine::new(Arc::clone(&runtime));
+            app.manage(Arc::clone(&meetings));
 
             if has_configured_updater_pubkey(app.config()) {
                 app.handle()
@@ -189,6 +194,7 @@ pub fn run() {
             }
             builder.mount_events(app);
             orchestrator.bind_app(app.handle().clone());
+            meetings.bind_app(app.handle().clone());
             build_tray(app)?;
             apply_native_window_icons(app);
 

@@ -28,6 +28,7 @@ No account, no subscription, no cloud.
 - **Built-in Local AI Polish.** A small AI model on your computer fixes punctuation and applies your style. It uses your graphics card (Vulkan) when it can, and the processor when it cannot. It keeps your language: English stays English, Dutch stays Dutch, Chinese stays Chinese, Portuguese stays Portuguese. It never answers your questions or adds facts.
 - **Many languages.** 25 European languages out of the box. Add the Extra Languages Pack for 99+ languages, including Chinese, Japanese and Arabic.
 - **Learns your words.** Add names and terms to the Dictionary. When you fix a word after pasting, Moustache suggests it for you.
+- **Meeting notes without a bot.** Moustache takes notes of Teams, Zoom, Meet, Slack and Discord calls from your own computer, or of an in-person meeting around one microphone. It separates the speakers, recognises voices you named before, and writes notes from your own quick notes plus the transcript. When a call starts, it asks first; it never records on its own.
 - **Snippets.** Say "my address" and Moustache types the full address.
 - **Styles per app.** Casual in chat, formal in email, natural in documents.
 
@@ -35,7 +36,8 @@ No account, no subscription, no cloud.
 
 - Your voice never leaves your computer. Speech recognition runs offline.
 - Built-In Local AI runs offline on `127.0.0.1` only, with a random key per session. It stops after a few idle minutes to free memory.
-- The microphone is only on while you hold the key.
+- The microphone is only on while you hold the key, or while a meeting you started is running.
+- Meeting audio stays on your computer. The temporary recording is deleted after the notes are written; only the text transcript is kept.
 - Cloud AI is optional. If you choose OpenRouter, only the text of a dictation goes to the model you pick. Your key is stored in Windows Credential Manager.
 
 ## Install
