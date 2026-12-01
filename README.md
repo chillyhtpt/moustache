@@ -29,8 +29,33 @@ No account, no subscription, no cloud.
 - **Many languages.** 25 European languages out of the box. Add the Extra Languages Pack for 99+ languages, including Chinese, Japanese and Arabic.
 - **Learns your words.** Add names and terms to the Dictionary. When you fix a word after pasting, Moustache suggests it for you.
 - **Meeting notes without a bot.** Moustache takes notes of Teams, Zoom, Meet, Slack and Discord calls from your own computer, or of an in-person meeting around one microphone. It separates the speakers, recognises voices you named before, and writes notes from your own quick notes plus the transcript. When a call starts, it asks first; it never records on its own.
+- **Import recordings.** Drop an audio or video file (MP3, M4A, WAV, MP4, WebM, MKV, MOV and more) on Moustache. A recorded meeting gets speaker names and notes; a voice memo or lecture gets a fast transcript. No FFmpeg needed.
 - **Snippets.** Say "my address" and Moustache types the full address.
 - **Styles per app.** Casual in chat, formal in email, natural in documents.
+
+## Using Moustache from Coding Agents (CLI & MCP)
+
+The installer puts **`moustache-cli`** next to Moustache and on your user PATH (no admin rights). It uses the same models, dictionary, voices and history as the app, and runs offline. Results go to stdout, progress and errors to stderr.
+
+Register it once in Claude Code:
+
+```
+claude mcp add moustache -- moustache-cli mcp
+```
+
+MCP tools: `inspect_audio`, `transcribe_file`, `search_transcripts`, `list_meetings`, `get_meeting`, `get_status`.
+
+From a terminal or script:
+
+```
+moustache-cli inspect "team call.m4a"
+moustache-cli transcribe "team call.m4a" --mode meeting --format md --out notes.md
+moustache-cli transcribe lecture.mp3 --mode memo --lang nl --format srt --no-save
+moustache-cli meetings search "sorter" --json
+moustache-cli status
+```
+
+`--format` is `md`, `json`, `srt` or `txt`. `--model` is `auto` (Parakeet for 25 European languages, Whisper Turbo for others), `parakeet` or `whisper`. Exit codes: `0` success, `1` error, `2` wrong arguments, `3` a model or the Meeting Notes Pack is missing.
 
 ## Privacy
 

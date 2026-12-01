@@ -7,9 +7,8 @@
 //! - `app_local_data_dir()/models/` downloaded voice + local AI models
 //! - `app_local_data_dir()/data/moustache.db` SQLite database
 
+pub mod imports;
 pub mod ipc;
-pub mod meeting_notes;
-pub mod meeting_segmenter;
 pub mod meetings;
 pub mod orchestrator;
 pub mod system;
@@ -29,6 +28,8 @@ use core_voice::{
 };
 use tauri::Manager;
 
+pub type HookSink = Arc<Mutex<Option<Box<dyn Fn(core_platform::HookEvent) + Send + Sync>>>>;
+
 pub struct AppRuntime {
     pub db: ContextDatabase,
     pub audio: OnDemandAudioEngine,
@@ -38,6 +39,7 @@ pub struct AppRuntime {
     pub local_llm: Arc<LocalLlmEngine>,
     pub platform: HostBackend,
     pub hook_guard: Mutex<HostBackend>,
+    pub hook_sink: HookSink,
     pub meter: Arc<WaveformMeter>,
     pub settings: Mutex<ipc::AppSettings>,
     pub hud_state: Mutex<HudState>,
@@ -109,8 +111,29 @@ pub fn parse_settings_json(json: &str) -> Option<ipc::AppSettings> {
     serde_json::from_value(value).ok()
 }
 
+fn default_app_data_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|d| d.data_local_dir().join("com.moustache.desktop"))
+}
+
+/// Synchronously reads only the persisted trigger key from SQLite at process
+/// startup so the OS keyboard hook can be installed before audio, models, or WebView.
+pub fn read_startup_trigger_key(db_path: &Path) -> core_platform::TriggerKey {
+    ContextDatabase::read_settings_json_readonly(db_path, "app")
+        .and_then(|json| parse_settings_json(&json))
+        .map(|s| s.trigger_key)
+        .unwrap_or_default()
+}
+
 impl AppRuntime {
     pub fn open(layout: &StorageLayout) -> Result<Self, String> {
+        Self::open_with_hook(layout, create_host_backend(), Arc::new(Mutex::new(None)))
+    }
+
+    pub fn open_with_hook(
+        layout: &StorageLayout,
+        early_hook: HostBackend,
+        hook_sink: HookSink,
+    ) -> Result<Self, String> {
         let db = ContextDatabase::open(&layout.db).map_err(|e| e.to_string())?;
         let settings = db
             .load_settings_json("app")
@@ -141,7 +164,8 @@ impl AppRuntime {
             whisper_turbo,
             local_llm,
             platform,
-            hook_guard: Mutex::new(create_host_backend()),
+            hook_guard: Mutex::new(early_hook),
+            hook_sink,
             meter: WaveformMeter::new(),
             settings: Mutex::new(settings),
             hud_state: Mutex::new(HudState::Idle),
@@ -152,6 +176,40 @@ impl AppRuntime {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Install the global keyboard hook synchronously at process start before
+    // audio devices, models, or WebView2 windows are initialized so Caps Lock
+    // never leaks to Windows during startup.
+    let mut early_hook = create_host_backend();
+    let hook_sink: HookSink = Arc::new(Mutex::new(None));
+    let early_trigger = default_app_data_dir()
+        .map(|root| {
+            let layout = StorageLayout::new(root);
+            if let Some(legacy) = legacy_data_dir() {
+                migrate_legacy_storage(&legacy, &layout);
+            }
+            read_startup_trigger_key(&layout.db)
+        })
+        .unwrap_or_default();
+    {
+        let sink = Arc::clone(&hook_sink);
+        let res = core_platform::KeyboardHook::start(
+            &mut early_hook,
+            core_platform::HookOptions {
+                trigger: early_trigger,
+                ..core_platform::HookOptions::default()
+            },
+            Box::new(move |ev| {
+                if let Some(cb) = sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    cb(ev);
+                }
+            }),
+        );
+        if let Err(err) = res {
+            tracing::warn!("early keyboard hook inactive: {err}");
+        }
+    }
+    let early_hook_cell = Mutex::new(Some((early_hook, hook_sink)));
+
     let builder = ipc::specta_builder();
 
     #[cfg(debug_assertions)]
@@ -161,6 +219,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_dialog::init())
         .manage(updater::PendingUpdate::default())
         .manage(Arc::new(ipc::MicTest::default()))
         .invoke_handler(builder.invoke_handler())
@@ -180,12 +239,22 @@ pub fn run() {
             if let Some(legacy) = legacy_data_dir() {
                 migrate_legacy_storage(&legacy, &layout);
             }
-            let runtime = Arc::new(AppRuntime::open(&layout)?);
+            let runtime = if let Some((early_hook, hook_sink)) = early_hook_cell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                Arc::new(AppRuntime::open_with_hook(&layout, early_hook, hook_sink)?)
+            } else {
+                Arc::new(AppRuntime::open(&layout)?)
+            };
             let orchestrator = orchestrator::Orchestrator::new(Arc::clone(&runtime));
             app.manage(Arc::clone(&runtime));
             app.manage(Arc::clone(&orchestrator));
             let meetings = meetings::MeetingEngine::new(Arc::clone(&runtime));
             app.manage(Arc::clone(&meetings));
+            let imports = imports::ImportManager::new(Arc::clone(&runtime), Arc::clone(&meetings));
+            app.manage(Arc::clone(&imports));
 
             if has_configured_updater_pubkey(app.config()) {
                 app.handle()
@@ -195,6 +264,7 @@ pub fn run() {
             builder.mount_events(app);
             orchestrator.bind_app(app.handle().clone());
             meetings.bind_app(app.handle().clone());
+            imports.bind_app(app.handle().clone());
             build_tray(app)?;
             apply_native_window_icons(app);
 

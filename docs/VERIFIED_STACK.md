@@ -107,6 +107,23 @@ Note: the repository's "latest" release (`v1.1.0`) has no Windows binaries attac
 - **Bindings:** sherpa-onnx C-API **v2.0.3** (tag commit `38016c6e0622e90bf417c35e8b47e0eb805af417`), loaded at run time with `libloading`. The `#[repr(C)]` structs copy `sherpa-onnx/c-api/c-api.h` at that tag. A unit test checks sizes and offsets against values that gcc produced from the same header (x86_64).
 - **v2.0.3 fields that older headers do not have:** `SherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig.window_shift_ratio` (0 = default 0.1), `SherpaOnnxFastClusteringConfig.compute_confidence`, and `SherpaOnnxOfflineSpeakerDiarizationSegment.confidence`.
 - **Pipeline:** Pyannote Segmentation 3.0 INT8 + CAM++ embeddings + sherpa-onnx fast clustering (threshold `0.5`, `min_duration_on 0.3`, `min_duration_off 0.5`, the same values as the upstream v2.0.3 Python example). CPU provider, 2 threads. Both models use the `MeetingOnlyTtl` residency tier.
-- **VBx refinement:** VBx (VB-HMM) with an identity PLDA (Landini et al., 2022). There is no published PLDA for this CAM++ model. The within-speaker and between-speaker covariances are isotropic and estimated from the initial clustering. Windows are 1.5 s with a 0.75 s hop inside each turn. Defaults: `Fa 0.3`, `Fb 17`, `loopP 0.99`, smoothing `7.0`. Each turn gets the majority refined label of its windows. VBx can merge speakers and move turns. It cannot add speakers.
+- **Clustering:** `sherpa-onnx v2.0.3` native `SherpaOnnxCreateOfflineSpeakerDiarization` C-API (Pyannote Segmentation 3.0 + 3D-Speaker CAM++ + calibrated fast cosine clustering, `threshold = 0.5`). The experimental `vbx` module with isotropic/identity PLDA is disabled by default (`DiarizeOptions::default().vbx = None`).
 - **Voiceprint match:** cosine similarity of L2-normalised CAM++ embeddings. The default threshold is `0.55`. This value is not calibrated on Moustache audio yet.
 - **Status:** the size/offset, VBx and matcher logic have unit tests on Linux. The calls into the sherpa-onnx DLL are compile-checked only. They have not run against the real DLL.
+
+## 6. File Import and moustache-cli (v2.3.0, checked 2026-12-01)
+
+| Item | Choice | Notes |
+| :--- | :--- | :--- |
+| Decoder | `symphonia` **0.6.1** (MPL-2.0, published 2026-08-13) | Features: wav, pcm, adpcm, mp3, isomp4, aac, flac, ogg, vorbis, mkv. Pure Rust, no FFmpeg. |
+| Opus | not decoded by symphonia | The only Opus option (`symphonia-adapter-libopus`) wraps C libopus. Opus, MOV and WMA go through Windows Media Foundation instead. |
+| Fallback | Windows Media Foundation `IMFSourceReader` (feature `media-foundation` of core-audio) | Asks the reader for 16 kHz mono 16-bit PCM; uses only Windows' own codecs. |
+| File picker | `tauri-plugin-dialog` **2.9.0** + `@tauri-apps/plugin-dialog` 2.9.0 | 2.8.4 cannot be used: its `rfd` 0.17 needs an older GTK binding than tauri 2.13 (Cargo cannot link both). |
+| CLI | `clap` **4.6.8** (derive, env) | Pinned below the newest 4.6.10 (released days before). |
+| MCP | Own JSON-RPC 2.0 stdio server (`crates/moustache-cli/src/mcp.rs`) | Protocol versions 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05. `rmcp` 3.12.0 was 5 days old and much larger. |
+
+Memory: decoded audio goes to a 16 kHz mono 16-bit scratch file (about 115 MB per hour), never to RAM as 48 kHz multi-channel float. Diarization of a recorded meeting reads the scratch file into RAM (about 230 MB per hour as f32), so meeting mode is limited to 3 hours; single-speaker mode streams in 30 s chunks and has no limit.
+
+SQLite: every connection sets `busy_timeout = 5000` next to WAL, so the app and `moustache-cli` can use the database at the same time.
+
+Packaging: `moustache-cli.exe` is a Tauri `externalBin` (`tauri.cli.conf.json`, built by `scripts/windows/build-cli.ps1`) installed next to `Moustache.exe`. It finds the sherpa-onnx and llama.cpp files in the same `resources/bin/` folder, so no DLL is duplicated. The NSIS hooks add the install folder to `HKCU\Environment\Path` (keeping the value type) and remove it on uninstall. `scripts/windows/verify-bundle.ps1` installs the package silently in CI and checks both executables, PATH add and PATH remove.

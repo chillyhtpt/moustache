@@ -44,15 +44,25 @@ jobs:
           cargo clippy --workspace --all-targets
           cargo test --workspace
 
+      - name: Build moustache-cli for bundling
+        shell: pwsh
+        run: ./scripts/windows/build-cli.ps1
+
       - name: Build Unsigned Per-User NSIS Test Installer
         working-directory: apps/desktop
-        run: pnpm tauri build --bundles nsis --config src-tauri/tauri.ci.conf.json
+        run: pnpm tauri build --bundles nsis --config src-tauri/tauri.cli.conf.json --config src-tauri/tauri.ci.conf.json
 
       - name: Verify Non-UIAccess Per-User PE Manifest
         shell: pwsh
         run: |
           $exe = Get-ChildItem -Path "target/release/moustache-desktop.exe" | Select-Object -First 1
           ./scripts/windows/verify-per-user.ps1 -ExePath $exe.FullName
+
+      - name: Verify Moustache.exe and moustache-cli.exe in the NSIS package (install, PATH, uninstall)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          ./scripts/windows/verify-bundle.ps1 -Installer $setup.FullName -Fixture "crates/core-audio/tests/fixtures/tone.wav"
 
       - name: Upload Unsigned Windows NSIS Artifact
         uses: actions/upload-artifact@v4

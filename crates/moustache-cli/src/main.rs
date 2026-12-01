@@ -1,0 +1,247 @@
+//! Exit codes: 0 success, 1 error, 2 usage error (clap), 3 model or pack missing.
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+
+use clap::Parser;
+use core_meetings::{FileImportRequest, ImportError, ImportStage};
+use moustache_cli::app::{Backend, default_data_dir};
+use moustache_cli::cli::{
+    Cli, Command, DocFormat, HistoryCommand, MeetingsCommand, OutputFormat, TranscribeArgs,
+};
+use moustache_cli::{format, mcp};
+
+fn stage_label(stage: ImportStage) -> &'static str {
+    match stage {
+        ImportStage::Decoding => "Reading the recording",
+        ImportStage::DetectingSpeakers => "Finding who spoke",
+        ImportStage::Transcribing => "Transcribing",
+        ImportStage::Summarizing => "Writing notes",
+        ImportStage::Completed => "Done",
+        ImportStage::Cancelled => "Cancelled",
+        ImportStage::Failed => "Failed",
+    }
+}
+
+/// Writes the payload to `--out` or stdout (and nothing else to stdout).
+fn emit(out: Option<&std::path::Path>, text: &str) -> Result<(), String> {
+    match out {
+        Some(path) => {
+            std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        }
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| {
+                    if text.ends_with('\n') {
+                        Ok(())
+                    } else {
+                        stdout.write_all(b"\n")
+                    }
+                })
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+async fn transcribe(
+    backend: &Backend,
+    t: &TranscribeArgs,
+    quiet: bool,
+) -> Result<(), (u8, String)> {
+    if !t.file.is_file() {
+        return Err((1, format!("file not found: {}", t.file.display())));
+    }
+    let req = FileImportRequest {
+        path: t.file.clone(),
+        mode: t.mode.into(),
+        model: t.model.into(),
+        language: t.language(),
+        title: t.title.clone(),
+        save: t.should_save(),
+        summarize: t.should_summarize(),
+    };
+    let cancel = AtomicBool::new(false);
+    let mut last_line = String::new();
+    let mut progress = |p: core_meetings::ImportProgress| {
+        if quiet {
+            return;
+        }
+        let eta = p
+            .eta_seconds
+            .filter(|e| *e > 1.0)
+            .map(|e| format!(", about {}s left", e.round()))
+            .unwrap_or_default();
+        let line = format!("{}: {:.0}%{eta}", stage_label(p.stage), p.percent);
+        if line != last_line {
+            eprintln!("{line}");
+            last_line = line;
+        }
+    };
+    let result = backend
+        .transcribe(&req, &cancel, &mut progress)
+        .await
+        .map_err(|e| match e {
+            ImportError::MeetingPackMissing => (3, e.to_string()),
+            other => {
+                let text = other.to_string();
+                let code = if [
+                    "not downloaded",
+                    "not installed",
+                    "ModelMissing",
+                    "is not bundled",
+                ]
+                .iter()
+                .any(|k| text.contains(k))
+                {
+                    3
+                } else {
+                    1
+                };
+                (code, text)
+            }
+        })?;
+    let text = match t.format {
+        OutputFormat::Md => format::to_markdown(&result),
+        OutputFormat::Json => format::to_json(&result),
+        OutputFormat::Srt => format::to_srt(&result.lines),
+        OutputFormat::Txt => format::to_txt(&result),
+    };
+    emit(t.out.as_deref(), &text).map_err(|e| (1, e))?;
+    if !quiet && let Some(id) = result.meeting_id {
+        eprintln!("Saved in Moustache as meeting {id}.");
+    }
+    Ok(())
+}
+
+async fn run(cli: Cli) -> Result<(), (u8, String)> {
+    let data_dir = cli.data_dir.clone().or_else(default_data_dir).ok_or((
+        1,
+        "cannot find the Moustache data folder; use --data-dir".to_owned(),
+    ))?;
+    let backend = Backend::open(data_dir).map_err(|e| (1, e))?;
+    let quiet = cli.quiet;
+    match &cli.command {
+        Command::Inspect { file, json } => {
+            let r = tokio::task::block_in_place(|| backend.inspect(file)).map_err(|e| (1, e))?;
+            let text = if *json {
+                format::to_json(&r)
+            } else {
+                format!(
+                    "{}\nContainer {}, codec {}, {:.1} s, {} Hz, {} channel(s)\nLevel {:.1} dBFS, peak {:.1} dBFS, clipped {:.2}%, sound {:.0}%",
+                    r.health_line(),
+                    r.container,
+                    r.codec,
+                    r.duration_seconds,
+                    r.sample_rate.map_or("?".into(), |v| v.to_string()),
+                    r.channels.map_or("?".into(), |v| v.to_string()),
+                    r.rms_dbfs,
+                    r.peak_dbfs,
+                    r.clipped_percent,
+                    r.speech_percent
+                )
+            };
+            emit(None, &text).map_err(|e| (1, e))
+        }
+        Command::Transcribe(t) => transcribe(&backend, t, quiet).await,
+        Command::Meetings { command } => {
+            let text = match command {
+                MeetingsCommand::List { limit, json } => {
+                    let items = backend.list_meetings(*limit).map_err(|e| (1, e))?;
+                    if *json {
+                        format::to_json(&items)
+                    } else {
+                        format::meetings_table(&items)
+                    }
+                }
+                MeetingsCommand::Show { id, format: f } => {
+                    let d = backend.meeting(*id).map_err(|e| (1, e))?;
+                    match f {
+                        DocFormat::Md => format::meeting_markdown(&d),
+                        DocFormat::Json => format::to_json(&d),
+                    }
+                }
+                MeetingsCommand::Search { query, limit, json } => {
+                    let items = backend.search_meetings(query, *limit).map_err(|e| (1, e))?;
+                    if *json {
+                        format::to_json(&items)
+                    } else {
+                        format::meetings_table(&items)
+                    }
+                }
+            };
+            emit(None, &text).map_err(|e| (1, e))
+        }
+        Command::History {
+            command: HistoryCommand::Search { query, limit, json },
+        } => {
+            let items = backend.search_history(query, *limit).map_err(|e| (1, e))?;
+            let text = if *json {
+                format::to_json(&items)
+            } else {
+                items
+                    .iter()
+                    .map(|h| format!("{:>6}  {}  {}", h.id, h.app_name, h.final_text))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            emit(None, &text).map_err(|e| (1, e))
+        }
+        Command::Status { json } => {
+            let s = backend.status().await;
+            let text = if *json {
+                format::to_json(&s)
+            } else {
+                let models = s
+                    .models
+                    .iter()
+                    .map(|m| format!("  [{}] {}", if m.installed { "x" } else { " " }, m.name))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "Moustache CLI {}\nData folder: {}\nModels:\n{models}\nDictionary terms: {}\nEnrolled speakers: {}\nMeetings: {}\nAI notes: {}",
+                    s.version,
+                    s.data_dir,
+                    s.dictionary_terms,
+                    if s.enrolled_speakers.is_empty() {
+                        "none".into()
+                    } else {
+                        s.enrolled_speakers.join(", ")
+                    },
+                    s.meetings,
+                    s.ai_notes
+                )
+            };
+            emit(None, &text).map_err(|e| (1, e))
+        }
+        Command::Mcp => {
+            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            mcp::serve(&backend, stdin, tokio::io::stdout())
+                .await
+                .map_err(|e| (1, e.to_string()))
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((code, message)) => {
+            eprintln!("error: {message}");
+            ExitCode::from(code)
+        }
+    }
+}

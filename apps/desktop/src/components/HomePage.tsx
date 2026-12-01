@@ -15,7 +15,13 @@ import { useApp } from "../lib/state";
 import type { SettingsSection } from "./SettingsPage";
 import { CopyButton, Icon } from "./ui";
 
-export function HomePage({ onOpenSettings }: { onOpenSettings: (s: SettingsSection) => void }) {
+export function HomePage({
+  onOpenSettings,
+  onImport,
+}: {
+  onOpenSettings: (s: SettingsSection) => void;
+  onImport: () => void;
+}) {
   const { settings, coreReady, models, historyVersion, bumpHistory, toast, update } = useApp();
   const [stats, setStats] = useState<HistoryStats | null>(null);
   const [items, setItems] = useState<HistoryItem_Serialize[]>([]);
@@ -114,6 +120,15 @@ export function HomePage({ onOpenSettings }: { onOpenSettings: (s: SettingsSecti
         />
         <p className="hint">This box is only for testing. Nothing here is saved.</p>
       </div>
+      <button type="button" className="drop-zone" onClick={onImport}>
+        <Icon name="upload" size={18} />
+        <span>
+          <strong>Import audio or video</strong>
+          <span className="small muted" style={{ display: "block" }}>
+            Get a transcript of a recording or a recorded meeting. Click, or drop a file anywhere.
+          </span>
+        </span>
+      </button>
 
       <div className="row-between" style={{ marginTop: 28 }}>
         <h2 className="section-title" style={{ margin: 0 }}>

@@ -13,8 +13,8 @@ pub use window_icon::set_window_icons;
 use std::sync::Arc;
 
 use crate::{
-    ActiveWindow, FocusTracker, HookEvent, HookOptions, HostOs, HudClickAction, HudError,
-    HudPosition, HudState, KeyboardHook, NativeHud, PasteConfig, PasteEngine, PasteError,
+    ActiveWindow, FocusTracker, HookEvent, HookHealth, HookOptions, HostOs, HudClickAction,
+    HudError, HudPosition, HudState, KeyboardHook, NativeHud, PasteConfig, PasteEngine, PasteError,
     PasteOutcome, PermissionGrant, PermissionOverview, PermissionTracker, PlatformError,
     WaveformMeter,
 };
@@ -40,6 +40,14 @@ impl KeyboardHook for Win32Backend {
         on_event: Box<dyn Fn(HookEvent) + Send + Sync>,
     ) -> Result<(), PlatformError> {
         self.hook.start(options, on_event)
+    }
+
+    fn update_options(&self, options: HookOptions) -> Result<(), PlatformError> {
+        self.hook.update_options(options)
+    }
+
+    fn health(&self) -> HookHealth {
+        self.hook.health()
     }
 
     fn send_native_caps_lock_toggle(&self) -> Result<(), PlatformError> {

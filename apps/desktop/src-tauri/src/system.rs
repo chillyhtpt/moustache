@@ -4,12 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use core_platform::{HookHealth, KeyboardHook};
 use core_voice::{LocalLlmEngine, ModelId, ModelLifecycleManager};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, State};
 
 use crate::AppRuntime;
+use crate::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +23,10 @@ pub struct AppInfo {
     pub local_ai_loaded: bool,
     pub uninstall_available: bool,
     pub is_windows: bool,
+    /// Full path of `moustache-cli.exe` when it is installed next to the app.
+    pub cli_path: Option<String>,
+    /// Global keyboard hook diagnostic status.
+    pub hook_health: HookHealth,
 }
 
 /// NSIS writes `uninstall.exe` next to the main executable.
@@ -50,7 +56,33 @@ pub async fn get_app_info(
         local_ai_loaded: runtime.local_llm.is_loaded().await,
         uninstall_available: cfg!(windows) && uninstaller_path().is_some(),
         is_windows: cfg!(windows),
+        cli_path: std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.parent().map(|d| {
+                    d.join(if cfg!(windows) {
+                        "moustache-cli.exe"
+                    } else {
+                        "moustache-cli"
+                    })
+                })
+            })
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string()),
+        hook_health: runtime
+            .hook_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .health(),
     })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn restart_keyboard_hook(
+    orchestrator: State<'_, Arc<Orchestrator>>,
+) -> Result<HookHealth, String> {
+    Ok(orchestrator.inner().restart_hooks())
 }
 
 #[tauri::command]

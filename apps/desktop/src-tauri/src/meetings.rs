@@ -1,5 +1,5 @@
 //! Phase 3 bot-less meetings: capture -> live transcript with speakers ->
-//! post-call diarization refinement (Pyannote + CAM++ + VBx) -> hybrid notes.
+//! post-call diarization refinement (Pyannote + CAM++ native sherpa-onnx clustering) -> hybrid notes.
 //!
 //! Audio flow while a meeting runs:
 //! `core_audio::start_meeting_capture` (mic + process loopback + AEC3, 10 ms frames)
@@ -37,8 +37,8 @@ use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 
 use crate::AppRuntime;
-use crate::meeting_notes::generate_notes;
-use crate::meeting_segmenter::{FRAME, Segmenter, SpeechSegment, energy_is_speech};
+use core_meetings::notes::generate_notes;
+use core_meetings::segmenter::{FRAME, Segmenter, SpeechSegment, energy_is_speech};
 
 /// Same speaker within one meeting when the voiceprints are this similar.
 const SESSION_MATCH: f32 = 0.6;
@@ -247,6 +247,11 @@ impl MeetingEngine {
 
     fn app(&self) -> Option<AppHandle> {
         self.app.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Shared CAM++ / Pyannote models (also used by file imports).
+    pub fn meeting_models(&self) -> Arc<MeetingModels> {
+        Arc::clone(&self.models)
     }
 
     pub fn meeting_pack_installed(&self) -> bool {
@@ -661,7 +666,7 @@ impl MeetingEngine {
     }
 
     /// Post-call: diarize the whole remote (or shared-mic) recording with
-    /// Pyannote + CAM++ + VBx and move segments to the refined speakers.
+    /// Pyannote + CAM++ (sherpa-onnx native clustering) and move segments to the refined speakers.
     async fn refine_speakers(&self, id: i64, dir: &Path) -> Result<(), String> {
         let Some(detail) = self
             .runtime
@@ -764,7 +769,7 @@ impl MeetingEngine {
     }
 
     /// The active AI provider for notes, or `None` when AI Polish is off.
-    async fn notes_provider(&self) -> Result<Option<Box<dyn LlmProvider>>, String> {
+    pub async fn notes_provider(&self) -> Result<Option<Box<dyn LlmProvider>>, String> {
         let llm = self
             .runtime
             .settings
@@ -1075,6 +1080,9 @@ mod tests {
                 source_app: None,
                 status: MeetingStatus::Refining,
                 snippet: None,
+                source_kind: "live".into(),
+                source_file: None,
+                duration_ms: None,
             },
             user_notes: String::new(),
             ai_notes: None,
