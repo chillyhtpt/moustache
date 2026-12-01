@@ -1,24 +1,27 @@
-//! Phase 3 dual-stream loopback + WebRTC AEC3 (`sonora`) interface boundary.
+//! Phase 3 system-audio loopback capture and the echo-canceller boundary.
 //!
-//! Kept trait-only until Phase 3 so Phase 1–2 ship cleanly with zero dead code paths.
+//! - [`AecProcessor`]: per-10 ms echo canceller interface. The `phase3-meetings`
+//!   feature provides the `sonora` (pure-Rust WebRTC AEC3) implementation in
+//!   [`crate::aec`].
+//! - Windows 10 2004+ (feature `phase3-meetings`): WASAPI *process loopback*
+//!   with `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`, so the stream
+//!   carries all system playback except Moustache's own process tree. It runs on
+//!   its own COM (MTA) thread, is opened only by
+//!   [`crate::meeting::start_meeting_capture`] and is closed when the meeting
+//!   capture handle stops.
+//! - Other platforms: loopback capture is not available. Opening it returns
+//!   [`AudioError::StreamOpen`].
 
 use crate::AudioError;
 
-#[derive(Debug, Clone)]
-pub struct DualStreamFrame {
-    pub mic_16k: Vec<f32>,
-    pub loopback_16k: Vec<f32>,
-}
-
-/// Captures system playback audio while excluding Moustache's own PID:
-/// - macOS 14.2+: `CATapDescription` + ScreenCaptureKit fallback
-/// - Windows 10/11: WASAPI `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`
-pub trait LoopbackCapture: Send + Sync {
-    fn start(&mut self) -> Result<(), AudioError>;
-    fn stop(&mut self);
-}
-
-/// WebRTC AEC3 echo canceller backed by pure-Rust `sonora` (`0.3.0`).
+/// Echo canceller that processes one aligned 10 ms frame at a time.
+///
+/// Both slices are 16 kHz mono `f32` in `[-1.0, 1.0]` and must hold exactly
+/// `TARGET_SAMPLE_RATE / 100` (160) samples. `render_loopback` is the far-end
+/// reference (what the speakers play). `capture_mic` is the near-end microphone
+/// frame and is replaced in place by the echo-cancelled signal.
+/// Call it once per frame, in stream order, for every frame (also silent ones),
+/// so the adaptive filter keeps time.
 pub trait AecProcessor: Send {
     fn process_10ms_frame(
         &mut self,
@@ -26,3 +29,106 @@ pub trait AecProcessor: Send {
         capture_mic: &mut [f32],
     ) -> Result<(), AudioError>;
 }
+
+// Used by the Windows loopback thread; platform-independent so it is unit tested everywhere.
+#[cfg(all(feature = "phase3-meetings", windows))]
+pub(crate) use clock::SilenceClock;
+
+#[cfg(all(feature = "phase3-meetings", any(windows, test)))]
+mod clock {
+    use std::time::Duration;
+
+    /// Keeps a capture stream at wall-clock time when the OS delivers no packets.
+    ///
+    /// WASAPI process loopback can stop delivering packets while nothing plays.
+    /// The capture thread records every delivered frame and asks this clock how many
+    /// zero frames it must insert so the stream does not fall behind real time by
+    /// more than `slack`. Frames delivered late after a zero fill make the stream
+    /// lead for a short time; the clock then waits until wall time catches up.
+    #[derive(Debug, Clone)]
+    pub(crate) struct SilenceClock {
+        sample_rate: u32,
+        slack: Duration,
+        delivered_frames: u64,
+    }
+
+    impl SilenceClock {
+        pub(crate) fn new(sample_rate: u32, slack: Duration) -> Self {
+            Self {
+                sample_rate,
+                slack,
+                delivered_frames: 0,
+            }
+        }
+
+        /// Records `frames` delivered (real or silent) frames.
+        pub(crate) fn record(&mut self, frames: u64) {
+            self.delivered_frames = self.delivered_frames.saturating_add(frames);
+        }
+
+        /// Returns the number of zero frames to insert now, `elapsed` after stream start,
+        /// and records them as delivered.
+        pub(crate) fn zero_frames_due(&mut self, elapsed: Duration) -> u64 {
+            let Some(behind) = elapsed.checked_sub(self.slack) else {
+                return 0;
+            };
+            let expected = (behind.as_micros() * u128::from(self.sample_rate) / 1_000_000)
+                .try_into()
+                .unwrap_or(u64::MAX);
+            let due = expected.saturating_sub(self.delivered_frames);
+            self.record(due);
+            due
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fills_zero_frames_only_beyond_slack() {
+            let mut clock = SilenceClock::new(48_000, Duration::from_millis(50));
+            assert_eq!(clock.zero_frames_due(Duration::from_millis(40)), 0);
+            // 150 ms elapsed, 50 ms slack -> 100 ms of frames expected.
+            assert_eq!(clock.zero_frames_due(Duration::from_millis(150)), 4_800);
+            // Already filled: nothing more is due at the same time.
+            assert_eq!(clock.zero_frames_due(Duration::from_millis(150)), 0);
+        }
+
+        #[test]
+        fn real_frames_cancel_zero_fill() {
+            let mut clock = SilenceClock::new(48_000, Duration::from_millis(50));
+            clock.record(48_000);
+            // Stream is ahead of wall clock: no zero fill.
+            assert_eq!(clock.zero_frames_due(Duration::from_millis(500)), 0);
+            // Wall clock overtakes the stream by 100 ms (beyond the slack).
+            assert_eq!(clock.zero_frames_due(Duration::from_millis(1_150)), 4_800);
+        }
+    }
+}
+
+#[cfg(feature = "phase3-meetings")]
+pub(crate) use platform::spawn_process_loopback;
+
+#[cfg(all(feature = "phase3-meetings", not(windows)))]
+mod platform {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::thread::JoinHandle;
+
+    use crate::{AudioError, RingProducer};
+
+    /// Process loopback capture exists only on Windows 10 2004 or later.
+    pub(crate) fn spawn_process_loopback(
+        _prod: RingProducer,
+        _stop: Arc<AtomicBool>,
+    ) -> Result<JoinHandle<()>, AudioError> {
+        Err(AudioError::StreamOpen(
+            "system audio capture needs Windows 10 2004 or later".into(),
+        ))
+    }
+}
+
+#[cfg(all(feature = "phase3-meetings", windows))]
+#[path = "loopback_wasapi.rs"]
+mod platform;

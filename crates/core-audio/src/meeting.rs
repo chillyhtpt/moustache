@@ -1,0 +1,630 @@
+//! Phase 3 dual-stream meeting capture: microphone + system-audio loopback.
+//!
+//! [`start_meeting_capture`] opens the OS streams strictly on demand and
+//! [`MeetingCaptureHandle::stop`] (or `Drop`) closes every stream and joins every
+//! thread. Threads while active:
+//! - `moustache-meeting-worker`: owns the `cpal` mic stream, resamples to 16 kHz
+//!   mono, pushes the HUD meter, aligns mic and loopback into 10 ms pairs and runs
+//!   the echo canceller.
+//! - `moustache-meeting-loopback` (Windows, [`MeetingCaptureMode::OnlineCall`]
+//!   only): WASAPI process loopback, see [`crate::loopback`].
+//! - `moustache-meeting-delivery`: calls `on_frame` from a bounded queue, so a slow
+//!   consumer never stalls capture. When the queue is full the oldest frames are
+//!   dropped with a `tracing::warn`.
+//!
+//! Clock alignment: the microphone is the master clock. Each 10 ms mic frame waits
+//! up to [`MAX_LOOPBACK_LAG_SAMPLES`] for its loopback frame. If the loopback has
+//! not delivered by then (nothing playing, stream stalled) the loopback frame is
+//! zero-filled so both streams stay time-aligned ("silence zero-frame clock
+//! sync"). The loopback thread also inserts zero frames by elapsed wall clock when
+//! WASAPI delivers no packets. If loopback runs ahead of the mic by more than
+//! [`MAX_LOOPBACK_LEAD_SAMPLES`], the oldest loopback samples are dropped.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{JoinHandle, ThreadId};
+use std::time::Duration;
+
+use core_platform::WaveformMeter;
+
+use crate::aec::{AEC_FRAME_SAMPLES, SonoraAec};
+use crate::capture::{RING_CAPACITY_SAMPLES, open_cpal_stream, push_meter_levels};
+use crate::loopback::spawn_process_loopback;
+use crate::{AecProcessor, AudioError, PreallocatedAudioRing, RingConsumer, TARGET_SAMPLE_RATE};
+
+/// Samples in one emitted frame (10 ms at 16 kHz).
+pub const MEETING_FRAME_SAMPLES: usize = AEC_FRAME_SAMPLES;
+/// How long a mic frame waits for loopback before the loopback is zero-filled (200 ms).
+pub const MAX_LOOPBACK_LAG_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 5;
+/// How far loopback may run ahead of the mic before its oldest samples are dropped (400 ms).
+pub const MAX_LOOPBACK_LEAD_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 2 / 5;
+/// Upper bound of each aligner queue (2 s).
+const MAX_ALIGNER_QUEUE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 2;
+/// Upper bound of frames waiting for `on_frame` (3 s).
+const MAX_PENDING_FRAMES: usize = 300;
+/// 16 kHz loopback ring between the loopback thread and the worker (5 s).
+const LOOPBACK_RING_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 5;
+const WORKER_TICK: Duration = Duration::from_millis(5);
+const WORKER_DRAIN_SLICE: usize = 2048;
+
+/// Where the meeting happens, which decides the opened streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingCaptureMode {
+    /// Mic plus system-audio loopback (remote participants). Windows only.
+    OnlineCall,
+    /// Mic only (everyone in the room).
+    InPerson,
+}
+
+/// Options for [`start_meeting_capture`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingCaptureConfig {
+    pub mode: MeetingCaptureMode,
+    /// `cpal` device id as listed by `CaptureEngine::list_input_devices`. `None` (or an
+    /// unknown id) uses the default input device.
+    pub mic_device_id: Option<String>,
+    /// Run AEC3 on the mic with the loopback as reference. Ignored in `InPerson` mode.
+    pub echo_cancellation: bool,
+}
+
+/// One aligned 10 ms frame at 16 kHz mono: `mic` is 160 samples (echo-cancelled when AEC is on),
+/// `loopback` is 160 samples in OnlineCall mode and empty in InPerson mode.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeetingFrame {
+    pub mic: Vec<f32>,
+    pub loopback: Vec<f32>,
+}
+
+/// Running meeting capture. Dropping it is the same as [`MeetingCaptureHandle::stop`].
+pub struct MeetingCaptureHandle {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    loopback: Option<JoinHandle<()>>,
+    delivery: Option<JoinHandle<()>>,
+    delivery_thread: Option<ThreadId>,
+    queue: Arc<FrameQueue>,
+}
+
+impl MeetingCaptureHandle {
+    /// Stops and closes every OS stream and joins all capture threads.
+    ///
+    /// Frames already queued are still delivered before this returns. When called
+    /// from inside `on_frame`, the delivery thread is not joined (it exits right
+    /// after the callback returns).
+    pub fn stop(self) {
+        drop(self);
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.loopback.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        self.queue.close();
+        if let Some(h) = self.delivery.take() {
+            if Some(std::thread::current().id()) == self.delivery_thread {
+                drop(h);
+            } else {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for MeetingCaptureHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Starts meeting capture and calls `on_frame` for every aligned 10 ms frame.
+///
+/// Opens the mic (and in `OnlineCall` mode the process loopback) only now. Returns
+/// [`AudioError::StreamOpen`] for `OnlineCall` on platforms without process loopback,
+/// without opening any stream.
+pub fn start_meeting_capture(
+    config: MeetingCaptureConfig,
+    meter: Arc<WaveformMeter>,
+    on_frame: Box<dyn FnMut(MeetingFrame) + Send + 'static>,
+) -> Result<MeetingCaptureHandle, AudioError> {
+    let online = config.mode == MeetingCaptureMode::OnlineCall;
+    let aec: Option<Box<dyn AecProcessor>> = if online && config.echo_cancellation {
+        Some(Box::new(SonoraAec::new()?))
+    } else {
+        None
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // Loopback first: on unsupported platforms this fails before the mic opens.
+    let (loopback, lb_cons) = if online {
+        let (lb_prod, lb_cons) =
+            PreallocatedAudioRing::with_capacity_samples(LOOPBACK_RING_SAMPLES);
+        let handle = spawn_process_loopback(lb_prod, Arc::clone(&stop))?;
+        (Some(handle), Some(lb_cons))
+    } else {
+        (None, None)
+    };
+
+    let queue = Arc::new(FrameQueue::new(MAX_PENDING_FRAMES));
+    let mut handle = MeetingCaptureHandle {
+        stop: Arc::clone(&stop),
+        worker: None,
+        loopback,
+        delivery: None,
+        delivery_thread: None,
+        queue: Arc::clone(&queue),
+    };
+
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), AudioError>>();
+    let worker_ctx = WorkerCtx {
+        device_id: config.mic_device_id,
+        meter,
+        lb_cons,
+        aec,
+        aligner: FrameAligner::new(online),
+        queue: Arc::clone(&queue),
+        stop: Arc::clone(&stop),
+    };
+    let worker = std::thread::Builder::new()
+        .name("moustache-meeting-worker".into())
+        .spawn(move || worker_ctx.run(ready_tx))
+        .map_err(|e| AudioError::StreamOpen(format!("meeting worker spawn failed: {e}")))?;
+    handle.worker = Some(worker);
+    // On error `handle` drops here and closes the loopback stream.
+    ready_rx
+        .recv()
+        .map_err(|_| AudioError::StreamOpen("meeting worker exited before start".into()))??;
+
+    let delivery = std::thread::Builder::new()
+        .name("moustache-meeting-delivery".into())
+        .spawn(move || delivery_loop(&queue, on_frame))
+        .map_err(|e| AudioError::StreamOpen(format!("meeting delivery spawn failed: {e}")))?;
+    handle.delivery_thread = Some(delivery.thread().id());
+    handle.delivery = Some(delivery);
+    Ok(handle)
+}
+
+fn delivery_loop(queue: &FrameQueue, mut on_frame: Box<dyn FnMut(MeetingFrame) + Send + 'static>) {
+    while let Some(frame) = queue.pop_blocking() {
+        on_frame(frame);
+    }
+}
+
+struct WorkerCtx {
+    device_id: Option<String>,
+    meter: Arc<WaveformMeter>,
+    lb_cons: Option<RingConsumer>,
+    aec: Option<Box<dyn AecProcessor>>,
+    aligner: FrameAligner,
+    queue: Arc<FrameQueue>,
+    stop: Arc<AtomicBool>,
+}
+
+impl WorkerCtx {
+    fn run(mut self, ready: mpsc::Sender<Result<(), AudioError>>) {
+        let (mic_prod, mut mic_cons) =
+            PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
+        let (stream, mut resampler) =
+            match open_cpal_stream(self.device_id.as_deref(), mic_prod, Arc::clone(&self.meter)) {
+                Ok(opened) => opened,
+                Err(err) => {
+                    let _ = ready.send(Err(err));
+                    return;
+                }
+            };
+        let _ = ready.send(Ok(()));
+        tracing::info!(
+            loopback = self.lb_cons.is_some(),
+            aec = self.aec.is_some(),
+            "meeting capture started"
+        );
+
+        let mut scratch = vec![0.0f32; WORKER_DRAIN_SLICE];
+        let mut mic_16k: Vec<f32> = Vec::with_capacity(WORKER_DRAIN_SLICE);
+        let mut phase = 0.0f32;
+        let mut aec_warned = false;
+
+        while !self.stop.load(Ordering::Acquire) {
+            loop {
+                let n = mic_cons.pop_into(&mut scratch);
+                if n == 0 {
+                    break;
+                }
+                push_meter_levels(&self.meter, &scratch[..n], &mut phase);
+                mic_16k.clear();
+                resampler.downmix_and_resample(&scratch[..n], &mut mic_16k);
+                self.aligner.push_mic(&mic_16k);
+            }
+            if let Some(lb) = self.lb_cons.as_mut() {
+                loop {
+                    let n = lb.pop_into(&mut scratch);
+                    if n == 0 {
+                        break;
+                    }
+                    self.aligner.push_loopback(&scratch[..n]);
+                }
+            }
+            while let Some(mut frame) = self.aligner.next_frame() {
+                if let Some(aec) = self.aec.as_mut()
+                    && let Err(err) = aec.process_10ms_frame(&frame.loopback, &mut frame.mic)
+                    && !aec_warned
+                {
+                    tracing::warn!("meeting AEC frame failed, passing mic through: {err}");
+                    aec_warned = true;
+                }
+                self.queue.push(frame);
+            }
+            std::thread::sleep(WORKER_TICK);
+        }
+
+        // Close the OS mic stream at once so the mic indicator disappears.
+        drop(stream);
+        self.meter.reset();
+        tracing::info!("meeting capture stopped");
+    }
+}
+
+/// Bounded frame queue between the worker and the delivery thread (drop-oldest).
+struct FrameQueue {
+    state: Mutex<FrameQueueState>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+struct FrameQueueState {
+    frames: VecDeque<MeetingFrame>,
+    closed: bool,
+    dropped: u64,
+}
+
+impl FrameQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(FrameQueueState {
+                frames: VecDeque::with_capacity(capacity),
+                closed: false,
+                dropped: 0,
+            }),
+            ready: Condvar::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FrameQueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, frame: MeetingFrame) {
+        let mut st = self.lock();
+        if st.frames.len() >= self.capacity {
+            st.frames.pop_front();
+            if st.dropped == 0 {
+                tracing::warn!("meeting frame consumer stalled; dropping oldest frames");
+            }
+            st.dropped = st.dropped.saturating_add(1);
+        } else if st.dropped > 0 && st.frames.is_empty() {
+            tracing::warn!(dropped = st.dropped, "meeting frame consumer recovered");
+            st.dropped = 0;
+        }
+        st.frames.push_back(frame);
+        drop(st);
+        self.ready.notify_one();
+    }
+
+    /// Blocks until a frame is available. Returns `None` once closed and empty.
+    fn pop_blocking(&self) -> Option<MeetingFrame> {
+        let mut st = self.lock();
+        loop {
+            if let Some(frame) = st.frames.pop_front() {
+                return Some(frame);
+            }
+            if st.closed {
+                return None;
+            }
+            st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().frames.len()
+    }
+}
+
+/// Aligns 16 kHz mono mic and loopback samples into lock-step 10 ms pairs.
+///
+/// Platform independent and free of I/O so it can be unit tested.
+pub(crate) struct FrameAligner {
+    with_loopback: bool,
+    mic: VecDeque<f32>,
+    loopback: VecDeque<f32>,
+    max_lag: usize,
+    max_lead: usize,
+    max_queue: usize,
+    mic_overflow_warned: bool,
+    lead_trim_warned: bool,
+}
+
+impl FrameAligner {
+    pub(crate) fn new(with_loopback: bool) -> Self {
+        Self::with_limits(
+            with_loopback,
+            MAX_LOOPBACK_LAG_SAMPLES,
+            MAX_LOOPBACK_LEAD_SAMPLES,
+            MAX_ALIGNER_QUEUE_SAMPLES,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        with_loopback: bool,
+        max_lag: usize,
+        max_lead: usize,
+        max_queue: usize,
+    ) -> Self {
+        let max_queue = max_queue.max(MEETING_FRAME_SAMPLES);
+        Self {
+            with_loopback,
+            mic: VecDeque::with_capacity(max_queue),
+            loopback: VecDeque::with_capacity(if with_loopback { max_queue } else { 0 }),
+            max_lag,
+            max_lead: max_lead.min(max_queue),
+            max_queue,
+            mic_overflow_warned: false,
+            lead_trim_warned: false,
+        }
+    }
+
+    /// Appends 16 kHz mono mic samples. Drops the oldest beyond the queue bound.
+    pub(crate) fn push_mic(&mut self, samples: &[f32]) {
+        self.mic.extend(samples.iter().copied());
+        let excess = self.mic.len().saturating_sub(self.max_queue);
+        if excess > 0 {
+            self.mic.drain(..excess);
+            if !self.mic_overflow_warned {
+                tracing::warn!(excess, "meeting mic queue full; dropping oldest mic audio");
+                self.mic_overflow_warned = true;
+            }
+        } else {
+            self.mic_overflow_warned = false;
+        }
+    }
+
+    /// Appends 16 kHz mono loopback samples. Ignored without loopback. Drops the
+    /// oldest when loopback leads the mic by more than the lead bound.
+    pub(crate) fn push_loopback(&mut self, samples: &[f32]) {
+        if !self.with_loopback {
+            return;
+        }
+        self.loopback.extend(samples.iter().copied());
+        let allowed = self
+            .mic
+            .len()
+            .saturating_add(self.max_lead)
+            .min(self.max_queue);
+        let excess = self.loopback.len().saturating_sub(allowed);
+        if excess > 0 {
+            self.loopback.drain(..excess);
+            if !self.lead_trim_warned {
+                tracing::warn!(
+                    excess,
+                    "loopback leads the mic; dropping oldest loopback audio"
+                );
+                self.lead_trim_warned = true;
+            }
+        } else {
+            self.lead_trim_warned = false;
+        }
+    }
+
+    /// Returns the next aligned frame, or `None` while waiting for more samples.
+    pub(crate) fn next_frame(&mut self) -> Option<MeetingFrame> {
+        if self.mic.len() < MEETING_FRAME_SAMPLES {
+            return None;
+        }
+        if !self.with_loopback {
+            return Some(MeetingFrame {
+                mic: self.mic.drain(..MEETING_FRAME_SAMPLES).collect(),
+                loopback: Vec::new(),
+            });
+        }
+        if self.loopback.len() >= MEETING_FRAME_SAMPLES {
+            return Some(MeetingFrame {
+                mic: self.mic.drain(..MEETING_FRAME_SAMPLES).collect(),
+                loopback: self.loopback.drain(..MEETING_FRAME_SAMPLES).collect(),
+            });
+        }
+        if self.mic.len() >= MEETING_FRAME_SAMPLES + self.max_lag {
+            // Loopback is absent or too late: zero-fill to keep clock time.
+            let mut loopback: Vec<f32> = self.loopback.drain(..).collect();
+            loopback.resize(MEETING_FRAME_SAMPLES, 0.0);
+            return Some(MeetingFrame {
+                mic: self.mic.drain(..MEETING_FRAME_SAMPLES).collect(),
+                loopback,
+            });
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn queued(&self) -> (usize, usize) {
+        (self.mic.len(), self.loopback.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHUNKS: [usize; 7] = [37, 211, 5, 160, 99, 413, 1];
+
+    fn ramp(start: usize, len: usize) -> Vec<f32> {
+        (start..start + len).map(|i| i as f32).collect()
+    }
+
+    /// Pushes `total` ramp samples in odd chunk sizes through `push`.
+    fn push_chunked(total: usize, mut push: impl FnMut(&[f32])) {
+        let mut pos = 0;
+        let mut i = 0;
+        while pos < total {
+            let n = CHUNKS[i % CHUNKS.len()].min(total - pos);
+            push(&ramp(pos, n));
+            pos += n;
+            i += 1;
+        }
+    }
+
+    fn drain(aligner: &mut FrameAligner) -> Vec<MeetingFrame> {
+        std::iter::from_fn(|| aligner.next_frame()).collect()
+    }
+
+    #[test]
+    fn in_person_emits_mic_only_frames_from_odd_chunks() {
+        let mut a = FrameAligner::new(false);
+        push_chunked(1_650, |s| a.push_mic(s));
+        a.push_loopback(&[1.0; 500]);
+        let frames = drain(&mut a);
+        assert_eq!(frames.len(), 10);
+        for (k, f) in frames.iter().enumerate() {
+            assert_eq!(f.mic, ramp(k * 160, 160));
+            assert!(f.loopback.is_empty());
+        }
+        assert_eq!(a.queued(), (50, 0));
+    }
+
+    #[test]
+    fn online_pairs_are_aligned_in_lock_step() {
+        let mut a = FrameAligner::new(true);
+        let mut frames = Vec::new();
+        // Interleave mic and loopback chunks of different odd sizes.
+        let mut mic_pos = 0;
+        let mut lb_pos = 0;
+        for i in 0..200 {
+            let m = CHUNKS[i % CHUNKS.len()];
+            let l = CHUNKS[(i + 3) % CHUNKS.len()];
+            a.push_mic(&ramp(mic_pos, m));
+            mic_pos += m;
+            a.push_loopback(&ramp(lb_pos, l));
+            lb_pos += l;
+            frames.extend(drain(&mut a));
+        }
+        assert!(!frames.is_empty());
+        for (k, f) in frames.iter().enumerate() {
+            assert_eq!(f.mic.len(), MEETING_FRAME_SAMPLES);
+            assert_eq!(f.loopback.len(), MEETING_FRAME_SAMPLES);
+            assert_eq!(f.mic, ramp(k * 160, 160), "mic frame {k}");
+            assert_eq!(f.loopback, f.mic, "loopback frame {k} misaligned");
+        }
+    }
+
+    #[test]
+    fn late_loopback_within_lag_is_waited_for() {
+        let mut a = FrameAligner::new(true);
+        push_chunked(800, |s| a.push_mic(s));
+        assert!(a.next_frame().is_none(), "must wait for loopback");
+        push_chunked(800, |s| a.push_loopback(s));
+        let frames = drain(&mut a);
+        assert_eq!(frames.len(), 5);
+        for (k, f) in frames.iter().enumerate() {
+            assert_eq!(f.loopback, ramp(k * 160, 160));
+            assert_eq!(f.mic, f.loopback);
+        }
+    }
+
+    #[test]
+    fn absent_loopback_is_zero_filled_by_mic_clock() {
+        let mut a = FrameAligner::with_limits(true, 320, 640, 4_000);
+        push_chunked(1_600, |s| a.push_mic(s));
+        let frames = drain(&mut a);
+        // 1600 mic samples, frames emitted until only `max_lag` + partial frame remain.
+        assert_eq!(frames.len(), 8);
+        for (k, f) in frames.iter().enumerate() {
+            assert_eq!(f.mic, ramp(k * 160, 160));
+            assert_eq!(f.loopback, vec![0.0; 160]);
+        }
+        assert_eq!(a.queued(), (320, 0));
+    }
+
+    #[test]
+    fn partial_loopback_is_padded_with_zeros() {
+        let mut a = FrameAligner::with_limits(true, 160, 640, 4_000);
+        a.push_mic(&ramp(0, 320));
+        a.push_loopback(&[0.5; 40]);
+        let f = a.next_frame().expect("zero-filled frame");
+        assert_eq!(&f.loopback[..40], &[0.5; 40]);
+        assert_eq!(&f.loopback[40..], &[0.0; 120]);
+    }
+
+    #[test]
+    fn loopback_lead_is_bounded() {
+        let mut a = FrameAligner::with_limits(true, 320, 640, 4_000);
+        push_chunked(10_000, |s| a.push_loopback(s));
+        let (_, lb) = a.queued();
+        assert_eq!(lb, 640);
+        // The newest samples are kept.
+        a.push_mic(&ramp(0, 160));
+        let f = a.next_frame().expect("frame");
+        assert_eq!(f.loopback, ramp(10_000 - 640, 160));
+    }
+
+    #[test]
+    fn mic_queue_is_bounded_dropping_oldest() {
+        let mut a = FrameAligner::with_limits(false, 320, 640, 1_000);
+        push_chunked(5_000, |s| a.push_mic(s));
+        assert_eq!(a.queued(), (1_000, 0));
+        let f = a.next_frame().expect("frame");
+        assert_eq!(f.mic, ramp(4_000, 160));
+    }
+
+    #[test]
+    fn frame_queue_drops_oldest_when_consumer_stalls() {
+        let q = FrameQueue::new(3);
+        for k in 0..10 {
+            q.push(MeetingFrame {
+                mic: vec![k as f32],
+                loopback: Vec::new(),
+            });
+        }
+        assert_eq!(q.len(), 3);
+        q.close();
+        let got: Vec<f32> = std::iter::from_fn(|| q.pop_blocking())
+            .map(|f| f.mic[0])
+            .collect();
+        assert_eq!(got, vec![7.0, 8.0, 9.0]);
+    }
+
+    #[test]
+    fn frame_queue_wakes_consumer_on_close() {
+        let q = Arc::new(FrameQueue::new(4));
+        let q2 = Arc::clone(&q);
+        let t = std::thread::spawn(move || q2.pop_blocking().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        q.close();
+        assert!(t.join().expect("join"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn online_call_fails_without_opening_streams_off_windows() {
+        let meter = WaveformMeter::new();
+        let res = start_meeting_capture(
+            MeetingCaptureConfig {
+                mode: MeetingCaptureMode::OnlineCall,
+                mic_device_id: None,
+                echo_cancellation: true,
+            },
+            meter,
+            Box::new(|_| {}),
+        );
+        assert!(matches!(res, Err(AudioError::StreamOpen(_))));
+    }
+}

@@ -1,11 +1,13 @@
 //! Windows 10/11 platform backend (`WH_KEYBOARD_LL`, UIA focus/integrity,
 //! sequence-checked clipboard paste, and Direct2D layered HUD pill).
 
+mod call_probe;
 mod focus_paste;
 mod hooks;
 mod hud;
 mod window_icon;
 
+pub use call_probe::mic_users;
 pub use window_icon::set_window_icons;
 
 use std::sync::Arc;

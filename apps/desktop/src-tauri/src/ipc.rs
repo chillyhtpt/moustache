@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use core_audio::{AudioDeviceInfo, CaptureEngine, CaptureHandle};
 use core_context::{
-    AppRule, DictionaryEntry, HistoryItem, HistoryStats, LearnedCandidate, PhoneticMatcher,
-    SnippetEntry, StyleProfile,
+    AppRule, DictionaryEntry, HistoryItem, HistoryStats, LearnedCandidate, MeetingDetail,
+    MeetingMode, MeetingSummary, PhoneticMatcher, SnippetEntry, SpeakerProfile, StyleProfile,
 };
 use core_platform::{
     GestureConfig, HudPosition, HudState, NativeHud, PasteConfig, PermissionOverview,
@@ -26,6 +26,10 @@ use tauri::State;
 use tauri_specta::{Builder, Event, collect_commands, collect_events};
 
 use crate::AppRuntime;
+use crate::meetings::{
+    ActiveMeetingInfo, CallDetectedEvent, MeetingEngine, MeetingSegmentEvent, MeetingStateEvent,
+    MeetingUpdatedEvent,
+};
 use crate::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -50,6 +54,10 @@ pub struct AppSettings {
     pub remove_fillers: bool,
     /// Keep a compact floating bar on screen between dictations.
     pub always_show_bar: bool,
+    /// Offer to take notes when a call starts (Teams, Zoom, Meet, ...).
+    pub meeting_detection: bool,
+    /// Remove the call audio from your microphone during online calls (AEC3).
+    pub meeting_echo_cancellation: bool,
 }
 
 impl Default for AppSettings {
@@ -68,6 +76,8 @@ impl Default for AppSettings {
             auto_update_check: true,
             remove_fillers: true,
             always_show_bar: true,
+            meeting_detection: true,
+            meeting_echo_cancellation: true,
         }
     }
 }
@@ -584,6 +594,194 @@ pub async fn search_history(
         .map_err(|e| e.to_string())
 }
 
+/* Meetings (Phase 3) */
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_meeting(
+    engine: State<'_, Arc<MeetingEngine>>,
+    mode: MeetingMode,
+    source_app: Option<String>,
+) -> Result<ActiveMeetingInfo, String> {
+    let auto = source_app.is_some();
+    engine.inner().start(mode, source_app, auto).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn stop_meeting(engine: State<'_, Arc<MeetingEngine>>) -> Result<Option<f64>, String> {
+    Ok(engine.inner().stop().await?.map(|id| id as f64))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_active_meeting(
+    engine: State<'_, Arc<MeetingEngine>>,
+) -> Result<Option<ActiveMeetingInfo>, String> {
+    Ok(engine.active_info().await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_pack_installed(engine: State<'_, Arc<MeetingEngine>>) -> Result<bool, String> {
+    Ok(engine.meeting_pack_installed())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_meetings(
+    runtime: State<'_, Arc<AppRuntime>>,
+    query: String,
+) -> Result<Vec<MeetingSummary>, String> {
+    runtime
+        .db
+        .list_meetings(&query, 300)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_meeting(
+    runtime: State<'_, Arc<AppRuntime>>,
+    id: f64,
+) -> Result<Option<MeetingDetail>, String> {
+    runtime
+        .db
+        .meeting_detail(id as i64)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn update_meeting_notes(
+    runtime: State<'_, Arc<AppRuntime>>,
+    id: f64,
+    notes: String,
+) -> Result<(), String> {
+    runtime
+        .db
+        .update_meeting_notes(id as i64, &notes)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn rename_meeting(
+    runtime: State<'_, Arc<AppRuntime>>,
+    id: f64,
+    title: String,
+) -> Result<(), String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("The title is empty.".into());
+    }
+    runtime
+        .db
+        .rename_meeting(id as i64, title)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_meeting(
+    runtime: State<'_, Arc<AppRuntime>>,
+    engine: State<'_, Arc<MeetingEngine>>,
+    id: f64,
+) -> Result<(), String> {
+    if engine
+        .active_info()
+        .await
+        .is_some_and(|a| a.id == id as i64)
+    {
+        return Err("Stop the meeting before you delete it.".into());
+    }
+    runtime
+        .db
+        .delete_meeting(id as i64)
+        .map_err(|e| e.to_string())
+}
+
+/// Renames a speaker; a remote voice is also enrolled for later meetings.
+#[tauri::command]
+#[specta::specta]
+pub async fn rename_meeting_speaker(
+    runtime: State<'_, Arc<AppRuntime>>,
+    speaker_id: f64,
+    name: String,
+) -> Result<bool, String> {
+    runtime
+        .db
+        .rename_meeting_speaker(speaker_id as i64, &name)
+        .map(|p| p.is_some())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn regenerate_meeting_notes(
+    engine: State<'_, Arc<MeetingEngine>>,
+    id: f64,
+) -> Result<(), String> {
+    engine.write_ai_notes(id as i64).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_markdown(
+    runtime: State<'_, Arc<AppRuntime>>,
+    id: f64,
+) -> Result<String, String> {
+    let detail = runtime
+        .db
+        .meeting_detail(id as i64)
+        .map_err(|e| e.to_string())?
+        .ok_or("Meeting not found.")?;
+    Ok(MeetingEngine::meeting_markdown(&detail))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_speaker_profiles(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<SpeakerProfile>, String> {
+    runtime
+        .db
+        .list_speaker_profiles()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_speaker_profile(
+    runtime: State<'_, Arc<AppRuntime>>,
+    id: f64,
+) -> Result<Vec<SpeakerProfile>, String> {
+    runtime
+        .db
+        .delete_speaker_profile(id as i64)
+        .map_err(|e| e.to_string())?;
+    runtime
+        .db
+        .list_speaker_profiles()
+        .map_err(|e| e.to_string())
+}
+
+/// Call prompt window: the detected app name, or `None`.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_detected_call(
+    engine: State<'_, Arc<MeetingEngine>>,
+) -> Result<Option<String>, String> {
+    Ok(engine.detected_app())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn dismiss_call_prompt(engine: State<'_, Arc<MeetingEngine>>) -> Result<(), String> {
+    engine.close_call_prompt();
+    Ok(())
+}
+
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -625,6 +823,22 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             upsert_snippet,
             delete_snippet,
             search_history,
+            start_meeting,
+            stop_meeting,
+            get_active_meeting,
+            meeting_pack_installed,
+            list_meetings,
+            get_meeting,
+            update_meeting_notes,
+            rename_meeting,
+            delete_meeting,
+            rename_meeting_speaker,
+            regenerate_meeting_notes,
+            meeting_markdown,
+            list_speaker_profiles,
+            delete_speaker_profile,
+            get_detected_call,
+            dismiss_call_prompt,
         ])
         .events(collect_events![
             SettingsUpdatedEvent,
@@ -635,6 +849,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             MicLevelEvent,
             crate::updater::UpdateAvailableEvent,
             crate::updater::UpdateProgressEvent,
+            MeetingSegmentEvent,
+            MeetingStateEvent,
+            MeetingUpdatedEvent,
+            CallDetectedEvent,
         ])
 }
 

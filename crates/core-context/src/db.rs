@@ -91,6 +91,8 @@ pub enum ContextError {
     Migration(#[from] rusqlite_migration::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid input: {0}")]
+    Invalid(String),
 }
 
 static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
@@ -98,6 +100,7 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         M::up(include_str!("../migrations/001_init.sql")),
         M::up(include_str!("../migrations/002_polish_presets.sql")),
         M::up(include_str!("../migrations/003_polish_note.sql")),
+        M::up(include_str!("../migrations/004_meetings.sql")),
     ])
 });
 

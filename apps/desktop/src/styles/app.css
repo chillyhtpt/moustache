@@ -851,3 +851,103 @@ details.advanced .advanced-body {
     flex-wrap: wrap;
   }
 }
+
+/* Meetings */
+.meeting-row {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.meeting-live {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 12px;
+  align-items: start;
+}
+.meeting-live > .card + .card {
+  margin-top: 0;
+}
+.transcript {
+  max-height: 62vh;
+  overflow-y: auto;
+}
+.transcript .line {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  user-select: text;
+}
+.transcript .line:last-child {
+  border-bottom: none;
+}
+.transcript .who {
+  font-weight: 700;
+  color: var(--text);
+}
+.transcript .line.self .who {
+  color: var(--accent);
+}
+.transcript .when {
+  color: var(--text-3);
+  font-size: 12px;
+  justify-self: end;
+}
+.transcript .line > div {
+  grid-column: 1 / -1;
+  margin-top: 2px;
+  white-space: pre-wrap;
+}
+.notes-text {
+  white-space: pre-wrap;
+  margin-top: 10px;
+  line-height: 1.55;
+  user-select: text;
+}
+.title-input {
+  width: 100%;
+  font-family: var(--font-serif);
+  font-size: 26px;
+  font-weight: 700;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 2px 6px;
+  margin-left: -7px;
+}
+.title-input:hover,
+.title-input:focus {
+  border-color: var(--border-strong);
+  outline: none;
+}
+.speaker-pill {
+  cursor: pointer;
+  color: var(--text);
+}
+.speaker-pill:hover {
+  border-color: var(--accent);
+}
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  display: inline-block;
+}
+.call-prompt {
+  height: 100vh;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-sizing: border-box;
+}
+@media (max-width: 1000px) {
+  .meeting-live {
+    grid-template-columns: 1fr;
+  }
+}

@@ -65,7 +65,7 @@ pub fn frontmost_window() -> Option<ActiveWindow> {
     })
 }
 
-fn window_title(hwnd: HWND) -> Option<String> {
+pub(super) fn window_title(hwnd: HWND) -> Option<String> {
     let mut buf = [0u16; 512];
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
     (len > 0).then(|| {
@@ -75,7 +75,7 @@ fn window_title(hwnd: HWND) -> Option<String> {
     })
 }
 
-fn process_exe_name(pid: u32) -> Option<String> {
+pub(super) fn process_exe_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }

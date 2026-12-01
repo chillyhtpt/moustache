@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { type AppSettings_Serialize, commands } from "./bindings";
 import { DictionaryPage } from "./components/DictionaryPage";
 import { HomePage } from "./components/HomePage";
+import { MeetingsPage } from "./components/MeetingsPage";
 import { SettingsPage, type SettingsSection } from "./components/SettingsPage";
 import { SetupWizard } from "./components/SetupWizard";
 import { SnippetsPage } from "./components/SnippetsPage";
@@ -10,7 +11,7 @@ import { Icon } from "./components/ui";
 import { formatError } from "./lib/format";
 import { AppProvider, useApp } from "./lib/state";
 
-export type View = "home" | "dictionary" | "snippets" | "style" | "settings";
+export type View = "home" | "meetings" | "dictionary" | "snippets" | "style" | "settings";
 
 export function App() {
   const [initial, setInitial] = useState<AppSettings_Serialize | null>(null);
@@ -71,6 +72,7 @@ function Shell() {
       />
       <main className="main">
         {view === "home" && <HomePage onOpenSettings={openSettings} />}
+        {view === "meetings" && <MeetingsPage onOpenSettings={openSettings} />}
         {view === "dictionary" && <DictionaryPage />}
         {view === "snippets" && <SnippetsPage />}
         {view === "style" && <StylePage />}
@@ -86,8 +88,9 @@ function Shell() {
   );
 }
 
-const NAV: { id: View; label: string; icon: "home" | "book" | "snippet" | "style" }[] = [
+const NAV: { id: View; label: string; icon: "home" | "people" | "book" | "snippet" | "style" }[] = [
   { id: "home", label: "Home", icon: "home" },
+  { id: "meetings", label: "Meetings", icon: "people" },
   { id: "dictionary", label: "Dictionary", icon: "book" },
   { id: "snippets", label: "Snippets", icon: "snippet" },
   { id: "style", label: "Style", icon: "style" },

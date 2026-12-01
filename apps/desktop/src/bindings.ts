@@ -48,12 +48,34 @@ export const commands = {
 	upsertSnippet: (trigger: string, expansion: string, options?: InvokeOptions) => __TAURI_INVOKE<SnippetEntry[]>("upsert_snippet", { trigger, expansion }, options),
 	deleteSnippet: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SnippetEntry[]>("delete_snippet", { id }, options),
 	searchHistory: (query: string, limit: number, options?: InvokeOptions) => __TAURI_INVOKE<HistoryItem_Serialize[]>("search_history", { query, limit }, options),
+	startMeeting: (mode: MeetingMode, sourceApp: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ActiveMeetingInfo_Serialize>("start_meeting", { mode, sourceApp }, options),
+	stopMeeting: (options?: InvokeOptions) => __TAURI_INVOKE<number | null>("stop_meeting", undefined, options),
+	getActiveMeeting: (options?: InvokeOptions) => __TAURI_INVOKE<ActiveMeetingInfo_Serialize | null>("get_active_meeting", undefined, options),
+	meetingPackInstalled: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("meeting_pack_installed", undefined, options),
+	listMeetings: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<MeetingSummary_Serialize[]>("list_meetings", { query }, options),
+	getMeeting: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<MeetingDetail_Serialize | null>("get_meeting", { id }, options),
+	updateMeetingNotes: (id: number | null, notes: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_meeting_notes", { id, notes }, options),
+	renameMeeting: (id: number | null, title: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("rename_meeting", { id, title }, options),
+	deleteMeeting: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_meeting", { id }, options),
+	/**  Renames a speaker; a remote voice is also enrolled for later meetings. */
+	renameMeetingSpeaker: (speakerId: number | null, name: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("rename_meeting_speaker", { speakerId, name }, options),
+	regenerateMeetingNotes: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("regenerate_meeting_notes", { id }, options),
+	meetingMarkdown: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("meeting_markdown", { id }, options),
+	listSpeakerProfiles: (options?: InvokeOptions) => __TAURI_INVOKE<SpeakerProfile[]>("list_speaker_profiles", undefined, options),
+	deleteSpeakerProfile: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerProfile[]>("delete_speaker_profile", { id }, options),
+	/**  Call prompt window: the detected app name, or `None`. */
+	getDetectedCall: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_detected_call", undefined, options),
+	dismissCallPrompt: (options?: InvokeOptions) => __TAURI_INVOKE<null>("dismiss_call_prompt", undefined, options),
 };
 
 /** Events */
 export const events = {
+	callDetectedEvent: makeEvent<CallDetectedEvent, CallDetectedEvent>("call-detected-event"),
 	downloadProgressEvent: makeEvent<DownloadProgressEvent, DownloadProgressEvent>("download-progress-event"),
 	hudStateChangedEvent: makeEvent<HudStateChangedEvent, HudStateChangedEvent>("hud-state-changed-event"),
+	meetingSegmentEvent: makeEvent<MeetingSegmentEvent_Serialize, MeetingSegmentEvent_Deserialize>("meeting-segment-event"),
+	meetingStateEvent: makeEvent<MeetingStateEvent_Serialize, MeetingStateEvent_Deserialize>("meeting-state-event"),
+	meetingUpdatedEvent: makeEvent<MeetingUpdatedEvent, MeetingUpdatedEvent>("meeting-updated-event"),
 	micLevelEvent: makeEvent<MicLevelEvent, MicLevelEvent>("mic-level-event"),
 	runtimeDiagnosticEvent: makeEvent<RuntimeDiagnosticEvent, RuntimeDiagnosticEvent>("runtime-diagnostic-event"),
 	settingsUpdatedEvent: makeEvent<SettingsUpdatedEvent_Serialize, SettingsUpdatedEvent_Deserialize>("settings-updated-event"),
@@ -63,6 +85,24 @@ export const events = {
 };
 
 /* Types */
+export type ActiveMeetingInfo = ActiveMeetingInfo_Serialize | ActiveMeetingInfo_Deserialize;
+
+export type ActiveMeetingInfo_Deserialize = {
+	id: number | null,
+	mode: MeetingMode,
+	startedAt: number | null,
+	sourceApp?: string | null,
+	title: string,
+};
+
+export type ActiveMeetingInfo_Serialize = {
+	id: number | null,
+	mode: MeetingMode,
+	startedAt: number | null,
+	sourceApp: string | null,
+	title: string,
+};
+
 export type AppInfo = {
 	version: string,
 	dataDir: string,
@@ -127,6 +167,10 @@ export type AppSettings_Deserialize = {
 	removeFillers?: boolean,
 	/**  Keep a compact floating bar on screen between dictations. */
 	alwaysShowBar?: boolean,
+	/**  Offer to take notes when a call starts (Teams, Zoom, Meet, ...). */
+	meetingDetection?: boolean,
+	/**  Remove the call audio from your microphone during online calls (AEC3). */
+	meetingEchoCancellation?: boolean,
 };
 
 export type AppSettings_Serialize = {
@@ -149,6 +193,10 @@ export type AppSettings_Serialize = {
 	removeFillers: boolean,
 	/**  Keep a compact floating bar on screen between dictations. */
 	alwaysShowBar: boolean,
+	/**  Offer to take notes when a call starts (Teams, Zoom, Meet, ...). */
+	meetingDetection: boolean,
+	/**  Remove the call audio from your microphone during online calls (AEC3). */
+	meetingEchoCancellation: boolean,
 };
 
 export type AudioDeviceInfo = {
@@ -159,7 +207,14 @@ export type AudioDeviceInfo = {
 	channels: number,
 };
 
+export type CallDetectedEvent = DetectedCall;
+
 export type CloudSttPreset = "openAiTranscribe" | "deepgramFlux" | "elevenLabsScribe";
+
+export type DetectedCall = {
+	/**  Friendly app name, for example "Microsoft Teams" or "Google Meet". */
+	app: string,
+};
 
 export type DiagnosticLevel = "info" | "warning";
 
@@ -299,6 +354,118 @@ export type LocalLlmTier =
 
 export type MatchKind = "domain" | "bundle_or_exe" | "app_name";
 
+export type MeetingDetail = MeetingDetail_Serialize | MeetingDetail_Deserialize;
+
+export type MeetingDetail_Deserialize = {
+	meeting: MeetingSummary_Deserialize,
+	userNotes: string,
+	aiNotes?: string | null,
+	speakers: MeetingSpeaker_Deserialize[],
+	segments: MeetingSegment_Deserialize[],
+};
+
+export type MeetingDetail_Serialize = {
+	meeting: MeetingSummary_Serialize,
+	userNotes: string,
+	aiNotes: string | null,
+	speakers: MeetingSpeaker_Serialize[],
+	segments: MeetingSegment_Serialize[],
+};
+
+export type MeetingMode = 
+/**  Microphone ("You") plus system audio of the call. */
+"online_call" | 
+/**  One shared microphone; speakers are separated by voice. */
+"in_person";
+
+export type MeetingSegment = MeetingSegment_Serialize | MeetingSegment_Deserialize;
+
+export type MeetingSegmentEvent = MeetingSegmentEvent_Serialize | MeetingSegmentEvent_Deserialize;
+
+export type MeetingSegmentEvent_Deserialize = {
+	meetingId: number | null,
+	segment: MeetingSegment_Deserialize,
+	speaker: MeetingSpeaker_Deserialize,
+};
+
+export type MeetingSegmentEvent_Serialize = {
+	meetingId: number | null,
+	segment: MeetingSegment_Serialize,
+	speaker: MeetingSpeaker_Serialize,
+};
+
+export type MeetingSegment_Deserialize = {
+	id: number | null,
+	speakerId?: number | null,
+	startMs: number | null,
+	endMs: number | null,
+	text: string,
+};
+
+export type MeetingSegment_Serialize = {
+	id: number | null,
+	speakerId: number | null,
+	startMs: number | null,
+	endMs: number | null,
+	text: string,
+};
+
+export type MeetingSpeaker = MeetingSpeaker_Serialize | MeetingSpeaker_Deserialize;
+
+export type MeetingSpeaker_Deserialize = {
+	id: number | null,
+	label: string,
+	profileId?: number | null,
+	isSelf: boolean,
+};
+
+export type MeetingSpeaker_Serialize = {
+	id: number | null,
+	label: string,
+	profileId: number | null,
+	isSelf: boolean,
+};
+
+/**  The active meeting changed (`None` = no meeting is recording). */
+export type MeetingStateEvent = MeetingStateEvent_Serialize | MeetingStateEvent_Deserialize;
+
+/**  The active meeting changed (`None` = no meeting is recording). */
+export type MeetingStateEvent_Deserialize = ActiveMeetingInfo_Deserialize | null;
+
+/**  The active meeting changed (`None` = no meeting is recording). */
+export type MeetingStateEvent_Serialize = ActiveMeetingInfo_Serialize | null;
+
+export type MeetingStatus = "recording" | "refining" | "ready" | "failed";
+
+export type MeetingSummary = MeetingSummary_Serialize | MeetingSummary_Deserialize;
+
+export type MeetingSummary_Deserialize = {
+	id: number | null,
+	createdAt: number | null,
+	endedAt?: number | null,
+	title: string,
+	mode: MeetingMode,
+	sourceApp?: string | null,
+	status: MeetingStatus,
+	/**  Matching transcript text when the list comes from a search. */
+	snippet?: string | null,
+};
+
+export type MeetingSummary_Serialize = {
+	id: number | null,
+	createdAt: number | null,
+	endedAt: number | null,
+	title: string,
+	mode: MeetingMode,
+	sourceApp: string | null,
+	status: MeetingStatus,
+	/**  Matching transcript text when the list comes from a search. */
+	snippet: string | null,
+};
+
+/**  A stored meeting changed (status, speakers, notes). */
+export type MeetingUpdatedEvent = number | null;
+
 /**  Live microphone level (0.0..=1.0) for the Microphone page and Setup Wizard. */
 export type MicLevelEvent = number | null;
 
@@ -383,6 +550,12 @@ export type SnippetEntry = {
 	id: number | null,
 	trigger: string,
 	expansion: string,
+};
+
+export type SpeakerProfile = {
+	id: number | null,
+	name: string,
+	samples: number,
 };
 
 /**  Style chosen per category on the Style screen. */
