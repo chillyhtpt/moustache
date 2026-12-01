@@ -6,6 +6,7 @@ members = [
   "crates/core-voice",
   "crates/core-context",
   "crates/core-meetings",
+  "crates/moustache-cli",
   "apps/desktop/src-tauri",
 ]
 
