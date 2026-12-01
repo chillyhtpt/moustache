@@ -7,10 +7,9 @@
 //!   explicitly toggles it.
 //! - Ignores Moustache-tagged events (`EventSourceUserData == MOUSTACHE_TAG`).
 
-use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{NonNull, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
 use std::time::Duration;
@@ -24,8 +23,8 @@ use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::{
-    HookEvent, HookHealth, HookOptions, KeyboardFilter, LLKHF_INJECTED_BIT, MOUSTACHE_TAG,
-    PlatformError, RawHookMsg, RawKeyInput, TriggerKey,
+    HookEvent, HookHealth, HookOptions, KeyboardFilter, MOUSTACHE_TAG, PlatformError, RawHookMsg,
+    RawKeyInput, TriggerKey,
 };
 
 const HOOK_QUEUE_CAPACITY: usize = 256;
@@ -59,6 +58,13 @@ unsafe extern "C" {
     fn IOObjectRelease(object: u32) -> i32;
     fn IOHIDGetModifierLockState(handle: u32, selector: i32, state: *mut bool) -> i32;
     fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRetain(cf: *const c_void) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+    fn CFRunLoopStop(rl: *const c_void);
 }
 
 unsafe extern "C" {
@@ -118,7 +124,7 @@ impl HealthState {
 
 pub struct MacOsHook {
     running: Arc<AtomicBool>,
-    run_loop: Arc<Mutex<Option<CFRetained<CFRunLoop>>>>,
+    run_loop: Arc<AtomicPtr<c_void>>,
     hook_handle: Option<JoinHandle<()>>,
     worker_handle: Option<JoinHandle<()>>,
     health: Arc<HealthState>,
@@ -128,7 +134,7 @@ impl Default for MacOsHook {
     fn default() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
-            run_loop: Arc::new(Mutex::new(None)),
+            run_loop: Arc::new(AtomicPtr::new(null_mut())),
             hook_handle: None,
             worker_handle: None,
             health: Arc::new(HealthState::default()),
@@ -314,13 +320,12 @@ impl MacOsHook {
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.health.active.store(false, Ordering::Release);
-        if let Some(rl) = self
-            .run_loop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            rl.stop();
+        let rl_ptr = self.run_loop.swap(null_mut(), Ordering::AcqRel);
+        if !rl_ptr.is_null() {
+            unsafe {
+                CFRunLoopStop(rl_ptr);
+                CFRelease(rl_ptr);
+            }
         }
         if let Some(h) = self.hook_handle.take() {
             let _ = h.join();
@@ -372,7 +377,7 @@ fn tap_thread(
     prod: HeapProd<MacWorkerMsg>,
     worker: Thread,
     running: Arc<AtomicBool>,
-    run_loop_slot: Arc<Mutex<Option<CFRetained<CFRunLoop>>>>,
+    run_loop_slot: Arc<AtomicPtr<c_void>>,
     health: Arc<HealthState>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
 ) {
@@ -431,7 +436,12 @@ fn tap_thread(
         rl.add_source(Some(&source), kCFRunLoopCommonModes);
     }
     CGEvent::tap_enable(&tap, true);
-    *run_loop_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rl);
+    let rl_ptr = CFRetained::as_ptr(&rl).as_ptr().cast::<c_void>();
+    unsafe { CFRetain(rl_ptr) };
+    let prev = run_loop_slot.swap(rl_ptr, Ordering::AcqRel);
+    if !prev.is_null() {
+        unsafe { CFRelease(prev) };
+    }
     health.set_ok();
     let _ = ready.send(Ok(()));
 
@@ -439,6 +449,10 @@ fn tap_thread(
         CFRunLoop::run();
     }
 
+    let leftover = run_loop_slot.swap(null_mut(), Ordering::AcqRel);
+    if !leftover.is_null() {
+        unsafe { CFRelease(leftover) };
+    }
     CGEvent::tap_enable(&tap, false);
     TAP_PORT_PTR.store(null_mut(), Ordering::Release);
     unsafe { drop(Box::from_raw(ctx)) };
@@ -645,7 +659,5 @@ unsafe extern "C-unwind" fn tap_callback(
         }
     }
 
-    // Unused helper constant check kept explicit so LLKHF_INJECTED_BIT import stays clean.
-    let _ = Cell::new(LLKHF_INJECTED_BIT);
     event.as_ptr()
 }

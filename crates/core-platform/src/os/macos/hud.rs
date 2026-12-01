@@ -254,15 +254,13 @@ fn create_ui(mtm: MainThreadMarker, shared: &Arc<Mutex<SharedHud>>) -> Option<Hu
     let style = NSWindowStyleMask::NonactivatingPanel | NSWindowStyleMask::Borderless;
     let rect = CGRect::new(CGPoint::new(100.0, 40.0), CGSize::new(54.0, 10.0));
     let panel = NSPanel::alloc(mtm);
-    let panel = unsafe {
-        NSPanel::initWithContentRect_styleMask_backing_defer(
-            panel,
-            rect,
-            style,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        panel,
+        rect,
+        style,
+        NSBackingStoreType::Buffered,
+        false,
+    );
     panel.setFloatingPanel(true);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setOpaque(false);

@@ -5,14 +5,12 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::Duration;
 
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace};
-use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CFString, CFType, kCFRunLoopCommonModes,
-};
+use objc2_core_foundation::{CFRetained, CFRunLoop, CFString, CFType, kCFRunLoopCommonModes};
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventTapLocation};
 use objc2_foundation::NSString;
 
@@ -47,7 +45,9 @@ unsafe extern "C" {
         refcon: *mut c_void,
     ) -> i32;
     fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> *mut c_void;
+    fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+    fn CFRunLoopStop(rl: *const c_void);
 }
 
 fn ax_copy_string(el: AXUIElementRef, attr: &str) -> Option<String> {
@@ -244,13 +244,26 @@ pub fn watch_post_paste_edits(
                     unsafe {
                         rl.add_source(Some(src), kCFRunLoopCommonModes);
                     }
-                    let rl_stop = rl.clone();
+                    let rl_ptr = CFRetained::as_ptr(&rl).as_ptr().cast::<c_void>();
+                    unsafe { CFRetain(rl_ptr) };
+                    let rl_atomic = Arc::new(AtomicPtr::new(rl_ptr));
+                    let rl_stop = Arc::clone(&rl_atomic);
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(capped_ms));
                         done.store(true, Ordering::Release);
-                        rl_stop.stop();
+                        let p = rl_stop.swap(null_mut(), Ordering::AcqRel);
+                        if !p.is_null() {
+                            unsafe {
+                                CFRunLoopStop(p);
+                                CFRelease(p);
+                            }
+                        }
                     });
                     CFRunLoop::run();
+                    let leftover = rl_atomic.swap(null_mut(), Ordering::AcqRel);
+                    if !leftover.is_null() {
+                        unsafe { CFRelease(leftover) };
+                    }
                 }
             }
             unsafe {
@@ -259,7 +272,6 @@ pub fn watch_post_paste_edits(
                 CFRelease(ax_app);
                 drop(Box::from_raw(ctx));
             }
-            let _ = CFMachPort::type_id();
         })
         .ok();
 }
