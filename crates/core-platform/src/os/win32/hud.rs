@@ -48,7 +48,7 @@ struct SharedHud {
 }
 
 struct WindowRender {
-    factory: ID2D1Factory,
+    _factory: ID2D1Factory,
     target: ID2D1DCRenderTarget,
     phase: f32,
 }
@@ -209,7 +209,7 @@ fn hud_thread_main(
         *slot = Some((
             shared,
             WindowRender {
-                factory,
+                _factory: factory,
                 target,
                 phase: 0.0,
             },
