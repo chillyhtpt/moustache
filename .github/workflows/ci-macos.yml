@@ -49,7 +49,7 @@ jobs:
 
       - name: Build Unsigned macOS App & DMG
         working-directory: apps/desktop
-        run: pnpm tauri build --config src-tauri/tauri.macos.conf.json --config src-tauri/tauri.ci.conf.json
+        run: pnpm tauri build --config src-tauri/tauri.cli.macos.conf.json --config src-tauri/tauri.ci.conf.json
 
       - name: Verify Moustache.app, moustache-cli, and shared resources/bin
         run: |
