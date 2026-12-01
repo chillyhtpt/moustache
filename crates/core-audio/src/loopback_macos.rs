@@ -308,8 +308,7 @@ fn open_coreaudio_tap() -> Result<(TapCleanup, HeapCons<f32>, u32, usize), Audio
     let vals: [&AnyObject; 5] = [&agg_uid, &agg_name, &bool_yes, &bool_yes, &tap_list];
     let agg_dict: Retained<NSDictionary<NSString, AnyObject>> =
         NSDictionary::from_slices(&keys, &vals);
-    let cf_dict: &CFDictionary =
-        unsafe { &*Retained::as_ptr(&agg_dict).as_ptr().cast::<CFDictionary>() };
+    let cf_dict: &CFDictionary = unsafe { &*Retained::as_ptr(&agg_dict).cast::<CFDictionary>() };
 
     let mut agg_id: AudioObjectID = 0;
     let agg_status =
