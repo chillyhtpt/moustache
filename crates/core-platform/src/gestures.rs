@@ -50,6 +50,8 @@ pub enum CapsLockInput {
     KeyDown,
     KeyUp,
     DoubleTapTimeout(u64),
+    /// Click on the idle floating bar: start hands-free dictation.
+    HudStartClicked,
     HudStopClicked,
     HudCancelClicked,
     SemanticTurnCompleted,
@@ -125,6 +127,11 @@ impl CapsLockStateMachine {
             (Ph::Idle, In::KeyDown) => {
                 self.phase = Ph::Holding { pressed_at: now };
                 vec![Cmd::StartCapture(RecordingKind::PushToTalk)]
+            }
+
+            (Ph::Idle, In::HudStartClicked) => {
+                self.phase = Ph::HandsFreeLocked;
+                vec![Cmd::StartCapture(RecordingKind::HandsFree)]
             }
 
             (Ph::Holding { pressed_at }, In::KeyUp) => {
@@ -282,5 +289,21 @@ mod tests {
             );
             assert_eq!(sm.phase(), CapsLockPhase::Processing);
         }
+    }
+
+    #[test]
+    fn idle_bar_click_starts_hands_free_and_second_click_stops() {
+        let (mut sm, t0) = machine(SingleTapPolicy::Ignore);
+        assert_eq!(
+            sm.handle(CapsLockInput::HudStartClicked, t0),
+            vec![CapsLockCommand::StartCapture(RecordingKind::HandsFree)]
+        );
+        assert_eq!(sm.phase(), CapsLockPhase::HandsFreeLocked);
+        // A start click while busy does nothing.
+        assert!(sm.handle(CapsLockInput::HudStartClicked, t0).is_empty());
+        assert_eq!(
+            sm.handle(CapsLockInput::HudStopClicked, t0 + Duration::from_secs(2)),
+            vec![CapsLockCommand::FinishCapture]
+        );
     }
 }

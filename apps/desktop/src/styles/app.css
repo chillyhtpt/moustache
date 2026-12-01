@@ -12,9 +12,11 @@
   --text-2: #a69e92;
   --text-3: #7d766c;
   --accent: #e08b3c;
-  --accent-hover: #ea9a4f;
+  --accent-hover: #f4a860;
   --accent-soft: rgba(224, 139, 60, 0.14);
-  --accent-text: #1a1208;
+  --accent-text: #140c03;
+  /* Brighter copper for filled buttons: more contrast against dark text and the page. */
+  --accent-strong: #ec9a4e;
   --success: #7fb685;
   --success-soft: rgba(127, 182, 133, 0.14);
   --danger: #e0715c;
@@ -219,7 +221,8 @@ input[type="search"] {
 }
 .page-title {
   font-family: var(--font-serif);
-  font-size: 30px;
+  font-size: 28px;
+  white-space: nowrap;
   font-weight: 700;
   margin: 0 0 4px;
   letter-spacing: -0.01em;
@@ -277,7 +280,22 @@ input[type="search"] {
 .grid-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
   gap: 12px;
+}
+/* Cards in a grid row must not get the stacked-card top margin (it made the stat cards uneven). */
+.grid-3 > .card + .card,
+.grid-2 > .card + .card {
+  margin-top: 0;
+}
+/* Labels above side-by-side inputs stay on one line so the inputs share one baseline. */
+.form-row {
+  align-items: end;
+}
+.form-row .label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .grid-2 {
   display: grid;
@@ -320,12 +338,17 @@ input[type="search"] {
   cursor: default;
 }
 .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
   color: var(--accent-text);
+  font-weight: 700;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 2px rgba(0, 0, 0, 0.35);
 }
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 .btn-ghost {
   background: transparent;
@@ -555,8 +578,19 @@ kbd {
 }
 
 /* Home */
+.grid-3 > .stat {
+  height: 100%;
+}
 .stat {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
   padding: 16px 18px;
+  min-height: 92px;
+}
+.stat-label {
+  white-space: nowrap;
 }
 .stat-value {
   font-family: var(--font-display);
@@ -579,7 +613,7 @@ kbd {
 .feed-item {
   position: relative;
   display: grid;
-  grid-template-columns: 64px 1fr;
+  grid-template-columns: 64px 1fr auto;
   gap: 14px;
   padding: 12px 14px;
   border-radius: var(--radius-sm);
@@ -600,14 +634,39 @@ kbd {
   word-break: break-word;
 }
 .feed-actions {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  display: none;
-  gap: 4px;
-}
-.feed-item:hover .feed-actions {
   display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.icon-btn:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+.icon-btn.done {
+  color: var(--success);
+}
+.feed-actions .reveal {
+  visibility: hidden;
+}
+.feed-item:hover .feed-actions .reveal,
+.feed-item:focus-within .feed-actions .reveal {
+  visibility: visible;
+}
+.pill-warn {
+  color: var(--text-2);
+  border-style: dashed;
 }
 .empty {
   text-align: center;

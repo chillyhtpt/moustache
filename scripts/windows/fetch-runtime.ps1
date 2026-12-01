@@ -4,7 +4,8 @@
   apps/desktop/src-tauri/resources/bin and verifies their SHA-256 checksums.
 
   - k2-fsa/sherpa-onnx v2.0.3 (shared, MD, no-tts): speech recognition + onnxruntime
-  - ggml-org/llama.cpp b12900 (win-cpu-x64): llama-server for Built-In Local AI
+  - ggml-org/llama.cpp b12900 (win-vulkan-x64): llama-server for Built-In Local AI
+    (Vulkan GPU backend + dynamic CPU backends; falls back to CPU without a Vulkan device)
 
   Third-party binaries stay isolated in resources/bin so first-party binaries
   remain the only files that need code signing.
@@ -31,11 +32,13 @@ Get-Verified "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/$sh
 tar -xjf $sherpaArchive -C $Work
 Copy-Item (Join-Path $Work "$sherpaName/lib/*.dll") $Bin
 
-# llama.cpp b12900 (CPU x64). Digest from the GitHub release asset metadata.
+# llama.cpp b12900 (Vulkan x64). Digest from the GitHub release asset metadata.
+# The zip loads ggml-vulkan.dll and the ggml-cpu-*.dll variants at run time, so a PC
+# without a Vulkan driver uses the CPU backend automatically.
 $llamaTag = "b12900"
 $llamaZip = Join-Path $Work "llama.zip"
-Get-Verified "https://github.com/ggml-org/llama.cpp/releases/download/$llamaTag/llama-$llamaTag-bin-win-cpu-x64.zip" `
-  "a42bf47b04636cc41a7bde6f3c8da2ce42435d8d8f5403123dc172aaf64316cc" $llamaZip
+Get-Verified "https://github.com/ggml-org/llama.cpp/releases/download/$llamaTag/llama-$llamaTag-bin-win-vulkan-x64.zip" `
+  "7434b12aca65439475cf5c91d7cc48d08c3e4ee13ca804aaab0dc21aae9e4585" $llamaZip
 $llamaDir = Join-Path $Work "llama"
 Expand-Archive -Path $llamaZip -DestinationPath $llamaDir
 Copy-Item (Join-Path $llamaDir "llama-server.exe") $Bin
@@ -43,7 +46,7 @@ Get-ChildItem -Path $llamaDir -Filter "*.dll" | Where-Object { $_.Name -notlike 
 Copy-Item (Join-Path $llamaDir "LICENSE-LLVM-OpenMP") (Join-Path $Bin "LICENSE-LLVM-OpenMP.txt")
 Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ggml-org/llama.cpp/$llamaTag/LICENSE" -OutFile (Join-Path $Bin "LICENSE-llama.cpp.txt")
 
-foreach ($required in @("sherpa-onnx-c-api.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll", "llama-server.exe", "llama-server-impl.dll", "llama.dll", "ggml-base.dll")) {
+foreach ($required in @("sherpa-onnx-c-api.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll", "llama-server.exe", "llama-server-impl.dll", "llama.dll", "ggml-base.dll", "ggml-vulkan.dll", "ggml-cpu-haswell.dll")) {
   if (-not (Test-Path (Join-Path $Bin $required))) { throw "Missing $required in resources/bin" }
 }
 Remove-Item -Recurse -Force $Work

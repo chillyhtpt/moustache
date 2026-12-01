@@ -26,6 +26,8 @@ pub struct HistoryItem {
     pub language: Option<String>,
     pub stt_provider: String,
     pub llm_provider: Option<String>,
+    /// Set when AI Polish was expected but the raw text was used (for example a timeout).
+    pub polish_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -54,6 +56,7 @@ pub struct HistoryInsert {
     pub language: Option<String>,
     pub stt_provider: String,
     pub llm_provider: Option<String>,
+    pub polish_note: Option<String>,
     pub audio_ms: i64,
     pub stt_ms: i64,
     pub llm_ms: i64,
@@ -94,6 +97,7 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::new(vec![
         M::up(include_str!("../migrations/001_init.sql")),
         M::up(include_str!("../migrations/002_polish_presets.sql")),
+        M::up(include_str!("../migrations/003_polish_note.sql")),
     ])
 });
 
@@ -471,8 +475,8 @@ impl ContextDatabase {
             "INSERT INTO history (
                 created_at, mode, app_name, bundle_or_exe, browser_domain,
                 applied_rule_id, raw_text, final_text, language, stt_provider,
-                llm_provider, audio_ms, stt_ms, llm_ms
-             ) VALUES (unixepoch(), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                llm_provider, audio_ms, stt_ms, llm_ms, polish_note
+             ) VALUES (unixepoch(), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 item.mode,
                 item.app_name,
@@ -487,11 +491,12 @@ impl ContextDatabase {
                 item.audio_ms,
                 item.stt_ms,
                 item.llm_ms,
+                item.polish_note,
             ],
         )?;
         let row_id = conn.last_insert_rowid();
         let inserted = conn.query_row(
-            "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider
+            "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note
              FROM history WHERE id = ?1",
             [row_id],
             row_to_history,
@@ -545,7 +550,7 @@ impl ContextDatabase {
         let limit = i64::from(limit.clamp(1, 200));
         if trimmed.is_empty() {
             let mut stmt = conn.prepare(
-                "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider
+                "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note
                  FROM history ORDER BY created_at DESC, id DESC LIMIT ?1",
             )?;
             let rows = stmt
@@ -554,7 +559,7 @@ impl ContextDatabase {
             return Ok(rows);
         }
         let mut stmt = conn.prepare(
-            "SELECT h.id, h.created_at, h.mode, h.app_name, h.final_text, h.raw_text, h.language, h.stt_provider, h.llm_provider
+            "SELECT h.id, h.created_at, h.mode, h.app_name, h.final_text, h.raw_text, h.language, h.stt_provider, h.llm_provider, h.polish_note
              FROM history h
              JOIN history_fts f ON f.rowid = h.id
              WHERE history_fts MATCH ?1
@@ -608,6 +613,7 @@ fn row_to_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
         language: row.get(6)?,
         stt_provider: row.get(7)?,
         llm_provider: row.get(8)?,
+        polish_note: row.get(9)?,
     })
 }
 
@@ -643,6 +649,7 @@ mod tests {
             language: Some("en".into()),
             stt_provider: "parakeet-tdt-v3".into(),
             llm_provider: Some("local".into()),
+            polish_note: None,
             audio_ms: 1400,
             stt_ms: 95,
             llm_ms: 210,

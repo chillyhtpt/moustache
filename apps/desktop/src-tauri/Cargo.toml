@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Moustache: private voice typing for Windows with built-in local AI polish"
+description = "Moustache: private dictation for Windows with built-in local AI polish"
 authors = ["Moustache Contributors"]
 
 [build-dependencies]

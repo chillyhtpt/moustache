@@ -67,7 +67,7 @@ function WelcomeStep({ onNext }: { onNext: () => void }) {
   const { models, downloadPack, packProgress, settings, saveSettings } = useApp();
   const [withAi, setWithAi] = useState(true);
   const [started, setStarted] = useState(false);
-  const aiId = tierModelId("balanced");
+  const aiId = tierModelId("fast");
   const core = packStatus(models, CORE_VOICE_PACK);
   const ai = packStatus(models, [aiId]);
   const ids = withAi && !ai.installed ? [...CORE_VOICE_PACK, aiId] : CORE_VOICE_PACK;
@@ -77,7 +77,7 @@ function WelcomeStep({ onNext }: { onNext: () => void }) {
   const start = async () => {
     setStarted(true);
     if (withAi) {
-      await saveSettings({ llm: { ...settings.llm, preset: "local", localTier: "balanced" } });
+      await saveSettings({ llm: { ...settings.llm, preset: "local", localTier: "fast" } });
     }
     await downloadPack(ids);
   };
@@ -104,7 +104,7 @@ function WelcomeStep({ onNext }: { onNext: () => void }) {
           <div>
             <h3 className="card-title">Built-In Local AI Polish</h3>
             <p className="card-sub">
-              Qwen3.5 2B, {formatBytes(ai.total)}. Fixes punctuation and filler words in English, Dutch, Chinese and
+              Qwen3.5 0.8B, {formatBytes(ai.total)}. Fixes punctuation and filler words in English, Dutch, Chinese and
               Portuguese.
             </p>
           </div>
@@ -167,6 +167,7 @@ function ShortcutStep({ onBack, onNext }: { onBack: () => void; onNext: () => vo
   const { settings, saveSettings, lastTranscript } = useApp();
   const [holdDone, setHoldDone] = useState(false);
   const [handsFreeDone, setHandsFreeDone] = useState(false);
+  const [text, setText] = useState("");
   const seen = useRef(lastTranscript?.id ?? null);
   const boxRef = useRef<HTMLTextAreaElement>(null);
   const key = triggerLabel(settings.triggerKey);
@@ -180,13 +181,22 @@ function ShortcutStep({ onBack, onNext }: { onBack: () => void; onNext: () => vo
     seen.current = lastTranscript.id;
     if (lastTranscript.mode === "push_to_talk") setHoldDone(true);
     if (lastTranscript.mode === "hands_free") setHandsFreeDone(true);
+    // Moustache pastes into this box like into any other app. When the paste does not
+    // arrive (for example because the box did not have focus), show the words anyway.
+    const words = lastTranscript.finalText.trim();
+    if (!words) return;
+    const t = window.setTimeout(() => {
+      setText((current) => (current.includes(words) ? current : `${current}${current && !current.endsWith(" ") ? " " : ""}${words}`));
+      boxRef.current?.focus();
+    }, 400);
+    return () => window.clearTimeout(t);
   }, [lastTranscript]);
 
   return (
     <div>
       <span className="pill">Step 3 of 4</span>
-      <h1 className="wizard-title">Try your shortcut key</h1>
-      <p className="page-sub">Click in the box below, then try both ways of talking.</p>
+      <h1 className="wizard-title">Try your dictation key</h1>
+      <p className="page-sub">Your words appear in the box below. Try both ways of talking.</p>
       <div className="stack" style={{ marginTop: 24 }}>
         <div className={`check ${holdDone ? "done" : ""}`}>
           <span className="check-icon">{holdDone && <Icon name="check" size={14} />}</span>
@@ -197,10 +207,17 @@ function ShortcutStep({ onBack, onNext }: { onBack: () => void; onNext: () => vo
         <div className={`check ${handsFreeDone ? "done" : ""}`}>
           <span className="check-icon">{handsFreeDone && <Icon name="check" size={14} />}</span>
           <div>
-            Double-tap <kbd>{key}</kbd> to talk hands-free. Pause, or tap once, to stop.
+            Double-tap <kbd>{key}</kbd> to talk hands-free. Stop talking, or tap once, to finish.
           </div>
         </div>
-        <textarea ref={boxRef} className="textarea" placeholder="Your words appear here." aria-label="Test box" />
+        <textarea
+          ref={boxRef}
+          className="textarea"
+          placeholder="Your words appear here."
+          aria-label="Test box"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
         <div className="row">
           <label className="small muted" htmlFor="wiz-key">
             Prefer a different key?
@@ -210,7 +227,10 @@ function ShortcutStep({ onBack, onNext }: { onBack: () => void; onNext: () => vo
             className="select"
             style={{ width: 200 }}
             value={settings.triggerKey}
-            onChange={(e) => saveSettings({ triggerKey: e.target.value as TriggerKey })}
+            onChange={(e) => {
+              void saveSettings({ triggerKey: e.target.value as TriggerKey });
+              boxRef.current?.focus();
+            }}
           >
             {TRIGGER_KEYS.map((k) => (
               <option key={k.key} value={k.key}>
@@ -219,6 +239,7 @@ function ShortcutStep({ onBack, onNext }: { onBack: () => void; onNext: () => vo
             ))}
           </select>
         </div>
+        <p className="hint">The new key works right away. You do not need to restart Moustache.</p>
       </div>
       <Nav onBack={onBack} onNext={onNext} nextDisabled={!holdDone} skip={!holdDone} />
     </div>

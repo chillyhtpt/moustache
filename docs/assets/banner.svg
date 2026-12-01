@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Moustache: private voice typing for Windows">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Moustache: private dictation for Windows">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#1D1A17"/>
@@ -26,7 +26,7 @@
   </g>
   <text x="96" y="318" fill="#F5F1E8" font-family="Georgia, 'Times New Roman', serif" font-size="84" font-weight="700">Moustache</text>
   <text x="560" y="150" fill="#F5F1E8" font-family="'Segoe UI', system-ui, sans-serif" font-size="34" font-weight="600">Hold Caps Lock. Talk. Done.</text>
-  <text x="560" y="196" fill="#A69E92" font-family="'Segoe UI', system-ui, sans-serif" font-size="22">Private voice typing for every Windows app,</text>
+  <text x="560" y="196" fill="#A69E92" font-family="'Segoe UI', system-ui, sans-serif" font-size="22">Private dictation for every Windows app,</text>
   <text x="560" y="228" fill="#A69E92" font-family="'Segoe UI', system-ui, sans-serif" font-size="22">with built-in local AI polish. No account. No cloud.</text>
   <g font-family="'Segoe UI', system-ui, sans-serif" font-size="17" font-weight="600">
     <rect x="560" y="268" width="178" height="38" rx="19" fill="#E08B3C" fill-opacity="0.14" stroke="#E08B3C" stroke-opacity="0.4"/>

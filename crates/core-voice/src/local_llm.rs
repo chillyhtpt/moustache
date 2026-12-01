@@ -34,6 +34,9 @@ use crate::{ModelId, ResidencyTier, VoiceError};
 pub const DEFAULT_LOCAL_LLM_IDLE_TTL: Duration = Duration::from_secs(7 * 60);
 /// Maximum time allowed for a model to load before the start is abandoned.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Time one dictation waits for a cold model load before it uses the raw text.
+/// The load itself continues in the background, so the next dictation is fast.
+pub const LOCAL_MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTEXT_TOKENS: &str = "4096";
 
 #[cfg(windows)]
@@ -81,8 +84,10 @@ fn free_loopback_port() -> Result<u16, VoiceError> {
 }
 
 /// Builds the exact argument list for `llama-server` (without the API key).
-pub fn server_args(model_path: &Path, port: u16) -> Vec<String> {
-    vec![
+/// `gpu = true` offloads all layers to the Vulkan device when one exists (llama.cpp
+/// uses the CPU backend by itself when no device is present). `gpu = false` forces CPU.
+pub fn server_args(model_path: &Path, port: u16, gpu: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "--model".into(),
         model_path.display().to_string(),
         "--host".into(),
@@ -106,7 +111,18 @@ pub fn server_args(model_path: &Path, port: u16) -> Vec<String> {
         "--no-slots".into(),
         "--offline".into(),
         "--log-disable".into(),
-    ]
+    ];
+    if gpu {
+        args.extend(["--n-gpu-layers".into(), "99".into()]);
+    } else {
+        args.extend([
+            "--device".into(),
+            "none".into(),
+            "--n-gpu-layers".into(),
+            "0".into(),
+        ]);
+    }
+    args
 }
 
 #[cfg(windows)]
@@ -223,6 +239,13 @@ impl LocalLlmEngine {
         resolve_llama_server().is_some()
     }
 
+    /// Loads `tier` if needed and waits until the server is ready.
+    /// Callers wrap this in [`LOCAL_MODEL_LOAD_TIMEOUT`]; run it in a detached task
+    /// so a timeout never cancels a load that is still in progress.
+    pub async fn ensure_loaded(&self, tier: LocalLlmTier) -> Result<(), VoiceError> {
+        self.ensure_ready(tier).await.map(|_| ())
+    }
+
     pub async fn is_loaded(&self) -> bool {
         self.server.lock().await.is_some()
     }
@@ -272,8 +295,9 @@ impl LocalLlmEngine {
             .ok_or_else(|| VoiceError::ModelMissing(format!("{model_id:?}")))?;
 
         let mut last_err = VoiceError::Inference("local AI did not start".into());
-        for _attempt in 0..2 {
-            match self.spawn_and_wait(&exe, &model_path, model_id).await {
+        // Attempt 1 uses the GPU when available; attempt 2 forces the CPU backend.
+        for gpu in [true, false] {
+            match self.spawn_and_wait(&exe, &model_path, model_id, gpu).await {
                 Ok(running) => {
                     let out = (running.port, running.token.clone());
                     *guard = Some(running);
@@ -282,7 +306,10 @@ impl LocalLlmEngine {
                     self.touch();
                     return Ok(out);
                 }
-                Err(err) => last_err = err,
+                Err(err) => {
+                    tracing::warn!("local AI start failed (gpu={gpu}): {err}");
+                    last_err = err;
+                }
             }
         }
         Err(last_err)
@@ -293,11 +320,12 @@ impl LocalLlmEngine {
         exe: &Path,
         model_path: &Path,
         model_id: ModelId,
+        gpu: bool,
     ) -> Result<RunningServer, VoiceError> {
         let port = free_loopback_port()?;
         let token = random_token()?;
         let mut cmd = Command::new(exe);
-        cmd.args(server_args(model_path, port))
+        cmd.args(server_args(model_path, port, gpu))
             .env("LLAMA_API_KEY", &token)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -479,8 +507,12 @@ mod tests {
 
     #[test]
     fn args_bind_loopback_and_disable_thinking_without_leaking_token() {
-        let args = server_args(Path::new("m.gguf"), 41234);
+        let args = server_args(Path::new("m.gguf"), 41234, true);
         let joined = args.join(" ");
+        assert!(joined.contains("--n-gpu-layers 99"));
+        let cpu = server_args(Path::new("m.gguf"), 41234, false).join(" ");
+        assert!(cpu.contains("--device none"));
+        assert!(cpu.contains("--n-gpu-layers 0"));
         assert!(joined.contains("--host 127.0.0.1"));
         assert!(joined.contains("--port 41234"));
         assert!(joined.contains("--reasoning off"));

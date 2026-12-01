@@ -46,6 +46,34 @@ const PATHS: Record<IconName, string> = {
   "arrow-up": "M12 19V5M5 12l7-7 7 7",
 };
 
+/** Icon-only copy button with a short checkmark confirmation. */
+export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+  const [done, setDone] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setDone(true);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setDone(false), 1500);
+    } catch {
+      setDone(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      className={`icon-btn ${done ? "done" : ""}`}
+      onClick={copy}
+      aria-label={done ? "Copied" : label}
+      title={done ? "Copied" : label}
+    >
+      <Icon name={done ? "check" : "copy"} size={16} />
+    </button>
+  );
+}
+
 export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   return (
     <svg

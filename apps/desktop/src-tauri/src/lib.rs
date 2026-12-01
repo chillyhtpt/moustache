@@ -128,6 +128,7 @@ impl AppRuntime {
 
         let platform = create_host_backend();
         let _ = platform.set_position(settings.hud);
+        let _ = platform.set_always_visible(settings.always_show_bar);
 
         Ok(Self {
             db,
@@ -189,6 +190,7 @@ pub fn run() {
             builder.mount_events(app);
             orchestrator.bind_app(app.handle().clone());
             build_tray(app)?;
+            apply_native_window_icons(app);
 
             // Unload the local AI model after the idle TTL so baseline RAM stays low.
             let reaper = Arc::clone(&runtime.local_llm);
@@ -210,6 +212,22 @@ pub fn run() {
             runtime.local_llm.shutdown_blocking();
         }
     });
+}
+
+/// Sets the multi-resolution Moustache icon as both `ICON_BIG` (taskbar) and
+/// `ICON_SMALL` (title bar) so Windows never shows a blank or blurry icon.
+fn apply_native_window_icons(app: &tauri::App) {
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window("main")
+        && let Ok(hwnd) = window.hwnd()
+    {
+        core_platform::os::win32::set_window_icons(
+            hwnd.0 as isize,
+            include_bytes!("../icons/icon.ico"),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 fn show_main_window(app: &tauri::AppHandle) {

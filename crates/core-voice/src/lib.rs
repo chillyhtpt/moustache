@@ -21,7 +21,7 @@ pub use llm::{
     purge_legacy_anthropic_key, read_api_key, resolve_llm_target, sanitize_polish_output,
     save_api_key,
 };
-pub use local_llm::{LocalLlmEngine, LocalLlmProvider};
+pub use local_llm::{LOCAL_MODEL_LOAD_TIMEOUT, LocalLlmEngine, LocalLlmProvider};
 pub use manifest::{ModelArtifact, ModelId, ModelSpec, ResidencyTier, verified_manifest};
 pub use sherpa_ffi::{resolve_runtime_library, resolve_shared_onnxruntime_path};
 pub use stt::{

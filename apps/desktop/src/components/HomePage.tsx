@@ -13,7 +13,7 @@ import {
 import { triggerLabel } from "../lib/packs";
 import { useApp } from "../lib/state";
 import type { SettingsSection } from "./SettingsPage";
-import { Icon } from "./ui";
+import { CopyButton, Icon } from "./ui";
 
 export function HomePage({ onOpenSettings }: { onOpenSettings: (s: SettingsSection) => void }) {
   const { settings, coreReady, models, historyVersion, bumpHistory, toast, update } = useApp();
@@ -42,14 +42,6 @@ export function HomePage({ onOpenSettings }: { onOpenSettings: (s: SettingsSecti
     return out;
   }, [items]);
 
-  const copy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast("Copied to clipboard.");
-    } catch (e) {
-      toast(formatError(e));
-    }
-  };
   const remove = async (id: number | null) => {
     try {
       await commands.deleteHistoryItem(id);
@@ -165,30 +157,28 @@ export function HomePage({ onOpenSettings }: { onOpenSettings: (s: SettingsSecti
                   </div>
                   <div>
                     <div className="feed-text">{it.finalText}</div>
-                    {it.appName && (
+                    {(it.appName || it.llmProvider || it.polishNote) && (
                       <div className="row" style={{ marginTop: 6, gap: 6 }}>
-                        <span className="pill">{it.appName.replace(/\.exe$/i, "")}</span>
+                        {it.appName && <span className="pill">{it.appName.replace(/\.exe$/i, "")}</span>}
                         {it.llmProvider && <span className="pill">AI polished</span>}
+                        {it.polishNote && (
+                          <span className="pill pill-warn" title={`${it.polishNote}. Moustache pasted the text as heard.`}>
+                            Not polished
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
                   <div className="feed-actions">
+                    <CopyButton text={it.finalText} />
                     <button
                       type="button"
-                      className="btn btn-sm"
-                      onClick={() => copy(it.finalText)}
-                      aria-label="Copy"
-                    >
-                      <Icon name="copy" size={14} />
-                      Copy
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
+                      className="icon-btn reveal"
                       onClick={() => remove(it.id)}
                       aria-label="Delete"
+                      title="Delete"
                     >
-                      <Icon name="trash" size={14} />
+                      <Icon name="trash" size={16} />
                     </button>
                   </div>
                 </article>

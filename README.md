@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="Moustache: private voice typing for Windows" width="100%" />
+<img src="docs/assets/banner.svg" alt="Moustache: private dictation for Windows" width="100%" />
 
 <br />
 
@@ -9,8 +9,9 @@
 [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-2D2823)](https://github.com/chillyhtpt/moustache/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2D2823)](Cargo.toml)
 
-**Hold Caps Lock, talk, and let go. Moustache types your words into any app.**<br />
-Speech recognition and AI clean-up run on your own computer. No account, no subscription, no cloud.
+**Hold one key, talk, and let go. Moustache types your words into any app.**<br />
+Private dictation for Windows. Speech recognition and AI clean-up run on your own computer.<br />
+No account, no subscription, no cloud.
 
 ### [Download for Windows](https://github.com/chillyhtpt/moustache/releases/latest)
 
@@ -20,9 +21,11 @@ Speech recognition and AI clean-up run on your own computer. No account, no subs
 
 ## What Moustache does
 
-- **Voice typing in every app.** Slack, Teams, Outlook, Word, your browser, your code editor.
-- **One key.** Hold <kbd>Caps Lock</kbd> to talk. Double-tap it for hands-free. You can pick another key.
-- **Built-in Local AI Polish.** A small AI model on your computer removes "um" and "uh", fixes punctuation and applies your style. It keeps your language: English stays English, Dutch stays Dutch, Chinese stays Chinese, Portuguese stays Portuguese. It never answers your questions or adds facts.
+- **Dictation in every app.** Slack, Teams, Outlook, Word, your browser, your code editor.
+- **One key.** Hold <kbd>Caps Lock</kbd> to talk. Double-tap it for hands-free. You can pick another key, for example <kbd>Insert</kbd>, and it works right away.
+- **Compact floating bar.** A small bar at the bottom of the screen shows when Moustache listens. Click it to start or stop. It hides during full-screen apps.
+- **Clean text, instantly.** Moustache removes "um" and "uh" in about a millisecond, also with AI Polish off.
+- **Built-in Local AI Polish.** A small AI model on your computer fixes punctuation and applies your style. It uses your graphics card (Vulkan) when it can, and the processor when it cannot. It keeps your language: English stays English, Dutch stays Dutch, Chinese stays Chinese, Portuguese stays Portuguese. It never answers your questions or adds facts.
 - **Many languages.** 25 European languages out of the box. Add the Extra Languages Pack for 99+ languages, including Chinese, Japanese and Arabic.
 - **Learns your words.** Add names and terms to the Dictionary. When you fix a word after pasting, Moustache suggests it for you.
 - **Snippets.** Say "my address" and Moustache types the full address.
@@ -89,8 +92,8 @@ Releases: every push to `main` that changes code builds, signs and publishes a n
 
 ### Suggested GitHub settings
 
-- **Description:** Private voice typing for Windows. Hold Caps Lock, talk, done. Built-in local AI polish, no account, no cloud.
-- **Topics:** `voice-typing`, `dictation`, `speech-to-text`, `windows`, `tauri`, `rust`, `local-ai`, `llama-cpp`, `whisper`, `parakeet`, `privacy`, `offline`
+- **Description:** Private dictation for Windows. Hold one key, talk, done. Built-in local AI polish, no account, no cloud.
+- **Topics:** `dictation`, `voice-to-text`, `speech-to-text`, `windows`, `tauri`, `rust`, `local-ai`, `llama-cpp`, `whisper`, `parakeet`, `privacy`, `offline`
 
 ## License
 

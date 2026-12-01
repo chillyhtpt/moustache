@@ -76,10 +76,12 @@ All three repositories reported `gated: false` and `license:apache-2.0` on 2026-
 | Item | Value |
 | :--- | :--- |
 | Release | `ggml-org/llama.cpp` tag **`b12900`** (published `2026-12-01T14:18:39Z`) |
-| Asset | `llama-b12900-bin-win-cpu-x64.zip` |
-| Size | `25,441,198` bytes |
-| SHA-256 | `a42bf47b04636cc41a7bde6f3c8da2ce42435d8d8f5403123dc172aaf64316cc` (GitHub asset digest, re-hashed locally) |
-| Bundled files | `llama-server.exe`, `llama-server-impl.dll`, `llama-common.dll`, `llama.dll`, `mtmd.dll`, `ggml*.dll` (CPU variants, no RPC), `libomp.dll` + licenses |
+| Asset | `llama-b12900-bin-win-vulkan-x64.zip` (Vulkan build, since v2.1.2) |
+| Size | `40,135,059` bytes |
+| SHA-256 | `7434b12aca65439475cf5c91d7cc48d08c3e4ee13ca804aaab0dc21aae9e4585` (GitHub asset digest, re-hashed locally on 2026-12-01) |
+| Bundled files | `llama-server.exe`, `llama-server-impl.dll`, `llama-common.dll`, `llama.dll`, `mtmd.dll`, `ggml-base.dll`, `ggml-vulkan.dll`, `ggml-cpu-*.dll` (dynamic CPU variants), `libomp.dll` + licenses. No RPC files. |
+| GPU / CPU | `ggml-vulkan.dll` and the CPU variants load at run time. Without a Vulkan driver (`vulkan-1.dll`) or device, llama.cpp skips the Vulkan backend and runs on the CPU. If the server still exits during load, Moustache retries once with `--device none` (CPU only). |
+| Previous asset | `llama-b12900-bin-win-cpu-x64.zip`, SHA-256 `a42bf47b04636cc41a7bde6f3c8da2ce42435d8d8f5403123dc172aaf64316cc` (v2.1.0 - v2.1.1) |
 | Fetch script | `scripts/windows/fetch-runtime.ps1` (verifies the SHA-256 before use) |
 
 Note: the repository's "latest" release (`v1.1.0`) has no Windows binaries attached. The `bNNNNN` build releases carry them, so Moustache pins a build tag.
@@ -91,7 +93,7 @@ Note: the repository's "latest" release (`v1.1.0`) has no Windows binaries attac
 - **No orphan processes:** on Windows the child is assigned to a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When Moustache exits for any reason, including a crash or a forced kill, Windows closes the job handle and kills the child. The child is also killed explicitly on idle eviction, model removal, update install, uninstall and `RunEvent::Exit`. The NSIS hooks stop any `llama-server.exe` that runs from the install folder before files change.
 - **RAM hygiene:** registered in `FileModelManager` as `OnDemandTtl`. A background task unloads the model after 7 minutes idle, so baseline RAM returns to near zero.
 - **Thinking disabled:** `--reasoning off`, `--reasoning-budget 0`, `--chat-template-kwargs {"enable_thinking":false}` at start, and `chat_template_kwargs.enable_thinking=false` on every request. Any `<think>` block that still appears is stripped; an unterminated one makes Moustache paste the raw text.
-- **Guardrails:** temperature `0.1`, few-shot examples (an English question that is cleaned, not answered, and a Dutch self-correction), a strict system prompt (keep the speaker's language, never answer or add facts), and an output check that rejects answers (output much longer or much shorter than the input). Inference over 4 s falls back to the raw dictation.
+- **Guardrails:** temperature `0.1`, few-shot examples (an English question that is cleaned, not answered, and a Dutch self-correction), a strict system prompt (keep the speaker's language, never answer or add facts), and an output check that rejects answers (output much longer or much shorter than the input). A cold model load may take up to 10 s (separate from inference). Inference over 4 s falls back to the raw dictation, and History marks that transcript with a "Not polished" badge and the reason.
 
 ### Storage and upgrades
 

@@ -61,10 +61,10 @@ impl LlmPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalLlmTier {
-    /// Qwen3.5-0.8B (~533 MB).
-    Fast,
-    /// Qwen3.5-2B (~1.28 GB). Recommended default.
+    /// Qwen3.5-0.8B (~533 MB). Default since v2.1.2: fast on CPU and GPU.
     #[default]
+    Fast,
+    /// Qwen3.5-2B (~1.28 GB). Opt-in, better wording, slower on CPU.
     Balanced,
     /// Gemma 4 E2B-it QAT (~3.35 GB).
     Deep,
@@ -164,7 +164,7 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             preset: LlmPreset::Local,
-            local_tier: LocalLlmTier::Balanced,
+            local_tier: LocalLlmTier::Fast,
             openrouter_model: String::new(),
             ollama_model: String::new(),
             ollama_base_url: None,

@@ -55,6 +55,8 @@ pub enum HudState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudClickAction {
+    /// Click on the idle bar: start hands-free dictation.
+    Start,
     Stop,
     Cancel,
 }
@@ -114,4 +116,9 @@ pub trait NativeHud: Send + Sync {
     fn set_position(&self, pos: HudPosition) -> Result<(), HudError>;
     fn attach_meter(&self, meter: Arc<WaveformMeter>);
     fn on_click(&self, callback: Arc<dyn Fn(HudClickAction) + Send + Sync>);
+    /// Keeps a compact idle bar on screen between dictations ("Always show compact
+    /// floating bar"). Backends without an idle bar ignore it.
+    fn set_always_visible(&self, _on: bool) -> Result<(), HudError> {
+        Ok(())
+    }
 }

@@ -123,6 +123,10 @@ export type AppSettings_Deserialize = {
 	onboardingCompleted?: boolean,
 	/**  Check GitHub Releases for updates at startup and every 12 hours. */
 	autoUpdateCheck?: boolean,
+	/**  Instant filler cleaner ("um", "uh") that also runs when AI Polish is off. */
+	removeFillers?: boolean,
+	/**  Keep a compact floating bar on screen between dictations. */
+	alwaysShowBar?: boolean,
 };
 
 export type AppSettings_Serialize = {
@@ -141,6 +145,10 @@ export type AppSettings_Serialize = {
 	onboardingCompleted: boolean,
 	/**  Check GitHub Releases for updates at startup and every 12 hours. */
 	autoUpdateCheck: boolean,
+	/**  Instant filler cleaner ("um", "uh") that also runs when AI Polish is off. */
+	removeFillers: boolean,
+	/**  Keep a compact floating bar on screen between dictations. */
+	alwaysShowBar: boolean,
 };
 
 export type AudioDeviceInfo = {
@@ -200,6 +208,8 @@ export type HistoryItem_Deserialize = {
 	language?: string | null,
 	sttProvider: string,
 	llmProvider?: string | null,
+	/**  Set when AI Polish was expected but the raw text was used (for example a timeout). */
+	polishNote?: string | null,
 };
 
 export type HistoryItem_Serialize = {
@@ -212,6 +222,8 @@ export type HistoryItem_Serialize = {
 	language: string | null,
 	sttProvider: string,
 	llmProvider: string | null,
+	/**  Set when AI Polish was expected but the raw text was used (for example a timeout). */
+	polishNote: string | null,
 };
 
 export type HistoryStats = {
@@ -278,9 +290,9 @@ export type LlmPreset =
 
 /**  Size / quality tier of the Built-In Local AI pack. */
 export type LocalLlmTier = 
-/**  Qwen3.5-0.8B (~533 MB). */
+/**  Qwen3.5-0.8B (~533 MB). Default since v2.1.2: fast on CPU and GPU. */
 "fast" | 
-/**  Qwen3.5-2B (~1.28 GB). Recommended default. */
+/**  Qwen3.5-2B (~1.28 GB). Opt-in, better wording, slower on CPU. */
 "balanced" | 
 /**  Gemma 4 E2B-it QAT (~3.35 GB). */
 "deep";

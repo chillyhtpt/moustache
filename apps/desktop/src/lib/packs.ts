@@ -19,14 +19,14 @@ export const LOCAL_AI_TIERS: {
     id: "local-llm-fast",
     name: "Fast",
     model: "Qwen3.5 0.8B",
-    blurb: "Quickest. Good for laptops with 8 GB of memory.",
+    blurb: "Recommended. Quickest results, also on laptops with 8 GB of memory.",
   },
   {
     tier: "balanced",
     id: "local-llm-balanced",
     name: "Balanced",
     model: "Qwen3.5 2B",
-    blurb: "Recommended. Clean results in English, Dutch, Chinese and Portuguese.",
+    blurb: "Better wording in English, Dutch, Chinese and Portuguese. Slower without a graphics card.",
   },
   {
     tier: "deep",
@@ -38,7 +38,7 @@ export const LOCAL_AI_TIERS: {
 ];
 
 export function tierModelId(tier: LocalLlmTier): ModelId {
-  return LOCAL_AI_TIERS.find((t) => t.tier === tier)?.id ?? "local-llm-balanced";
+  return LOCAL_AI_TIERS.find((t) => t.tier === tier)?.id ?? "local-llm-fast";
 }
 
 export function packStatus(models: ModelStatus[], ids: ModelId[]) {

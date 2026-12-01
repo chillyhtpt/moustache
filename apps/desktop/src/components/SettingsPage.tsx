@@ -142,6 +142,26 @@ function GeneralSection() {
         <SettingRow title="Press Esc to cancel" sub="Stops a recording without pasting anything.">
           <span className="pill">Always on</span>
         </SettingRow>
+        <SettingRow
+          title="Always show compact floating bar"
+          sub="A small bar at the bottom of the screen. Click it to start or stop. It hides during full-screen apps."
+        >
+          <Toggle
+            on={settings.alwaysShowBar}
+            onChange={(v) => saveSettings({ alwaysShowBar: v })}
+            label="Always show compact floating bar"
+          />
+        </SettingRow>
+        <SettingRow
+          title="Remove filler words"
+          sub='Removes "um" and "uh" instantly, also when AI Polish is off.'
+        >
+          <Toggle
+            on={settings.removeFillers}
+            onChange={(v) => saveSettings({ removeFillers: v })}
+            label="Remove filler words"
+          />
+        </SettingRow>
         {settings.triggerKey === "caps_lock" && (
           <SettingRow
             title="Quick single tap types capitals"
@@ -382,7 +402,7 @@ function PackCard({
 
 function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
   const { settings, saveSettings } = useApp();
-  const tier = LOCAL_AI_TIERS.find((t) => t.tier === settings.llm.localTier) ?? LOCAL_AI_TIERS[1];
+  const tier = LOCAL_AI_TIERS.find((t) => t.tier === settings.llm.localTier) ?? LOCAL_AI_TIERS[0];
   return (
     <div className="stack">
       <PackCard

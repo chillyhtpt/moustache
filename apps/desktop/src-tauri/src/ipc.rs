@@ -46,6 +46,10 @@ pub struct AppSettings {
     pub onboarding_completed: bool,
     /// Check GitHub Releases for updates at startup and every 12 hours.
     pub auto_update_check: bool,
+    /// Instant filler cleaner ("um", "uh") that also runs when AI Polish is off.
+    pub remove_fillers: bool,
+    /// Keep a compact floating bar on screen between dictations.
+    pub always_show_bar: bool,
 }
 
 impl Default for AppSettings {
@@ -62,6 +66,8 @@ impl Default for AppSettings {
             styles: StyleProfile::default(),
             onboarding_completed: false,
             auto_update_check: true,
+            remove_fillers: true,
+            always_show_bar: true,
         }
     }
 }
@@ -194,6 +200,9 @@ pub async fn update_settings(
         previous
     };
     let _ = runtime.platform.set_position(settings.hud);
+    let _ = runtime
+        .platform
+        .set_always_visible(settings.always_show_bar);
     orchestrator.sync_gesture_config();
     if previous_trigger != settings.trigger_key {
         orchestrator.restart_hooks();

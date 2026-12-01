@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use core_audio::{CaptureEngine, CaptureHandle};
 use core_context::{
     AppRule, ContextDatabase, HistoryInsert, HistoryItem, PhoneticMatcher, SnippetVars,
-    apply_dictionary_and_phonetic_passes, classify_window, expand_snippet, extract_respellings,
-    is_learnable, rank_hotwords, resolve_rule,
+    apply_dictionary_and_phonetic_passes, classify_window, clean_fillers, expand_snippet,
+    extract_respellings, is_learnable, rank_hotwords, resolve_rule,
 };
 use core_platform::{
     ActiveWindow, CapsLockCommand, CapsLockInput, CapsLockPhase, CapsLockStateMachine,
@@ -21,11 +21,12 @@ use core_platform::{
     PasteEngine, PasteOutcome, RecordingKind, WaveformMeter,
 };
 use core_voice::{
-    CloudStt, LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset, LlmProvider, LlmRequest, LlmTask,
-    LocalLlmProvider, OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT, RuntimeDiagnostic,
-    SileroVadSession, SmartTurnSession, SttProvider, SttRequest, TurnDetector, VadDetector,
-    build_cleanup_prompt, keyring_account_name, read_api_key, resolve_llm_target,
-    resolve_shared_onnxruntime_path, sanitize_polish_output, supports_parakeet_language,
+    CloudStt, LOCAL_MODEL_LOAD_TIMEOUT, LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset, LlmProvider,
+    LlmRequest, LlmTask, LocalLlmProvider, OpenAiCompatProvider, PolishStyle,
+    REMOTE_POLISH_TIMEOUT, RuntimeDiagnostic, SileroVadSession, SmartTurnSession, SttProvider,
+    SttRequest, TurnDetector, VadDetector, build_cleanup_prompt, keyring_account_name,
+    read_api_key, resolve_llm_target, resolve_shared_onnxruntime_path, sanitize_polish_output,
+    supports_parakeet_language,
 };
 use tauri::AppHandle;
 use tauri_specta::Event;
@@ -71,6 +72,7 @@ impl Orchestrator {
         orch.runtime.platform.on_click(Arc::new(move |action| {
             if let Some(this) = weak_hud.upgrade() {
                 let input = match action {
+                    HudClickAction::Start => CapsLockInput::HudStartClicked,
                     HudClickAction::Stop => CapsLockInput::HudStopClicked,
                     HudClickAction::Cancel => CapsLockInput::HudCancelClicked,
                 };
@@ -359,12 +361,22 @@ impl Orchestrator {
         // Stage 2: Exact misspelling + Double Metaphone/Jaro-Winkler pass.
         let stage2_text =
             apply_dictionary_and_phonetic_passes(&transcript.text, &dict_entries, &self.phonetic);
+        // Instant filler cleaner (~1 ms): clean text even when AI Polish is off or slow.
+        let stage2_text = if settings.remove_fillers {
+            clean_fillers(&stage2_text)
+        } else {
+            stage2_text
+        };
+        if stage2_text.trim().is_empty() {
+            self.finish_cleanup(HudState::Idle);
+            return;
+        }
 
         // Snippet shortcut check (with dynamic {{date}}, {{time}}, {{clipboard}}).
-        let (final_text, llm_provider_id, llm_ms) = if let Some(expanded) =
+        let (final_text, llm_provider_id, llm_ms, polish_note) = if let Some(expanded) =
             expand_snippet(&stage2_text, &snippets, &SnippetVars::default())
         {
-            (expanded, None, 0i64)
+            (expanded, None, 0i64, None)
         } else {
             self.run_llm_cleanup(&settings, active_rule.as_ref(), &window, &stage2_text)
                 .await
@@ -432,6 +444,7 @@ impl Orchestrator {
             language: transcript.detected_language,
             stt_provider: transcript.provider_id,
             llm_provider: llm_provider_id,
+            polish_note,
             audio_ms,
             stt_ms: transcript.latency_ms as i64,
             llm_ms,
@@ -512,10 +525,11 @@ impl Orchestrator {
         rule: Option<&AppRule>,
         window: &ActiveWindow,
         raw_text: &str,
-    ) -> (String, Option<String>, i64) {
+    ) -> (String, Option<String>, i64, Option<String>) {
         let cleanup_enabled = rule.is_none_or(|r| r.cleanup_level != "none");
+        let raw = |note: Option<&str>| (raw_text.to_owned(), None, 0, note.map(str::to_owned));
         if !cleanup_enabled {
-            return (raw_text.to_owned(), None, 0);
+            return raw(None);
         }
 
         let llm_cfg: &LlmConfig = &settings.llm;
@@ -526,18 +540,35 @@ impl Orchestrator {
             .unwrap_or_else(|| llm_cfg.remote_model(preset).to_owned());
 
         let (provider, timeout): (Box<dyn LlmProvider>, Duration) = match preset {
-            LlmPreset::Off => return (raw_text.to_owned(), None, 0),
+            LlmPreset::Off => return raw(None),
             LlmPreset::Local => {
                 if !self.runtime.local_llm.is_available(llm_cfg.local_tier) {
-                    return (raw_text.to_owned(), None, 0);
+                    return raw(Some("Local AI model is not downloaded"));
                 }
-                // Load in a detached task: the 4 s timeout below may cancel this call,
-                // but must never cancel a model load that is still in progress.
+                // Cold start: wait up to 10 s for the model to load. The load runs in a
+                // detached task, so this timeout never cancels a load in progress; the
+                // 4 s generation timeout below starts only after the model is ready.
                 let engine = Arc::clone(&self.runtime.local_llm);
                 let tier = llm_cfg.local_tier;
-                tauri::async_runtime::spawn(async move {
-                    engine.prewarm(tier).await;
-                });
+                let load =
+                    tauri::async_runtime::spawn(async move { engine.ensure_loaded(tier).await });
+                match tokio::time::timeout(LOCAL_MODEL_LOAD_TIMEOUT, load).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(err))) => {
+                        tracing::warn!("local AI could not start: {err}");
+                        return raw(Some("Local AI could not start"));
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!("local AI load task failed: {err}");
+                        return raw(Some("Local AI could not start"));
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "local AI still loading after {LOCAL_MODEL_LOAD_TIMEOUT:?}; using raw text"
+                        );
+                        return raw(Some("Local AI was still loading"));
+                    }
+                }
                 (
                     Box::new(LocalLlmProvider::new(
                         Arc::clone(&self.runtime.local_llm),
@@ -549,7 +580,7 @@ impl Orchestrator {
             LlmPreset::OpenRouter => {
                 let Some(key) = keyring_account_name(LlmPreset::OpenRouter).and_then(read_api_key)
                 else {
-                    return (raw_text.to_owned(), None, 0);
+                    return raw(Some("OpenRouter key is missing"));
                 };
                 (
                     Box::new(OpenAiCompatProvider::openrouter(key, remote_model)),
@@ -590,19 +621,24 @@ impl Orchestrator {
                     text,
                     Some(resp.provider_id.to_owned()),
                     resp.latency_ms as i64,
+                    None,
                 ),
                 None => {
                     tracing::warn!("AI Polish output rejected by guardrails; using raw text");
-                    (raw_text.to_owned(), None, 0)
+                    raw(Some("AI Polish answer was rejected by the safety check"))
                 }
             },
             Ok(Err(err)) => {
                 tracing::warn!("AI Polish skipped ({err})");
-                (raw_text.to_owned(), None, 0)
+                raw(Some("AI Polish failed"))
             }
             Err(_) => {
                 tracing::warn!("AI Polish timed out after {timeout:?}; using raw text");
-                (raw_text.to_owned(), None, 0)
+                raw(Some(if timeout == LOCAL_POLISH_TIMEOUT {
+                    "AI Polish took longer than 4 s"
+                } else {
+                    "AI Polish took longer than 8 s"
+                }))
             }
         }
     }

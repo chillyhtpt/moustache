@@ -4,6 +4,9 @@
 mod focus_paste;
 mod hooks;
 mod hud;
+mod window_icon;
+
+pub use window_icon::set_window_icons;
 
 use std::sync::Arc;
 
@@ -102,6 +105,10 @@ impl NativeHud for Win32Backend {
 
     fn on_click(&self, callback: Arc<dyn Fn(HudClickAction) + Send + Sync>) {
         self.hud.on_click(callback);
+    }
+
+    fn set_always_visible(&self, on: bool) -> Result<(), HudError> {
+        self.hud.set_always_visible(on)
     }
 }
 

@@ -44,7 +44,7 @@ export function DictionaryPage() {
       </div>
 
       <div className="card">
-        <div className="grid-2">
+        <div className="grid-2 form-row">
           <div>
             <label className="label" htmlFor="dict-term">
               Word or phrase
@@ -60,7 +60,7 @@ export function DictionaryPage() {
           </div>
           <div>
             <label className="label" htmlFor="dict-sounds">
-              Sounds like / common misspelling <span className="muted">(optional)</span>
+              Sounds like / misspelling <span className="muted">(optional)</span>
             </label>
             <input
               id="dict-sounds"
