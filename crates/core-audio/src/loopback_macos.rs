@@ -183,9 +183,9 @@ struct TapCleanup {
 impl Drop for TapCleanup {
     fn drop(&mut self) {
         unsafe {
-            if let Some(proc_id) = self.io_proc_id {
-                let _ = AudioDeviceStop(self.agg_id, proc_id);
-                let _ = AudioDeviceDestroyIOProcID(self.agg_id, proc_id);
+            if self.io_proc_id.is_some() {
+                let _ = AudioDeviceStop(self.agg_id, self.io_proc_id);
+                let _ = AudioDeviceDestroyIOProcID(self.agg_id, self.io_proc_id);
             }
             if self.agg_id != 0 {
                 let _ = AudioHardwareDestroyAggregateDevice(self.agg_id);
@@ -258,7 +258,7 @@ fn open_coreaudio_tap() -> Result<(TapCleanup, HeapCons<f32>, u32, usize), Audio
         )));
     }
 
-    let mut asbd = AudioStreamBasicDescription::default();
+    let mut asbd: AudioStreamBasicDescription = unsafe { std::mem::zeroed() };
     let mut asbd_size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
     let fmt_addr = AudioObjectPropertyAddress {
         mSelector: kAudioTapPropertyFormat,
