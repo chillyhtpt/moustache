@@ -1,0 +1,432 @@
+//! Pre-warmed Strict On-Demand `cpal` 0.18.2 Capture Engine.
+//!
+//! Zero open microphone stream while idle:
+//! - Pre-allocates the lock-free SPSC `ringbuf`, pre-warms worker thread,
+//!   and caches preferred endpoint metadata cleanly.
+//! - Opens the OS `cpal` stream strictly on `start_capture` (via the pre-warmed
+//!   worker thread so hook threads never block) and closes/drops it immediately
+//!   on `stop()`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use core_platform::WaveformMeter;
+use core_platform::hud::WAVEFORM_BARS;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream, StreamConfig};
+
+use crate::{
+    AudioDeviceInfo, AudioError, PreallocatedAudioRing, RingConsumer, RingProducer,
+    StreamingResampler,
+};
+
+const RING_CAPACITY_SAMPLES: usize = 48_000 * 10;
+const WORKER_DRAIN_SLICE: usize = 2048;
+
+pub trait CaptureHandle: Send {
+    fn drain_16khz_mono(&mut self, dst: &mut Vec<f32>);
+    /// Non-destructive snapshot of the active buffer (trailing `<= max_samples`) plus current total sample count.
+    fn recent_16khz_snapshot(&self, max_samples: usize) -> (usize, Vec<f32>);
+    fn stop(self: Box<Self>) -> Vec<f32>;
+}
+
+pub trait CaptureEngine: Send + Sync {
+    fn list_input_devices(&self) -> Vec<AudioDeviceInfo>;
+    fn preferred_device(&self) -> Option<AudioDeviceInfo>;
+    fn is_stream_active(&self) -> bool;
+
+    fn start_capture(
+        &self,
+        device_id: Option<&str>,
+        meter: Arc<WaveformMeter>,
+    ) -> Result<Box<dyn CaptureHandle>, AudioError>;
+}
+
+enum WorkerCmd {
+    Start {
+        device_id: Option<String>,
+        meter: Arc<WaveformMeter>,
+        reply: Sender<Result<(), AudioError>>,
+    },
+    Drain {
+        reply: Sender<Vec<f32>>,
+    },
+    Snapshot {
+        max_samples: usize,
+        reply: Sender<(usize, Vec<f32>)>,
+    },
+    Stop {
+        reply: Sender<Vec<f32>>,
+    },
+    Shutdown,
+}
+
+struct ActiveWorkerState {
+    stream: Option<Stream>,
+    resampler: StreamingResampler,
+    meter: Arc<WaveformMeter>,
+    collected_16k: Vec<f32>,
+    phase: f32,
+}
+
+pub struct OnDemandAudioEngine {
+    stream_active: Arc<AtomicBool>,
+    cmd_tx: Sender<WorkerCmd>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Default for OnDemandAudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OnDemandAudioEngine {
+    pub fn new() -> Self {
+        let stream_active = Arc::new(AtomicBool::new(false));
+        let (prod, cons) = PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
+        let prod_slot = Arc::new(Mutex::new(Some(prod)));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let active_flag = Arc::clone(&stream_active);
+
+        let worker = std::thread::Builder::new()
+            .name("moustache-audio-worker".into())
+            .spawn(move || audio_worker_loop(cmd_rx, prod_slot, cons, active_flag))
+            .ok();
+
+        Self {
+            stream_active,
+            cmd_tx,
+            worker: Mutex::new(worker),
+        }
+    }
+}
+
+impl Drop for OnDemandAudioEngine {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        if let Some(h) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl CaptureEngine for OnDemandAudioEngine {
+    fn list_input_devices(&self) -> Vec<AudioDeviceInfo> {
+        let host = cpal::default_host();
+        let default_id = host
+            .default_input_device()
+            .and_then(|d| d.id().ok())
+            .map(|id| id.to_string());
+        let Ok(devices) = host.input_devices() else {
+            return Vec::new();
+        };
+        devices
+            .filter_map(|dev| {
+                let desc = dev.description().ok()?;
+                let id = dev.id().ok()?.to_string();
+                let cfg = dev.default_input_config().ok()?;
+                Some(AudioDeviceInfo {
+                    is_default: default_id.as_deref() == Some(id.as_str()),
+                    id,
+                    name: desc.name().to_owned(),
+                    sample_rate: cfg.sample_rate(),
+                    channels: cfg.channels(),
+                })
+            })
+            .collect()
+    }
+
+    fn preferred_device(&self) -> Option<AudioDeviceInfo> {
+        let devices = self.list_input_devices();
+        devices
+            .iter()
+            .find(|d| d.is_default)
+            .cloned()
+            .or_else(|| devices.into_iter().next())
+    }
+
+    fn is_stream_active(&self) -> bool {
+        self.stream_active.load(Ordering::Acquire)
+    }
+
+    fn start_capture(
+        &self,
+        device_id: Option<&str>,
+        meter: Arc<WaveformMeter>,
+    ) -> Result<Box<dyn CaptureHandle>, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.cmd_tx
+            .send(WorkerCmd::Start {
+                device_id: device_id.map(str::to_owned),
+                meter,
+                reply: reply_tx,
+            })
+            .map_err(|_| AudioError::StreamOpen("audio worker stopped".into()))?;
+
+        reply_rx
+            .recv()
+            .map_err(|_| AudioError::StreamOpen("audio worker dropped reply".into()))??;
+
+        Ok(Box::new(ActiveCaptureHandle {
+            cmd_tx: self.cmd_tx.clone(),
+        }))
+    }
+}
+
+struct ActiveCaptureHandle {
+    cmd_tx: Sender<WorkerCmd>,
+}
+
+impl CaptureHandle for ActiveCaptureHandle {
+    fn drain_16khz_mono(&mut self, dst: &mut Vec<f32>) {
+        let (tx, rx) = mpsc::channel();
+        if self.cmd_tx.send(WorkerCmd::Drain { reply: tx }).is_ok()
+            && let Ok(mut chunk) = rx.recv()
+        {
+            dst.append(&mut chunk);
+        }
+    }
+
+    fn recent_16khz_snapshot(&self, max_samples: usize) -> (usize, Vec<f32>) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(WorkerCmd::Snapshot {
+                max_samples,
+                reply: tx,
+            })
+            .is_ok()
+        {
+            rx.recv().unwrap_or_else(|_| (0, Vec::new()))
+        } else {
+            (0, Vec::new())
+        }
+    }
+
+    fn stop(self: Box<Self>) -> Vec<f32> {
+        let (tx, rx) = mpsc::channel();
+        if self.cmd_tx.send(WorkerCmd::Stop { reply: tx }).is_ok() {
+            rx.recv().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn audio_worker_loop(
+    cmd_rx: Receiver<WorkerCmd>,
+    prod_slot: Arc<Mutex<Option<RingProducer>>>,
+    mut cons: RingConsumer,
+    active_flag: Arc<AtomicBool>,
+) {
+    let mut active: Option<ActiveWorkerState> = None;
+    let mut scratch = vec![0.0f32; WORKER_DRAIN_SLICE];
+    let mut returned_prod = prod_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+
+    loop {
+        let timeout = if active.is_some() {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        match cmd_rx.recv_timeout(timeout) {
+            Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(active.take());
+                active_flag.store(false, Ordering::Release);
+                break;
+            }
+            Ok(WorkerCmd::Start {
+                device_id,
+                meter,
+                reply,
+            }) => {
+                drop(active.take());
+                active_flag.store(false, Ordering::Release);
+                cons.clear();
+                let Some(prod) = returned_prod.take() else {
+                    let _ = reply.send(Err(AudioError::StreamOpen(
+                        "ring producer unavailable".into(),
+                    )));
+                    continue;
+                };
+                match open_cpal_stream(device_id.as_deref(), prod, Arc::clone(&meter)) {
+                    Ok((stream, resampler)) => {
+                        active_flag.store(true, Ordering::Release);
+                        active = Some(ActiveWorkerState {
+                            stream: Some(stream),
+                            resampler,
+                            meter,
+                            collected_16k: Vec::with_capacity(16_000 * 30),
+                            phase: 0.0,
+                        });
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        let (new_prod, new_cons) =
+                            PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
+                        returned_prod = Some(new_prod);
+                        cons = new_cons;
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            Ok(WorkerCmd::Drain { reply }) => {
+                if let Some(st) = active.as_mut() {
+                    drain_ring_into_state(&mut cons, &mut scratch, st);
+                    let mut out = Vec::new();
+                    std::mem::swap(&mut out, &mut st.collected_16k);
+                    let _ = reply.send(out);
+                } else {
+                    let _ = reply.send(Vec::new());
+                }
+            }
+            Ok(WorkerCmd::Snapshot { max_samples, reply }) => {
+                if let Some(st) = active.as_mut() {
+                    drain_ring_into_state(&mut cons, &mut scratch, st);
+                    let total = st.collected_16k.len();
+                    let start = total.saturating_sub(max_samples);
+                    let _ = reply.send((total, st.collected_16k[start..].to_vec()));
+                } else {
+                    let _ = reply.send((0, Vec::new()));
+                }
+            }
+            Ok(WorkerCmd::Stop { reply }) => {
+                if let Some(mut st) = active.take() {
+                    // Drop cpal::Stream immediately so OS mic indicator disappears at once.
+                    drop(st.stream.take());
+                    drain_ring_into_state(&mut cons, &mut scratch, &mut st);
+                    st.resampler.flush(&mut st.collected_16k);
+                    st.meter.reset();
+                    active_flag.store(false, Ordering::Release);
+                    let (new_prod, new_cons) =
+                        PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
+                    returned_prod = Some(new_prod);
+                    cons = new_cons;
+                    let _ = reply.send(st.collected_16k);
+                } else {
+                    let _ = reply.send(Vec::new());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        if let Some(st) = active.as_mut() {
+            drain_ring_into_state(&mut cons, &mut scratch, st);
+        }
+    }
+}
+
+fn drain_ring_into_state(cons: &mut RingConsumer, scratch: &mut [f32], st: &mut ActiveWorkerState) {
+    loop {
+        let n = cons.pop_into(scratch);
+        if n == 0 {
+            break;
+        }
+        let slice = &scratch[..n];
+        let sum_sq: f32 = slice.iter().map(|s| s * s).sum();
+        let rms = (sum_sq / (n as f32)).sqrt();
+        let norm = (rms * 8.0).clamp(0.0, 1.0);
+        st.meter.push_level(norm);
+        st.phase += 0.35;
+        let mut bars = [0.0f32; WAVEFORM_BARS];
+        for (idx, bar) in bars.iter_mut().enumerate() {
+            let env = 0.55 + 0.45 * (st.phase + (idx as f32) * 0.45).sin().abs();
+            *bar = (norm * env).clamp(0.0, 1.0);
+        }
+        st.meter.push_bars(&bars);
+        st.resampler
+            .downmix_and_resample(slice, &mut st.collected_16k);
+    }
+}
+
+fn open_cpal_stream(
+    device_id: Option<&str>,
+    mut prod: RingProducer,
+    _meter: Arc<WaveformMeter>,
+) -> Result<(Stream, StreamingResampler), AudioError> {
+    let host = cpal::default_host();
+    let device = if let Some(wanted) = device_id {
+        host.input_devices()
+            .ok()
+            .and_then(|mut devs| {
+                devs.find(|d| d.id().ok().is_some_and(|id| id.to_string() == wanted))
+            })
+            .or_else(|| host.default_input_device())
+    } else {
+        host.default_input_device()
+    }
+    .ok_or(AudioError::NoDevice)?;
+
+    let supported = device
+        .default_input_config()
+        .map_err(|e| AudioError::StreamOpen(e.to_string()))?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let resampler = StreamingResampler::new(config.sample_rate, usize::from(config.channels))?;
+
+    let err_fn = |err: cpal::Error| {
+        tracing::warn!("cpal input stream error: {err}");
+    };
+
+    // Zero heap allocations inside every audio callback variant: push directly to pre-allocated ring.
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_input_stream(
+            config,
+            move |data: &[f32], _| {
+                let _ = prod.push_mono_slice(data);
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_input_stream(
+            config,
+            move |data: &[i16], _| {
+                for &s in data {
+                    let _ = prod.push_sample(f32::from(s) / 32768.0);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            config,
+            move |data: &[u16], _| {
+                for &s in data {
+                    let _ = prod.push_sample((f32::from(s) - 32768.0) / 32768.0);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        other => {
+            return Err(AudioError::StreamOpen(format!(
+                "unsupported input sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| AudioError::StreamOpen(e.to_string()))?;
+
+    stream
+        .play()
+        .map_err(|e| AudioError::StreamOpen(e.to_string()))?;
+    Ok((stream, resampler))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_demand_engine_has_zero_idle_mic_stream() {
+        let engine = OnDemandAudioEngine::new();
+        assert!(
+            !engine.is_stream_active(),
+            "microphone stream MUST stay closed while idle"
+        );
+    }
+}

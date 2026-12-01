@@ -1,0 +1,32 @@
+[package]
+name = "moustache-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Moustache local-first voice dictation with native HUD pill"
+authors = ["Moustache Contributors"]
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+core-audio = { workspace = true }
+core-context = { workspace = true }
+core-platform = { workspace = true }
+core-voice = { workspace = true }
+directories = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+specta = { workspace = true }
+specta-typescript = { workspace = true }
+tauri = { workspace = true }
+tauri-plugin-single-instance = { workspace = true }
+tauri-plugin-updater = { workspace = true }
+tauri-specta = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

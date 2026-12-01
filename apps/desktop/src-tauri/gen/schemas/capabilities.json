@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for the main Moustache configuration window (HUD pill is OS-native).","local":true,"windows":["main"],"permissions":["core:default"]}}

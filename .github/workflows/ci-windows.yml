@@ -1,0 +1,72 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check-windows:
+    name: Build, Test & Package Unsigned NSIS (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Fetch Third-Party Runtime DLLs (sherpa-onnx v2.0.3 + onnxruntime 1.28.2)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts.tar.bz2"
+          Invoke-WebRequest -Uri $url -OutFile "sherpa.tar.bz2"
+          tar -xjf sherpa.tar.bz2
+          New-Item -ItemType Directory -Force -Path "apps/desktop/src-tauri/resources/bin" | Out-Null
+          Copy-Item "sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts/bin/*.dll" "apps/desktop/src-tauri/resources/bin/"
+          if (-not (Test-Path "apps/desktop/src-tauri/resources/bin/sherpa-onnx-c-api.dll")) { throw "Missing sherpa-onnx-c-api.dll" }
+          if (-not (Test-Path "apps/desktop/src-tauri/resources/bin/onnxruntime.dll")) { throw "Missing onnxruntime.dll" }
+          Remove-Item -Recurse -Force "sherpa.tar.bz2", "sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts"
+
+      - name: Install Frontend Dependencies & Typecheck
+        working-directory: apps/desktop
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm typecheck && pnpm build
+
+      - name: Run Clippy & Tests (Windows MSVC)
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets
+          cargo test --workspace
+
+      - name: Build Unsigned Per-User NSIS Test Installer
+        working-directory: apps/desktop
+        run: pnpm tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Verify Non-UIAccess Per-User PE Manifest
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "target/release/moustache-desktop.exe" | Select-Object -First 1
+          ./scripts/windows/verify-per-user.ps1 -ExePath $exe.FullName
+
+      - name: Upload Unsigned Windows NSIS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moustache-windows-x64-nsis-ci
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error

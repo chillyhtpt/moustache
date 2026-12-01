@@ -1,0 +1,18 @@
+//! Embedded SQLite storage (WAL + FTS5), deterministic `app_rules` lookup,
+//! pre-biasing hotword ranker, phonetic matching, snippets, and auto-learn store.
+
+pub mod app_rules;
+pub mod db;
+pub mod dictionary;
+pub mod learn;
+pub mod phonetic;
+pub mod snippets;
+
+pub use app_rules::{AppRule, MatchKind, resolve_rule};
+pub use db::{
+    ContextDatabase, ContextError, HistoryInsert, HistoryItem, LearnedCandidate, SnippetEntry,
+};
+pub use dictionary::{BiasTerm, DictionaryEntry, rank_hotwords};
+pub use learn::{extract_respellings, is_learnable};
+pub use phonetic::{PhoneticMatcher, apply_dictionary_and_phonetic_passes, is_common_english_word};
+pub use snippets::{SnippetVars, expand_snippet};

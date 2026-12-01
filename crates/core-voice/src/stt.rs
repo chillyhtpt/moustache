@@ -1,0 +1,444 @@
+//! Pluggable `SttProvider` implementations:
+//! - Local NVIDIA Parakeet TDT v3 (default 25 European languages + hotwords)
+//! - On-demand Local Whisper Large v3 Turbo fallback (99+ languages)
+//! - BYOK Cloud STT (`OpenAiTranscribe`, `DeepgramFlux`, `ElevenLabsScribe`)
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+use crate::lifecycle::{ExecutionProvider, FileModelManager, ModelLifecycleManager};
+use crate::sherpa_ffi::{SherpaOfflineApi, SherpaOfflineRecognizer};
+use crate::{DiagnosticLevel, ModelId, ResidencyTier, RuntimeDiagnostic, VoiceError};
+
+/// 25 European languages natively handled by Parakeet TDT v3.
+const PARAKEET_LANGUAGES: &[&str] = &[
+    "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt",
+    "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudSttPreset {
+    OpenAiTranscribe,
+    DeepgramFlux,
+    ElevenLabsScribe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SttRequest {
+    pub language_hint: Option<String>,
+    /// Up to ~1,000 ranked terms passed into Parakeet hotwords / Cloud keyterms.
+    pub hotwords: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptResult {
+    pub text: String,
+    pub detected_language: Option<String>,
+    pub provider_id: String,
+    #[specta(type = f64)]
+    pub latency_ms: u64,
+}
+
+#[async_trait]
+pub trait SttProvider: Send + Sync {
+    fn id(&self) -> &'static str;
+    async fn transcribe_16khz(
+        &self,
+        samples_16k: &[f32],
+        request: &SttRequest,
+    ) -> Result<TranscriptResult, VoiceError>;
+}
+
+pub fn supports_parakeet_language(hint: Option<&str>) -> bool {
+    let Some(code) = hint else {
+        return true;
+    };
+    let primary = code
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(code)
+        .to_ascii_lowercase();
+    PARAKEET_LANGUAGES.contains(&primary.as_str())
+}
+
+fn open_with_ep_fallback<T, F>(
+    source: &str,
+    mut opener: F,
+) -> Result<(T, Option<RuntimeDiagnostic>), VoiceError>
+where
+    F: FnMut(&str) -> Result<T, VoiceError>,
+{
+    let candidates = ExecutionProvider::candidates_for_host();
+    let mut last_err: Option<VoiceError> = None;
+    let mut fallback_diag: Option<RuntimeDiagnostic> = None;
+
+    for (idx, ep) in candidates.iter().enumerate() {
+        match opener(ep.sherpa_provider_name()) {
+            Ok(val) => {
+                if idx > 0 {
+                    let prev_name = candidates[idx - 1].sherpa_provider_name();
+                    let detail = last_err
+                        .as_ref()
+                        .map_or_else(String::new, |e| format!(" ({e})"));
+                    fallback_diag = Some(RuntimeDiagnostic {
+                        level: DiagnosticLevel::Warning,
+                        source: source.to_owned(),
+                        message: format!(
+                            "EP '{prev_name}' unavailable{detail}; fell back to '{}' EP.",
+                            ep.sherpa_provider_name()
+                        ),
+                    });
+                }
+                return Ok((val, fallback_diag));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    source,
+                    ep = ep.sherpa_provider_name(),
+                    "execution provider initialization failed: {err}"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| VoiceError::Inference(format!("{source}: no execution provider"))))
+}
+
+pub struct LocalParakeetStt {
+    models: Arc<FileModelManager>,
+    recognizer: tokio::sync::Mutex<Option<Arc<SherpaOfflineRecognizer>>>,
+}
+
+impl LocalParakeetStt {
+    pub fn new(models: Arc<FileModelManager>) -> Self {
+        Self {
+            models,
+            recognizer: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn get_or_load(
+        &self,
+    ) -> Result<(Arc<SherpaOfflineRecognizer>, Option<RuntimeDiagnostic>), VoiceError> {
+        let mut guard = self.recognizer.lock().await;
+        if let Some(rec) = guard.as_ref() {
+            self.models.touch(ModelId::ParakeetTdtV3Int8);
+            return Ok((Arc::clone(rec), None));
+        }
+        let dir = self.models.model_dir(ModelId::ParakeetTdtV3Int8);
+        let encoder = dir.join("encoder.int8.onnx");
+        if !encoder.exists() {
+            return Err(VoiceError::ModelMissing("Parakeet TDT v3 INT8".into()));
+        }
+        let decoder = dir.join("decoder.int8.onnx");
+        let joiner = dir.join("joiner.int8.onnx");
+        let tokens = dir.join("tokens.txt");
+        let (rec, diag) = open_with_ep_fallback("parakeet-tdt-v3", |ep| {
+            let api = SherpaOfflineApi::load_default()?;
+            SherpaOfflineRecognizer::open_parakeet_tdt(
+                api, &encoder, &decoder, &joiner, &tokens, ep,
+            )
+        })?;
+        let rec = Arc::new(rec);
+        self.models
+            .mark_loaded(ModelId::ParakeetTdtV3Int8, ResidencyTier::SessionHot);
+        *guard = Some(Arc::clone(&rec));
+        Ok((rec, diag))
+    }
+
+    pub async fn transcribe_16khz_with_diagnostics(
+        &self,
+        samples_16k: &[f32],
+        request: &SttRequest,
+    ) -> Result<(TranscriptResult, Option<RuntimeDiagnostic>), VoiceError> {
+        let started = Instant::now();
+        let (rec, diag) = self.get_or_load().await?;
+        let audio = samples_16k.to_vec();
+        let hotwords = request.hotwords.clone();
+        let (text, lang) = tokio::task::spawn_blocking(move || rec.decode_16khz(&audio, &hotwords))
+            .await
+            .map_err(|e| VoiceError::Inference(e.to_string()))??;
+        Ok((
+            TranscriptResult {
+                text,
+                detected_language: lang.or_else(|| request.language_hint.clone()),
+                provider_id: self.id().to_owned(),
+                latency_ms: started.elapsed().as_millis() as u64,
+            },
+            diag,
+        ))
+    }
+}
+
+#[async_trait]
+impl SttProvider for LocalParakeetStt {
+    fn id(&self) -> &'static str {
+        "parakeet-tdt-v3"
+    }
+
+    async fn transcribe_16khz(
+        &self,
+        samples_16k: &[f32],
+        request: &SttRequest,
+    ) -> Result<TranscriptResult, VoiceError> {
+        let (res, _) = self
+            .transcribe_16khz_with_diagnostics(samples_16k, request)
+            .await?;
+        Ok(res)
+    }
+}
+
+pub struct LocalWhisperTurboStt {
+    models: Arc<FileModelManager>,
+}
+
+impl LocalWhisperTurboStt {
+    pub fn new(models: Arc<FileModelManager>) -> Self {
+        Self { models }
+    }
+
+    pub async fn transcribe_16khz_with_diagnostics(
+        &self,
+        samples_16k: &[f32],
+        request: &SttRequest,
+    ) -> Result<(TranscriptResult, Option<RuntimeDiagnostic>), VoiceError> {
+        let started = Instant::now();
+        let dir = self
+            .models
+            .ensure_downloaded(ModelId::WhisperLargeV3TurboInt8)
+            .await?;
+        let lang_hint = request.language_hint.clone();
+        let audio = samples_16k.to_vec();
+        self.models
+            .mark_loaded(ModelId::WhisperLargeV3TurboInt8, ResidencyTier::OnDemandTtl);
+        let (text, lang, diag) = tokio::task::spawn_blocking(move || {
+            let (rec, diag) = open_with_ep_fallback("whisper-large-v3-turbo", |ep| {
+                let api = SherpaOfflineApi::load_default()?;
+                SherpaOfflineRecognizer::open_whisper_turbo(
+                    api,
+                    &dir.join("turbo-encoder.int8.onnx"),
+                    &dir.join("turbo-decoder.int8.onnx"),
+                    &dir.join("turbo-tokens.txt"),
+                    lang_hint.as_deref(),
+                    ep,
+                )
+            })?;
+            let (text, lang) = rec.decode_16khz(&audio, &[])?;
+            Ok::<_, VoiceError>((text, lang, diag))
+        })
+        .await
+        .map_err(|e| VoiceError::Inference(e.to_string()))??;
+
+        Ok((
+            TranscriptResult {
+                text,
+                detected_language: lang.or_else(|| request.language_hint.clone()),
+                provider_id: self.id().to_owned(),
+                latency_ms: started.elapsed().as_millis() as u64,
+            },
+            diag,
+        ))
+    }
+}
+
+#[async_trait]
+impl SttProvider for LocalWhisperTurboStt {
+    fn id(&self) -> &'static str {
+        "whisper-large-v3-turbo"
+    }
+
+    async fn transcribe_16khz(
+        &self,
+        samples_16k: &[f32],
+        request: &SttRequest,
+    ) -> Result<TranscriptResult, VoiceError> {
+        let (res, _) = self
+            .transcribe_16khz_with_diagnostics(samples_16k, request)
+            .await?;
+        Ok(res)
+    }
+}
+
+pub struct CloudStt {
+    preset: CloudSttPreset,
+    api_key: String,
+    client: reqwest::Client,
+}
+
+impl CloudStt {
+    pub fn new(preset: CloudSttPreset, api_key: String) -> Self {
+        Self {
+            preset,
+            api_key,
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl SttProvider for CloudStt {
+    fn id(&self) -> &'static str {
+        match self.preset {
+            CloudSttPreset::OpenAiTranscribe => "openai-transcribe",
+            CloudSttPreset::DeepgramFlux => "deepgram-nova3",
+            CloudSttPreset::ElevenLabsScribe => "elevenlabs-scribe",
+        }
+    }
+
+    async fn transcribe_16khz(
+        &self,
+        samples_16k: &[f32],
+        request: &SttRequest,
+    ) -> Result<TranscriptResult, VoiceError> {
+        if self.api_key.trim().is_empty() {
+            return Err(VoiceError::Provider("cloud STT API key is missing".into()));
+        }
+        let started = Instant::now();
+        let wav_bytes = encode_pcm16_wav_16k(samples_16k);
+
+        let text = match self.preset {
+            CloudSttPreset::OpenAiTranscribe => {
+                let file_part = reqwest::multipart::Part::bytes(wav_bytes)
+                    .file_name("audio.wav")
+                    .mime_str("audio/wav")
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?;
+                let mut form = reqwest::multipart::Form::new()
+                    .text("model", "gpt-4o-transcribe")
+                    .part("file", file_part);
+                if let Some(lang) = request.language_hint.as_deref() {
+                    form = form.text("language", lang.to_owned());
+                }
+                if !request.hotwords.is_empty() {
+                    let hint_str = request
+                        .hotwords
+                        .iter()
+                        .take(200)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    form = form.text("prompt", hint_str);
+                }
+                let resp: serde_json::Value = self
+                    .client
+                    .post("https://api.openai.com/v1/audio/transcriptions")
+                    .bearer_auth(&self.api_key)
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?
+                    .error_for_status()
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?
+                    .json()
+                    .await
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?;
+                resp["text"].as_str().unwrap_or_default().to_owned()
+            }
+            CloudSttPreset::DeepgramFlux => {
+                let mut req_builder = self
+                    .client
+                    .post("https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true")
+                    .header("Authorization", format!("Token {}", self.api_key))
+                    .header("Content-Type", "audio/wav");
+                for term in request.hotwords.iter().take(100) {
+                    req_builder = req_builder.query(&[("keyterm", term.as_str())]);
+                }
+                let resp: serde_json::Value = req_builder
+                    .body(wav_bytes)
+                    .send()
+                    .await
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?
+                    .error_for_status()
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?
+                    .json()
+                    .await
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?;
+                resp["results"]["channels"][0]["alternatives"][0]["transcript"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            }
+            CloudSttPreset::ElevenLabsScribe => {
+                let file_part = reqwest::multipart::Part::bytes(wav_bytes)
+                    .file_name("audio.wav")
+                    .mime_str("audio/wav")
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?;
+                let form = reqwest::multipart::Form::new()
+                    .text("model_id", "scribe_v2")
+                    .part("file", file_part);
+                let resp: serde_json::Value = self
+                    .client
+                    .post("https://api.elevenlabs.io/v1/speech-to-text")
+                    .header("xi-api-key", &self.api_key)
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?
+                    .error_for_status()
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?
+                    .json()
+                    .await
+                    .map_err(|e| VoiceError::Provider(e.to_string()))?;
+                resp["text"].as_str().unwrap_or_default().to_owned()
+            }
+        };
+
+        Ok(TranscriptResult {
+            text,
+            detected_language: request.language_hint.clone(),
+            provider_id: self.id().to_owned(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+pub fn encode_pcm16_wav_16k(samples: &[f32]) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut buf = Vec::with_capacity(44 + data_len as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&16_000u32.to_le_bytes());
+    buf.extend_from_slice(&(16_000u32 * 2).to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        let i16_val = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        buf.extend_from_slice(&i16_val.to_le_bytes());
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_european_to_parakeet_and_cjk_to_whisper_fallback() {
+        assert!(supports_parakeet_language(None));
+        assert!(supports_parakeet_language(Some("en-US")));
+        assert!(supports_parakeet_language(Some("nl")));
+        assert!(!supports_parakeet_language(Some("ja")));
+        assert!(!supports_parakeet_language(Some("zh-CN")));
+    }
+
+    #[test]
+    fn encodes_valid_riff_wav_header() {
+        let wav = encode_pcm16_wav_16k(&[0.0, 0.5, -0.5]);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 6);
+    }
+}

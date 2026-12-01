@@ -1,0 +1,3 @@
+# Placeholder keeping apps/desktop/src-tauri/resources/bin/ tracked in Git.
+# Release builds populate third-party DLLs (sherpa-onnx-c-api.dll, onnxruntime.dll) here,
+# kept strictly separate from the Rust executable PE.
