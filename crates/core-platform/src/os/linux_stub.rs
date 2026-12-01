@@ -99,6 +99,7 @@ impl PermissionTracker for LinuxStubBackend {
             microphone: PermissionGrant::NotRequired,
             accessibility: PermissionGrant::NotRequired,
             input_monitoring: PermissionGrant::NotRequired,
+            system_audio_capture: PermissionGrant::NotRequired,
         }
     }
 

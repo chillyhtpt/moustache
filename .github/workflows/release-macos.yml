@@ -1,0 +1,167 @@
+name: Release macOS
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release version (without leading v)"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-macos:
+    name: Build, sign and publish (macOS arm64)
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ inputs.version }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy, rustfmt
+
+      - name: Fetch pinned macOS third-party runtimes (sherpa-onnx v2.0.3 + llama.cpp b12900)
+        run: ./scripts/macos/fetch-runtime.sh
+
+      - name: Frontend typecheck and build
+        working-directory: apps/desktop
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm typecheck
+          pnpm build
+
+      - name: Rust fmt, clippy and tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Require updater signing key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "Set the TAURI_SIGNING_PRIVATE_KEY repository secret." >&2
+            exit 1
+          fi
+
+      - name: Build moustache-cli for macOS bundling
+        run: ./scripts/macos/build-cli.sh
+
+      - name: Build macOS app, DMG, and signed updater archive
+        working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --config src-tauri/tauri.cli.macos.conf.json
+
+      - name: Verify Moustache.app, moustache-cli, and shared resources/bin
+        run: |
+          app="$(find target/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
+          ./scripts/macos/verify-bundle.sh "$app" "crates/core-audio/tests/fixtures/tone.wav"
+
+      - name: Collect macOS assets and merge latest.json + SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p release-assets-macos
+          dmg="$(find target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)"
+          tarball="$(find target/release/bundle/macos -maxdepth 1 -name '*.app.tar.gz' | head -n 1)"
+          sig="${tarball}.sig"
+          if [ -z "$dmg" ] || [ -z "$tarball" ] || [ ! -f "$sig" ]; then
+            echo "Missing macOS release bundle artifacts" >&2
+            exit 1
+          fi
+
+          dmg_name="Moustache_${VERSION}_aarch64.dmg"
+          tar_name="Moustache_${VERSION}_aarch64.app.tar.gz"
+          cp "$dmg" "release-assets-macos/$dmg_name"
+          cp "$tarball" "release-assets-macos/$tar_name"
+          cp "$sig" "release-assets-macos/${tar_name}.sig"
+
+          gh release download "v${VERSION}" -p "latest.json" -p "SHA256SUMS.txt" -D release-assets-macos || true
+
+          python3 - <<PY
+          import hashlib, json, os
+
+          ver = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+          tar_name = f"Moustache_{ver}_aarch64.app.tar.gz"
+          dmg_name = f"Moustache_{ver}_aarch64.dmg"
+          sig_text = open(f"release-assets-macos/{tar_name}.sig").read().strip()
+
+          latest_path = "release-assets-macos/latest.json"
+          if os.path.exists(latest_path):
+              latest = json.load(open(latest_path))
+          else:
+              latest = {
+                  "version": ver,
+                  "notes": f"Moustache v{ver}. See the release page for details.",
+                  "pub_date": "",
+                  "platforms": {},
+              }
+          latest.setdefault("platforms", {})["darwin-aarch64"] = {
+              "signature": sig_text,
+              "url": f"https://github.com/{repo}/releases/download/v{ver}/{tar_name}",
+          }
+          with open(latest_path, "w") as f:
+              json.dump(latest, f, indent=2)
+              f.write("\n")
+
+          sums = {}
+          sums_path = "release-assets-macos/SHA256SUMS.txt"
+          if os.path.exists(sums_path):
+              for line in open(sums_path):
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      sums[parts[1]] = parts[0]
+
+          for fname in [dmg_name, tar_name, f"{tar_name}.sig", "latest.json"]:
+              h = hashlib.sha256(open(f"release-assets-macos/{fname}", "rb").read()).hexdigest()
+              sums[fname] = h
+
+          with open(sums_path, "w") as f:
+              for fname in sorted(sums):
+                  f.write(f"{sums[fname]}  {fname}\n")
+          PY
+          cat release-assets-macos/SHA256SUMS.txt
+
+      - name: Attest macOS build provenance (Sigstore / SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets-macos/*.dmg
+            release-assets-macos/*.app.tar.gz
+            release-assets-macos/latest.json
+            release-assets-macos/SHA256SUMS.txt
+
+      - name: Upload macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "v${VERSION}" release-assets-macos/* --clobber

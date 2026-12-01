@@ -612,9 +612,9 @@ mod tests {
         assert!(t.join().expect("join"));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
-    fn online_call_fails_without_opening_streams_off_windows() {
+    fn online_call_fails_without_opening_streams_on_unsupported_os() {
         let meter = WaveformMeter::new();
         let res = start_meeting_capture(
             MeetingCaptureConfig {

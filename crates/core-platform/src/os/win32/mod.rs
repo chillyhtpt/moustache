@@ -129,6 +129,7 @@ impl PermissionTracker for Win32Backend {
             microphone: PermissionGrant::Granted,
             accessibility: PermissionGrant::NotRequired,
             input_monitoring: PermissionGrant::NotRequired,
+            system_audio_capture: PermissionGrant::NotRequired,
         }
     }
 

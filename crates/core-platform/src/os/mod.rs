@@ -4,9 +4,9 @@ pub mod win32;
 pub use win32::Win32Backend as HostBackend;
 
 #[cfg(target_os = "macos")]
-pub mod macos_stub;
+pub mod macos;
 #[cfg(target_os = "macos")]
-pub use macos_stub::MacOsStubBackend as HostBackend;
+pub use macos::MacOsBackend as HostBackend;
 
 #[cfg(target_os = "linux")]
 pub mod linux_stub;

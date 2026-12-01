@@ -60,15 +60,29 @@ pub fn resolve_llama_server() -> Option<PathBuf> {
 }
 
 pub fn resolve_llama_server_in(exe_dir: &Path) -> Option<PathBuf> {
-    [
+    let mut candidates = vec![
         exe_dir
             .join("resources")
             .join("bin")
             .join(LLAMA_SERVER_FILENAME),
         exe_dir.join(LLAMA_SERVER_FILENAME),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
+    ];
+    if let Some(contents_dir) = exe_dir.parent() {
+        candidates.push(
+            contents_dir
+                .join("Resources")
+                .join("resources")
+                .join("bin")
+                .join(LLAMA_SERVER_FILENAME),
+        );
+        candidates.push(
+            contents_dir
+                .join("Resources")
+                .join("bin")
+                .join(LLAMA_SERVER_FILENAME),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn random_token() -> Result<String, VoiceError> {

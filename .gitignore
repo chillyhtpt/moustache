@@ -22,6 +22,9 @@ apps/desktop/src-tauri/resources/bin/*.dll
 .DS_Store
 apps/desktop/src-tauri/resources/bin/*.exe
 apps/desktop/src-tauri/resources/bin/*.txt
+apps/desktop/src-tauri/resources/bin/*.dylib
+apps/desktop/src-tauri/resources/bin/*.metallib
+apps/desktop/src-tauri/resources/bin/llama-server
 release-assets/
 
 # moustache-cli copied in for bundling (scripts/windows/build-cli.ps1)

@@ -1,0 +1,64 @@
+name: macOS CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check-macos:
+    name: Build, Test & Package Unsigned DMG (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust stable (Apple Silicon)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy, rustfmt
+
+      - name: Fetch pinned macOS third-party runtimes (sherpa-onnx v2.0.3 + llama.cpp b12900)
+        run: ./scripts/macos/fetch-runtime.sh
+
+      - name: Install Frontend Dependencies & Typecheck
+        working-directory: apps/desktop
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm typecheck && pnpm build
+
+      - name: Run Clippy & Tests (macOS arm64)
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build moustache-cli for macOS bundling
+        run: ./scripts/macos/build-cli.sh
+
+      - name: Build Unsigned macOS App & DMG
+        working-directory: apps/desktop
+        run: pnpm tauri build --config src-tauri/tauri.cli.macos.conf.json --config src-tauri/tauri.ci.conf.json
+
+      - name: Verify Moustache.app, moustache-cli, and shared resources/bin
+        run: |
+          app="$(find target/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
+          ./scripts/macos/verify-bundle.sh "$app" "crates/core-audio/tests/fixtures/tone.wav"
+
+      - name: Upload Unsigned macOS DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moustache-macos-arm64-dmg-ci
+          path: target/release/bundle/dmg/*.dmg
+          if-no-files-found: error

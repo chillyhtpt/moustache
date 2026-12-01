@@ -33,6 +33,7 @@ pub struct DetectedCall {
 }
 
 const CALL_APPS: &[(&str, &str)] = &[
+    // Windows executables
     ("zoom.exe", "Zoom"),
     ("ms-teams.exe", "Microsoft Teams"),
     ("teams.exe", "Microsoft Teams"),
@@ -41,9 +42,20 @@ const CALL_APPS: &[(&str, &str)] = &[
     ("ciscocollabhost.exe", "Webex"),
     ("webexmta.exe", "Webex"),
     ("atmgr.exe", "Webex"),
+    // macOS bundle IDs / process names
+    ("us.zoom.xos", "Zoom"),
+    ("zoom.us", "Zoom"),
+    ("com.microsoft.teams", "Microsoft Teams"),
+    ("com.microsoft.teams2", "Microsoft Teams"),
+    ("com.tinyspeck.slackmacgap", "Slack"),
+    ("com.hnc.discord", "Discord"),
+    ("com.cisco.webexmeetingsapp", "Webex"),
+    ("com.cisco.webex.meetings", "Webex"),
+    ("com.apple.facetime", "FaceTime"),
 ];
 
 const BROWSERS: &[&str] = &[
+    // Windows
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",
@@ -51,6 +63,15 @@ const BROWSERS: &[&str] = &[
     "opera.exe",
     "vivaldi.exe",
     "arc.exe",
+    // macOS bundle IDs
+    "com.google.chrome",
+    "com.apple.safari",
+    "com.microsoft.edgemac",
+    "org.mozilla.firefox",
+    "com.brave.browser",
+    "com.operasoftware.opera",
+    "com.vivaldi.vivaldi",
+    "company.thebrowser.browser",
 ];
 
 const MEDIA_EXES: &[&str] = &[
@@ -62,6 +83,11 @@ const MEDIA_EXES: &[&str] = &[
     "itunes.exe",
     "obs64.exe",
     "audacity.exe",
+    "com.spotify.client",
+    "org.videolan.vlc",
+    "com.apple.music",
+    "com.obsproject.obs-studio",
+    "org.audacityteam.audacity",
 ];
 
 /// Domain rules: (domain suffix, optional required title word, friendly name).
@@ -162,14 +188,19 @@ pub fn classify_call(mic_users: &[MicUser], own_pid: u32) -> Option<DetectedCall
     None
 }
 
-/// Probes the system for an active call. Windows only; other platforms return `None`.
+/// Probes the system for an active call. Returns `None` on Linux.
 pub fn probe_active_call() -> Option<DetectedCall> {
     #[cfg(target_os = "windows")]
     {
         let users = crate::os::win32::mic_users();
         classify_call(&users, std::process::id())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let users = crate::os::macos::mic_users();
+        classify_call(&users, std::process::id())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
     }

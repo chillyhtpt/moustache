@@ -21,7 +21,7 @@ import {
   triggerLabel,
 } from "../lib/packs";
 import { useApp } from "../lib/state";
-import { CopyButton, DownloadLine, Icon, MicMeter, Modal, ProgressBar, Toggle } from "./ui";
+import { CopyButton, DownloadLine, Icon, MacPermissionsCard, MicMeter, Modal, ProgressBar, Toggle } from "./ui";
 
 export type SettingsSection = "general" | "microphone" | "models" | "polish" | "integrations" | "updates";
 
@@ -105,6 +105,10 @@ function CommandLine({ text }: { text: string }) {
 
 function IntegrationsSection() {
   const { info } = useApp();
+  const mcpCmd = info?.cliPath && !info.isWindows ? `claude mcp add moustache -- "${info.cliPath}" mcp` : MCP_COMMAND;
+  const exampleCmd = info?.isWindows
+    ? TRANSCRIBE_EXAMPLE
+    : 'moustache-cli transcribe ~/Recordings/team-call.m4a --format md --out notes.md';
   return (
     <div className="stack">
       <div className="card">
@@ -124,7 +128,7 @@ function IntegrationsSection() {
       <div className="card">
         <h3 className="card-title">Claude Code (MCP)</h3>
         <p className="card-sub">Run this once in a terminal. Claude Code can then transcribe and search your recordings.</p>
-        <CommandLine text={MCP_COMMAND} />
+        <CommandLine text={mcpCmd} />
         <p className="hint">
           Tools: inspect_audio, transcribe_file, search_transcripts, list_meetings, get_meeting, get_status. Other MCP
           clients start the same command: moustache-cli mcp.
@@ -132,7 +136,7 @@ function IntegrationsSection() {
       </div>
       <div className="card">
         <h3 className="card-title">Terminal and scripts</h3>
-        <CommandLine text={TRANSCRIBE_EXAMPLE} />
+        <CommandLine text={exampleCmd} />
         <p className="hint">
           Formats: md, json, srt, txt. Add --mode memo for one speaker, --no-save to keep it out of Meetings. Progress goes
           to stderr; only the result goes to stdout. Open a new terminal after installing so PATH is up to date.
@@ -253,7 +257,7 @@ function GeneralSection() {
               hook.active
                 ? hook.reinstallCount > 0
                   ? `Active (recovered ${hook.reinstallCount} time${hook.reinstallCount === 1 ? "" : "s"} after sleep or lock)`
-                  : "Active — Caps Lock is intercepted before Windows sees it."
+                  : "Active — Caps Lock is intercepted before the OS sees it."
                 : (hook.error ?? "Not active — press Retry or restart Moustache.")
             }
           >
@@ -270,6 +274,8 @@ function GeneralSection() {
           </SettingRow>
         )}
       </div>
+
+      <MacPermissionsCard />
 
       <details className="advanced">
         <summary>Advanced</summary>

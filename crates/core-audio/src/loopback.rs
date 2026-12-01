@@ -30,11 +30,11 @@ pub trait AecProcessor: Send {
     ) -> Result<(), AudioError>;
 }
 
-// Used by the Windows loopback thread; platform-independent so it is unit tested everywhere.
-#[cfg(all(feature = "phase3-meetings", windows))]
+// Used by the Windows and macOS loopback threads; platform-independent so it is unit tested everywhere.
+#[cfg(all(feature = "phase3-meetings", any(windows, target_os = "macos")))]
 pub(crate) use clock::SilenceClock;
 
-#[cfg(all(feature = "phase3-meetings", any(windows, test)))]
+#[cfg(all(feature = "phase3-meetings", any(windows, target_os = "macos", test)))]
 mod clock {
     use std::time::Duration;
 
@@ -110,7 +110,7 @@ mod clock {
 #[cfg(feature = "phase3-meetings")]
 pub(crate) use platform::spawn_process_loopback;
 
-#[cfg(all(feature = "phase3-meetings", not(windows)))]
+#[cfg(all(feature = "phase3-meetings", not(any(windows, target_os = "macos"))))]
 mod platform {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -118,17 +118,21 @@ mod platform {
 
     use crate::{AudioError, RingProducer};
 
-    /// Process loopback capture exists only on Windows 10 2004 or later.
+    /// Process loopback capture exists on Windows 10 2004+ and macOS 14.2+.
     pub(crate) fn spawn_process_loopback(
         _prod: RingProducer,
         _stop: Arc<AtomicBool>,
     ) -> Result<JoinHandle<()>, AudioError> {
         Err(AudioError::StreamOpen(
-            "system audio capture needs Windows 10 2004 or later".into(),
+            "system audio capture needs Windows 10 2004+ or macOS 14.2+".into(),
         ))
     }
 }
 
 #[cfg(all(feature = "phase3-meetings", windows))]
 #[path = "loopback_wasapi.rs"]
+mod platform;
+
+#[cfg(all(feature = "phase3-meetings", target_os = "macos"))]
+#[path = "loopback_macos.rs"]
 mod platform;

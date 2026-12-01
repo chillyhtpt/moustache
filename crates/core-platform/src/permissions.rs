@@ -43,6 +43,7 @@ pub struct PermissionOverview {
     pub microphone: PermissionGrant,
     pub accessibility: PermissionGrant,
     pub input_monitoring: PermissionGrant,
+    pub system_audio_capture: PermissionGrant,
 }
 
 pub trait PermissionTracker: Send + Sync {
