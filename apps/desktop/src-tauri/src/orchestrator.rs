@@ -101,44 +101,72 @@ impl Orchestrator {
             .set_config(cfg);
     }
 
-    /// Re-installs the keyboard hook after the trigger key changed.
-    pub fn restart_hooks(self: &Arc<Self>) {
+    /// Re-installs the keyboard hook (used by the Settings diagnostic retry button).
+    pub fn restart_hooks(self: &Arc<Self>) -> core_platform::HookHealth {
         self.runtime
             .hook_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stop();
         self.start_hooks_if_permitted();
+        self.runtime
+            .hook_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .health()
+    }
+
+    /// Updates the trigger key atomically if the hook is already running, or starts it.
+    pub fn sync_trigger_key(self: &Arc<Self>) {
+        self.start_hooks_if_permitted();
     }
 
     pub fn start_hooks_if_permitted(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
+        *self
+            .runtime
+            .hook_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |ev| {
+            if let Some(this) = weak.upgrade() {
+                match ev {
+                    HookEvent::CapsLockDown => this.dispatch_input(CapsLockInput::KeyDown),
+                    HookEvent::CapsLockUp => this.dispatch_input(CapsLockInput::KeyUp),
+                    HookEvent::EscapePressed => {
+                        this.dispatch_input(CapsLockInput::HudCancelClicked)
+                    }
+                    HookEvent::SessionResumed => {}
+                }
+            }
+        }));
+
         let trigger = self
             .runtime
             .settings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .trigger_key;
+        let opts = HookOptions {
+            trigger,
+            ..HookOptions::default()
+        };
         let mut hook = self
             .runtime
             .hook_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if hook.health().active {
+            if let Err(err) = hook.update_options(opts) {
+                tracing::warn!("updating keyboard hook options failed: {err}");
+            }
+            return;
+        }
+        let sink = Arc::clone(&self.runtime.hook_sink);
         let res = hook.start(
-            HookOptions {
-                trigger,
-                ..HookOptions::default()
-            },
+            opts,
             Box::new(move |ev| {
-                if let Some(this) = weak.upgrade() {
-                    match ev {
-                        HookEvent::CapsLockDown => this.dispatch_input(CapsLockInput::KeyDown),
-                        HookEvent::CapsLockUp => this.dispatch_input(CapsLockInput::KeyUp),
-                        HookEvent::EscapePressed => {
-                            this.dispatch_input(CapsLockInput::HudCancelClicked)
-                        }
-                        HookEvent::SessionResumed => {}
-                    }
+                if let Some(cb) = sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    cb(ev);
                 }
             }),
         );

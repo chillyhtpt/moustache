@@ -1,5 +1,5 @@
 //! Phase 3 bot-less meetings: capture -> live transcript with speakers ->
-//! post-call diarization refinement (Pyannote + CAM++ + VBx) -> hybrid notes.
+//! post-call diarization refinement (Pyannote + CAM++ native sherpa-onnx clustering) -> hybrid notes.
 //!
 //! Audio flow while a meeting runs:
 //! `core_audio::start_meeting_capture` (mic + process loopback + AEC3, 10 ms frames)
@@ -666,7 +666,7 @@ impl MeetingEngine {
     }
 
     /// Post-call: diarize the whole remote (or shared-mic) recording with
-    /// Pyannote + CAM++ + VBx and move segments to the refined speakers.
+    /// Pyannote + CAM++ (sherpa-onnx native clustering) and move segments to the refined speakers.
     async fn refine_speakers(&self, id: i64, dir: &Path) -> Result<(), String> {
         let Some(detail) = self
             .runtime

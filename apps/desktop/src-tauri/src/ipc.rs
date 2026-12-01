@@ -216,7 +216,7 @@ pub async fn update_settings(
         .set_always_visible(settings.always_show_bar);
     orchestrator.sync_gesture_config();
     if previous_trigger != settings.trigger_key {
-        orchestrator.restart_hooks();
+        orchestrator.sync_trigger_key();
     }
     let _ = SettingsUpdatedEvent(settings.clone()).emit(&app);
     Ok(settings)
@@ -843,6 +843,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             start_mic_test,
             stop_mic_test,
             crate::system::get_app_info,
+            crate::system::restart_keyboard_hook,
             crate::system::open_data_folder,
             crate::system::clear_downloaded_models,
             crate::system::uninstall_moustache,

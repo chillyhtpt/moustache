@@ -1,16 +1,23 @@
-//! Dedicated Windows `WH_KEYBOARD_LL` hook thread:
-//! - Swallows Caps Lock when bound and clears initial toggle state cleanly.
+//! Dedicated Windows `WH_KEYBOARD_LL` hook thread + non-blocking worker:
+//! - Swallows Caps Lock unconditionally (down, repeat, and up) when bound.
 //! - Lets `Shift + CapsLock` pass through to Windows unmodified.
-//! - Filters `AltGr` phantom `VK_LCONTROL` (`scanCode == 0x21D` / `LLKHF_EXTENDED` check).
-//! - Masks stray Win/Alt menu activations with inert `VK_F24`.
+//! - Filters `AltGr` phantom `VK_LCONTROL` (`scanCode == 0x21D`).
+//! - Ignores injected events (`LLKHF_INJECTED` or `MOUSTACHE_TAG`) so synthetic taps never loop.
+//! - Callback (`keyboard_proc`) performs ZERO mutex locks, ZERO heap allocations,
+//!   ZERO SQLite/IPC calls, and ZERO synchronous audio or `SendInput` calls:
+//!   it reads `KeyboardFilter` atomics and pushes onto a preallocated SPSC ring
+//!   buffer to a dedicated worker thread.
 //! - Reinstalls hooks automatically across lock/unlock (`WM_WTSSESSION_CHANGE`)
 //!   and sleep/resume (`WM_POWERBROADCAST`).
 
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
+use std::thread::{JoinHandle, Thread};
+use std::time::Duration;
 
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
@@ -19,20 +26,25 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, VK_CAPITAL, VK_ESCAPE, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    KEYEVENTF_KEYUP, SendInput, VK_CAPITAL, VK_F24, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, RegisterClassW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_KEYUP,
-    WM_POWERBROADCAST, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PostThreadMessageW, RegisterClassW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_WTSSESSION_CHANGE, WNDCLASSW,
 };
 use windows::core::w;
 
-use crate::{HookEvent, HookOptions, PlatformError};
+use crate::{
+    HookEvent, HookHealth, HookOptions, KeyboardFilter, MOUSTACHE_TAG, PlatformError, RawHookMsg,
+    RawKeyInput, TriggerKey,
+};
 
-pub(super) const MOUSTACHE_TAG: usize = 0x4D4F_5553; // "MOUS"
+const HOOK_QUEUE_CAPACITY: usize = 256;
+const WORKER_IDLE_PARK: Duration = Duration::from_millis(250);
 
 const WM_REINSTALL: u32 = 0x8000 + 0x5A;
 const WTS_CONSOLE_CONNECT: usize = 0x1;
@@ -41,25 +53,72 @@ const WTS_SESSION_UNLOCK: usize = 0x8;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 
-struct HookRuntime {
-    options: HookOptions,
-    on_event: Arc<dyn Fn(HookEvent) + Send + Sync>,
-    caps_swallowed_down: bool,
-    alt_or_win_held: bool,
-    mask_sent: bool,
+static HOOK_FILTER: KeyboardFilter = KeyboardFilter::new();
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+struct HookProducerSlot {
+    prod: HeapProd<RawHookMsg>,
+    worker: Thread,
 }
 
 thread_local! {
-    static HOOK_STATE: RefCell<Option<HookRuntime>> = const { RefCell::new(None) };
+    static HOOK_PRODUCER: RefCell<Option<HookProducerSlot>> = const { RefCell::new(None) };
 }
 
-static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-
 #[derive(Default)]
+struct HealthState {
+    active: AtomicBool,
+    reinstall_count: AtomicU32,
+    last_error: Mutex<Option<String>>,
+}
+
+impl HealthState {
+    fn set_ok(&self) {
+        self.active.store(true, Ordering::Release);
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn set_err(&self, err: String) {
+        self.active.store(false, Ordering::Release);
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+    }
+
+    fn record_reinstall(&self) {
+        self.reinstall_count.fetch_add(1, Ordering::Relaxed);
+        self.set_ok();
+    }
+
+    fn snapshot(&self) -> HookHealth {
+        HookHealth {
+            active: self.active.load(Ordering::Acquire),
+            error: self
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            reinstall_count: self.reinstall_count.load(Ordering::Acquire),
+        }
+    }
+}
+
 pub struct Win32Hook {
     running: Arc<AtomicBool>,
     thread_id: u32,
-    handle: Option<JoinHandle<()>>,
+    hook_handle: Option<JoinHandle<()>>,
+    worker_handle: Option<JoinHandle<()>>,
+    health: Arc<HealthState>,
+}
+
+impl Default for Win32Hook {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            thread_id: 0,
+            hook_handle: None,
+            worker_handle: None,
+            health: Arc::new(HealthState::default()),
+        }
+    }
 }
 
 impl Win32Hook {
@@ -68,42 +127,99 @@ impl Win32Hook {
         options: HookOptions,
         on_event: Box<dyn Fn(HookEvent) + Send + Sync>,
     ) -> Result<(), PlatformError> {
-        if self.handle.is_some() {
-            return Ok(());
+        if self.hook_handle.is_some() {
+            return self.update_options(options);
         }
-        if options.suppress_caps_lock_toggle && options.trigger == crate::TriggerKey::CapsLock {
+
+        HOOK_FILTER.configure(options);
+        if options.suppress_caps_lock_toggle && options.trigger == TriggerKey::CapsLock {
             ensure_caps_lock_off();
         }
+
         let callback: Arc<dyn Fn(HookEvent) + Send + Sync> = Arc::from(on_event);
-        let (tx, rx) = std::sync::mpsc::channel::<Result<u32, String>>();
+        let rb = HeapRb::<RawHookMsg>::new(HOOK_QUEUE_CAPACITY);
+        let (prod, cons) = rb.split();
+
         self.running.store(true, Ordering::SeqCst);
-        let running = Arc::clone(&self.running);
+        let worker_running = Arc::clone(&self.running);
+        let worker_cb = Arc::clone(&callback);
+        let worker_handle = std::thread::Builder::new()
+            .name("moustache-win32-hook-worker".into())
+            .spawn(move || worker_loop(cons, worker_cb, worker_running))
+            .map_err(|e| {
+                let msg = e.to_string();
+                self.health.set_err(msg.clone());
+                PlatformError::Hook(msg)
+            })?;
+        let worker_thread = worker_handle.thread().clone();
 
-        let handle = std::thread::Builder::new()
+        let (tx, rx) = std::sync::mpsc::channel::<Result<u32, String>>();
+        let hook_running = Arc::clone(&self.running);
+        let hook_health = Arc::clone(&self.health);
+        let hook_handle = std::thread::Builder::new()
             .name("moustache-win32-hook".into())
-            .spawn(move || hook_loop(options, callback, running, &tx))
-            .map_err(|e| PlatformError::Hook(e.to_string()))?;
+            .spawn(move || hook_loop(prod, worker_thread, hook_running, hook_health, &tx))
+            .map_err(|e| {
+                let msg = e.to_string();
+                self.health.set_err(msg.clone());
+                PlatformError::Hook(msg)
+            })?;
 
-        let tid = rx
-            .recv()
-            .map_err(|_| PlatformError::Hook("hook thread terminated prematurely".into()))?
-            .map_err(PlatformError::Hook)?;
+        match rx.recv() {
+            Ok(Ok(tid)) => {
+                self.health.set_ok();
+                self.thread_id = tid;
+                self.worker_handle = Some(worker_handle);
+                self.hook_handle = Some(hook_handle);
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                self.running.store(false, Ordering::SeqCst);
+                self.health.set_err(err.clone());
+                worker_handle.thread().unpark();
+                let _ = worker_handle.join();
+                let _ = hook_handle.join();
+                Err(PlatformError::Hook(err))
+            }
+            Err(_) => {
+                self.running.store(false, Ordering::SeqCst);
+                let err = "hook thread terminated prematurely".to_owned();
+                self.health.set_err(err.clone());
+                worker_handle.thread().unpark();
+                let _ = worker_handle.join();
+                let _ = hook_handle.join();
+                Err(PlatformError::Hook(err))
+            }
+        }
+    }
 
-        self.thread_id = tid;
-        self.handle = Some(handle);
+    pub fn update_options(&self, options: HookOptions) -> Result<(), PlatformError> {
+        HOOK_FILTER.configure(options);
+        if options.suppress_caps_lock_toggle && options.trigger == TriggerKey::CapsLock {
+            ensure_caps_lock_off();
+        }
         Ok(())
+    }
+
+    pub fn health(&self) -> HookHealth {
+        self.health.snapshot()
     }
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        self.health.active.store(false, Ordering::Release);
         if self.thread_id != 0 {
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
             self.thread_id = 0;
         }
-        if let Some(handle) = self.handle.take() {
+        if let Some(handle) = self.hook_handle.take() {
             let _ = handle.join();
+        }
+        if let Some(worker) = self.worker_handle.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
         }
     }
 }
@@ -123,10 +239,10 @@ fn ensure_caps_lock_off() {
     }
 }
 
-/// Sends an untagged native Caps Lock press/release when `SingleTapPolicy::ToggleNativeCapsLock`
-/// explicitly forwards a quick single tap.
+/// Sends a synthetic native Caps Lock press/release from outside the hook callback
+/// when `SingleTapPolicy::ToggleNativeCapsLock` explicitly forwards a quick single tap.
 pub fn send_native_caps_lock_toggle() -> Result<(), PlatformError> {
-    // Tagged with `MOUSTACHE_TAG` so our own hook passes it directly to Windows to toggle state.
+    // Marked injected (`SendInput`) + tagged with `MOUSTACHE_TAG` so the hook passes it through.
     send_vk_tap(VK_CAPITAL.0, true).map_err(PlatformError::Hook)
 }
 
@@ -169,6 +285,21 @@ fn send_inert_menu_mask() {
     let _ = send_vk_tap(VK_F24.0, true);
 }
 
+#[inline]
+fn is_os_key_down(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 }
+}
+
+fn sync_filter_modifiers() {
+    let lshift = is_os_key_down(VK_LSHIFT.0);
+    let rshift = is_os_key_down(VK_RSHIFT.0);
+    let alt_or_win = is_os_key_down(VK_LMENU.0)
+        || is_os_key_down(VK_RMENU.0)
+        || is_os_key_down(VK_LWIN.0)
+        || is_os_key_down(VK_RWIN.0);
+    HOOK_FILTER.sync_modifiers(lshift, rshift, alt_or_win);
+}
+
 fn install_keyboard_hook() -> Result<HHOOK, String> {
     unsafe {
         let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
@@ -177,25 +308,55 @@ fn install_keyboard_hook() -> Result<HHOOK, String> {
     }
 }
 
-fn hook_loop(
-    options: HookOptions,
+fn worker_loop(
+    mut cons: HeapCons<RawHookMsg>,
     on_event: Arc<dyn Fn(HookEvent) + Send + Sync>,
     running: Arc<AtomicBool>,
+) {
+    loop {
+        let mut drained_any = false;
+        while let Some(msg) = cons.try_pop() {
+            drained_any = true;
+            match msg {
+                RawHookMsg::TriggerDown { send_menu_mask } => {
+                    if send_menu_mask {
+                        send_inert_menu_mask();
+                    }
+                    on_event(HookEvent::CapsLockDown);
+                }
+                RawHookMsg::TriggerUp => on_event(HookEvent::CapsLockUp),
+                RawHookMsg::EscapePressed => on_event(HookEvent::EscapePressed),
+                RawHookMsg::SessionResumed => on_event(HookEvent::SessionResumed),
+            }
+        }
+        if !running.load(Ordering::Acquire) {
+            break;
+        }
+        if !drained_any {
+            std::thread::park_timeout(WORKER_IDLE_PARK);
+        }
+    }
+}
+
+fn hook_loop(
+    prod: HeapProd<RawHookMsg>,
+    worker_thread: Thread,
+    running: Arc<AtomicBool>,
+    health: Arc<HealthState>,
     ready: &std::sync::mpsc::Sender<Result<u32, String>>,
 ) {
-    HOOK_STATE.with_borrow_mut(|slot| {
-        *slot = Some(HookRuntime {
-            options,
-            on_event: Arc::clone(&on_event),
-            caps_swallowed_down: false,
-            alt_or_win_held: false,
-            mask_sent: false,
+    HOOK_PRODUCER.with_borrow_mut(|slot| {
+        *slot = Some(HookProducerSlot {
+            prod,
+            worker: worker_thread,
         });
     });
 
+    sync_filter_modifiers();
     let mut hook = match install_keyboard_hook() {
         Ok(h) => h,
         Err(err) => {
+            HOOK_PRODUCER.with_borrow_mut(|slot| *slot = None);
             let _ = ready.send(Err(err));
             return;
         }
@@ -207,13 +368,22 @@ fn hook_loop(
     let mut msg = MSG::default();
     while running.load(Ordering::Relaxed) && unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if msg.message == WM_REINSTALL {
-            if let Ok(new_hook) = install_keyboard_hook() {
-                unsafe {
-                    let _ = UnhookWindowsHookEx(hook);
+            match install_keyboard_hook() {
+                Ok(new_hook) => {
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
+                    hook = new_hook;
+                    HOOK_FILTER.reset_key_states();
+                    sync_filter_modifiers();
+                    health.record_reinstall();
+                    push_to_worker(RawHookMsg::SessionResumed);
+                    tracing::info!("reinstalled Win32 keyboard hook after session/power resume");
                 }
-                hook = new_hook;
-                on_event(HookEvent::SessionResumed);
-                tracing::info!("reinstalled Win32 keyboard hook after session/power resume");
+                Err(err) => {
+                    health.set_err(err.clone());
+                    tracing::error!("failed to reinstall Win32 keyboard hook: {err}");
+                }
             }
             continue;
         }
@@ -229,7 +399,19 @@ fn hook_loop(
         }
         let _ = UnhookWindowsHookEx(hook);
     }
-    HOOK_STATE.with_borrow_mut(|slot| *slot = None);
+    HOOK_PRODUCER.with_borrow_mut(|slot| *slot = None);
+}
+
+#[inline]
+fn push_to_worker(msg: RawHookMsg) {
+    HOOK_PRODUCER.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(entry) = slot.as_mut()
+        {
+            let _ = entry.prod.try_push(msg);
+            entry.worker.unpark();
+        }
+    });
 }
 
 unsafe extern "system" fn watcher_proc(
@@ -289,100 +471,35 @@ unsafe fn create_session_watcher(thread_id: u32) -> Option<HWND> {
     }
 }
 
-#[inline]
-fn is_shift_held() -> bool {
-    unsafe {
-        (GetAsyncKeyState(i32::from(VK_LSHIFT.0)) as u16 & 0x8000 != 0)
-            || (GetAsyncKeyState(i32::from(VK_RSHIFT.0)) as u16 & 0x8000 != 0)
-    }
-}
-
-#[inline]
-fn is_altgr_phantom_ctrl(vk: u16, scan_code: u32) -> bool {
-    // European layouts emit a synthetic LCtrl with extended-bit / scan code 0x21D right before RMENU.
-    vk == VK_LCONTROL.0 && scan_code == 0x21D
-}
-
-#[inline]
-fn is_win_or_alt(vk: u16) -> bool {
-    matches!(
-        vk,
-        x if x == VK_LWIN.0 || x == VK_RWIN.0 || x == VK_LMENU.0 || x == VK_RMENU.0
-    )
-}
-
+/// Strictly non-blocking `WH_KEYBOARD_LL` callback:
+/// - ZERO mutex locks
+/// - ZERO heap allocations
+/// - ZERO SQLite, IPC, audio, or `SendInput` calls
+/// - Swallows Caps Lock down/repeat/up immediately with `LRESULT(1)` when active.
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code < 0 {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
-    let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    if event.dwExtraInfo == MOUSTACHE_TAG {
-        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-    }
-    let vk = u16::try_from(event.vkCode).unwrap_or_default();
-    if is_altgr_phantom_ctrl(vk, event.scanCode) {
+    let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    if (kb.flags.0 & LLKHF_INJECTED.0) != 0 || kb.dwExtraInfo == MOUSTACHE_TAG {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
     let msg = wparam.0 as u32;
-    let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-    let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+    let raw = RawKeyInput {
+        vk: u16::try_from(kb.vkCode).unwrap_or_default(),
+        scan_code: kb.scanCode,
+        flags: kb.flags.0,
+        extra_info: kb.dwExtraInfo,
+        is_down: matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN),
+        is_up: matches!(msg, WM_KEYUP | WM_SYSKEYUP),
+    };
 
-    let (swallow, mask) = HOOK_STATE.with_borrow_mut(|slot| {
-        let Some(rt) = slot.as_mut() else {
-            return (false, false);
-        };
-        let trigger_vk = rt.options.trigger.virtual_key();
-        let is_trigger = vk == trigger_vk && rt.options.suppress_caps_lock_toggle;
-        if !is_trigger && is_win_or_alt(vk) {
-            rt.alt_or_win_held = down;
-            if !down {
-                rt.mask_sent = false;
-            }
-            return (false, false);
-        }
-        if !is_trigger && matches!(vk, x if x == VK_RCONTROL.0 || x == VK_LCONTROL.0) {
-            return (false, false);
-        }
-        if vk == VK_ESCAPE.0 && down {
-            (rt.on_event)(HookEvent::EscapePressed);
-            return (false, false);
-        }
-        if !is_trigger {
-            return (false, false);
-        }
-        if down {
-            if trigger_vk == VK_CAPITAL.0
-                && rt.options.allow_shift_caps_lock_passthrough
-                && is_shift_held()
-                && !rt.caps_swallowed_down
-            {
-                return (false, false);
-            }
-            if rt.caps_swallowed_down {
-                // Suppress OS key-repeat while Caps Lock is held.
-                return (true, false);
-            }
-            rt.caps_swallowed_down = true;
-            let need_mask = rt.alt_or_win_held && !rt.mask_sent;
-            if need_mask {
-                rt.mask_sent = true;
-            }
-            (rt.on_event)(HookEvent::CapsLockDown);
-            (true, need_mask)
-        } else if up && rt.caps_swallowed_down {
-            rt.caps_swallowed_down = false;
-            (rt.on_event)(HookEvent::CapsLockUp);
-            (true, false)
-        } else {
-            (false, false)
-        }
-    });
-
-    if mask {
-        send_inert_menu_mask();
+    let decision = HOOK_FILTER.process(raw, || is_os_key_down(VK_SHIFT.0));
+    if let Some(worker_msg) = decision.message {
+        push_to_worker(worker_msg);
     }
-    if swallow {
+    if decision.swallow {
         LRESULT(1)
     } else {
         unsafe { CallNextHookEx(None, code, wparam, lparam) }

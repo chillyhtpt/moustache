@@ -30,6 +30,7 @@ export const commands = {
 	startMicTest: (deviceId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("start_mic_test", { deviceId }, options),
 	stopMicTest: (options?: InvokeOptions) => __TAURI_INVOKE<null>("stop_mic_test", undefined, options),
 	getAppInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo_Serialize>("get_app_info", undefined, options),
+	restartKeyboardHook: (options?: InvokeOptions) => __TAURI_INVOKE<HookHealth_Serialize>("restart_keyboard_hook", undefined, options),
 	openDataFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_folder", undefined, options),
 	clearDownloadedModels: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_downloaded_models", undefined, options),
 	uninstallMoustache: (options?: InvokeOptions) => __TAURI_INVOKE<null>("uninstall_moustache", undefined, options),
@@ -120,6 +121,8 @@ export type AppInfo_Deserialize = {
 	isWindows: boolean,
 	/**  Full path of `moustache-cli.exe` when it is installed next to the app. */
 	cliPath?: string | null,
+	/**  Global keyboard hook diagnostic status. */
+	hookHealth: HookHealth_Deserialize,
 };
 
 export type AppInfo_Serialize = {
@@ -132,6 +135,8 @@ export type AppInfo_Serialize = {
 	isWindows: boolean,
 	/**  Full path of `moustache-cli.exe` when it is installed next to the app. */
 	cliPath: string | null,
+	/**  Global keyboard hook diagnostic status. */
+	hookHealth: HookHealth_Serialize,
 };
 
 export type AppRule = AppRule_Serialize | AppRule_Deserialize;
@@ -406,6 +411,23 @@ export type HistoryStats = {
 	dictationsTotal: number | null,
 	/**  Estimated typing time saved, in seconds (40 wpm typing baseline). */
 	secondsSaved: number | null,
+};
+
+/**  Diagnostic status of the global keyboard hook, surfaced in Settings. */
+export type HookHealth = HookHealth_Serialize | HookHealth_Deserialize;
+
+/**  Diagnostic status of the global keyboard hook, surfaced in Settings. */
+export type HookHealth_Deserialize = {
+	active: boolean,
+	error?: string | null,
+	reinstallCount: number,
+};
+
+/**  Diagnostic status of the global keyboard hook, surfaced in Settings. */
+export type HookHealth_Serialize = {
+	active: boolean,
+	error: string | null,
+	reinstallCount: number,
 };
 
 export type HostOs = "windows" | "macOs" | "linux";

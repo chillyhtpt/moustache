@@ -145,11 +145,25 @@ function IntegrationsSection() {
 /* General & Shortcuts */
 
 function GeneralSection() {
-  const { settings, saveSettings } = useApp();
+  const { settings, saveSettings, info, refreshInfo, toast } = useApp();
+  const [retryingHook, setRetryingHook] = useState(false);
   const key = triggerLabel(settings.triggerKey);
   const g = settings.gestures;
   const p = settings.paste;
   const hud = settings.hud;
+  const hook = info?.hookHealth;
+
+  const retryHook = async () => {
+    setRetryingHook(true);
+    try {
+      await commands.restartKeyboardHook();
+      await refreshInfo();
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setRetryingHook(false);
+    }
+  };
 
   return (
     <div className="stack">
@@ -230,6 +244,29 @@ function GeneralSection() {
               }
               label="Single tap toggles Caps Lock"
             />
+          </SettingRow>
+        )}
+        {hook && (
+          <SettingRow
+            title="Global key listener"
+            sub={
+              hook.active
+                ? hook.reinstallCount > 0
+                  ? `Active (recovered ${hook.reinstallCount} time${hook.reinstallCount === 1 ? "" : "s"} after sleep or lock)`
+                  : "Active — Caps Lock is intercepted before Windows sees it."
+                : (hook.error ?? "Not active — press Retry or restart Moustache.")
+            }
+          >
+            <div className="row" style={{ gap: 8 }}>
+              <span className={`pill ${hook.active ? "pill-success" : "pill-warn"}`}>
+                {hook.active ? "Active" : "Inactive"}
+              </span>
+              {!hook.active && (
+                <button type="button" className="btn btn-sm" onClick={retryHook} disabled={retryingHook}>
+                  {retryingHook ? "Retrying…" : "Retry"}
+                </button>
+              )}
+            </div>
           </SettingRow>
         )}
       </div>

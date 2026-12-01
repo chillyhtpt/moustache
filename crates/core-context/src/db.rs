@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use core_voice::LlmPreset;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -119,6 +119,28 @@ impl ContextDatabase {
         }
         let conn = Connection::open(path)?;
         Self::init_connection(conn)
+    }
+
+    /// Fast synchronous read-only lookup for startup before full runtime init
+    /// (does not run migrations or create files if the DB does not exist yet).
+    pub fn read_settings_json_readonly(path: &Path, key: &str) -> Option<String> {
+        if !path.is_file() {
+            return None;
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.busy_timeout(BUSY_TIMEOUT);
+        conn.query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn open_in_memory() -> Result<Self, ContextError> {

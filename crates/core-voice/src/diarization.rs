@@ -690,7 +690,9 @@ impl Default for DiarizeOptions {
         Self {
             num_speakers: None,
             cluster_threshold: DEFAULT_CLUSTER_THRESHOLD,
-            vbx: Some(VbxParams::default()),
+            // Use sherpa-onnx v2.0.3's calibrated native fast cosine clustering
+            // rather than an uncalibrated identity-PLDA VBx matrix.
+            vbx: None,
         }
     }
 }
