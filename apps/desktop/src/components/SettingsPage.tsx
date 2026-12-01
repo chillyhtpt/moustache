@@ -21,15 +21,16 @@ import {
   triggerLabel,
 } from "../lib/packs";
 import { useApp } from "../lib/state";
-import { DownloadLine, Icon, MicMeter, Modal, ProgressBar, Toggle } from "./ui";
+import { CopyButton, DownloadLine, Icon, MicMeter, Modal, ProgressBar, Toggle } from "./ui";
 
-export type SettingsSection = "general" | "microphone" | "models" | "polish" | "updates";
+export type SettingsSection = "general" | "microphone" | "models" | "polish" | "integrations" | "updates";
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "general", label: "General & Shortcuts" },
   { id: "microphone", label: "Microphone" },
   { id: "models", label: "Voice & AI Models" },
   { id: "polish", label: "AI Polish" },
+  { id: "integrations", label: "Integrations (CLI & MCP)" },
   { id: "updates", label: "Updates & Uninstall" },
 ];
 
@@ -68,6 +69,7 @@ export function SettingsPage({
           {section === "microphone" && <MicrophoneSection />}
           {section === "models" && <ModelsSection onOpenPolish={() => onSection("polish")} />}
           {section === "polish" && <PolishSection />}
+          {section === "integrations" && <IntegrationsSection />}
           {section === "updates" && <UpdatesSection />}
         </div>
       </div>
@@ -83,6 +85,59 @@ function SettingRow({ title, sub, children }: { title: string; sub?: string; chi
         {sub && <div className="small muted">{sub}</div>}
       </div>
       <div style={{ flex: "none" }}>{children}</div>
+    </div>
+  );
+}
+
+/* Integrations (CLI & MCP) */
+
+const MCP_COMMAND = "claude mcp add moustache -- moustache-cli mcp";
+const TRANSCRIBE_EXAMPLE = 'moustache-cli transcribe "C:\\Recordings\\team call.m4a" --format md --out notes.md';
+
+function CommandLine({ text }: { text: string }) {
+  return (
+    <div className="command-line">
+      <code>{text}</code>
+      <CopyButton text={text} label="Copy command" />
+    </div>
+  );
+}
+
+function IntegrationsSection() {
+  const { info } = useApp();
+  return (
+    <div className="stack">
+      <div className="card">
+        <h3 className="card-title">Use Moustache from coding agents</h3>
+        <p className="card-sub">
+          moustache-cli transcribes recordings, checks audio quality and searches your meetings and dictations. It runs
+          offline on this computer, with the same models and history as this app.
+        </p>
+        <div className="row" style={{ marginTop: 10, gap: 6 }}>
+          {info?.cliPath ? (
+            <span className="pill pill-success">Installed: {info.cliPath}</span>
+          ) : (
+            <span className="pill">Installed with the Moustache installer (on your PATH as moustache-cli)</span>
+          )}
+        </div>
+      </div>
+      <div className="card">
+        <h3 className="card-title">Claude Code (MCP)</h3>
+        <p className="card-sub">Run this once in a terminal. Claude Code can then transcribe and search your recordings.</p>
+        <CommandLine text={MCP_COMMAND} />
+        <p className="hint">
+          Tools: inspect_audio, transcribe_file, search_transcripts, list_meetings, get_meeting, get_status. Other MCP
+          clients start the same command: moustache-cli mcp.
+        </p>
+      </div>
+      <div className="card">
+        <h3 className="card-title">Terminal and scripts</h3>
+        <CommandLine text={TRANSCRIBE_EXAMPLE} />
+        <p className="hint">
+          Formats: md, json, srt, txt. Add --mode memo for one speaker, --no-save to keep it out of Meetings. Progress goes
+          to stderr; only the result goes to stdout. Open a new terminal after installing so PATH is up to date.
+        </p>
+      </div>
     </div>
   );
 }

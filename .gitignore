@@ -23,3 +23,6 @@ apps/desktop/src-tauri/resources/bin/*.dll
 apps/desktop/src-tauri/resources/bin/*.exe
 apps/desktop/src-tauri/resources/bin/*.txt
 release-assets/
+
+# moustache-cli copied in for bundling (scripts/windows/build-cli.ps1)
+apps/desktop/src-tauri/binaries/

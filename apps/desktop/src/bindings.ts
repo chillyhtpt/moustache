@@ -29,7 +29,7 @@ export const commands = {
 	getHomeStats: (options?: InvokeOptions) => __TAURI_INVOKE<HistoryStats>("get_home_stats", undefined, options),
 	startMicTest: (deviceId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("start_mic_test", { deviceId }, options),
 	stopMicTest: (options?: InvokeOptions) => __TAURI_INVOKE<null>("stop_mic_test", undefined, options),
-	getAppInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo>("get_app_info", undefined, options),
+	getAppInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo_Serialize>("get_app_info", undefined, options),
 	openDataFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_folder", undefined, options),
 	clearDownloadedModels: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_downloaded_models", undefined, options),
 	uninstallMoustache: (options?: InvokeOptions) => __TAURI_INVOKE<null>("uninstall_moustache", undefined, options),
@@ -108,7 +108,9 @@ export type ActiveMeetingInfo_Serialize = {
 	title: string,
 };
 
-export type AppInfo = {
+export type AppInfo = AppInfo_Serialize | AppInfo_Deserialize;
+
+export type AppInfo_Deserialize = {
 	version: string,
 	dataDir: string,
 	modelsDir: string,
@@ -116,6 +118,20 @@ export type AppInfo = {
 	localAiLoaded: boolean,
 	uninstallAvailable: boolean,
 	isWindows: boolean,
+	/**  Full path of `moustache-cli.exe` when it is installed next to the app. */
+	cliPath?: string | null,
+};
+
+export type AppInfo_Serialize = {
+	version: string,
+	dataDir: string,
+	modelsDir: string,
+	localAiRuntimeBundled: boolean,
+	localAiLoaded: boolean,
+	uninstallAvailable: boolean,
+	isWindows: boolean,
+	/**  Full path of `moustache-cli.exe` when it is installed next to the app. */
+	cliPath: string | null,
 };
 
 export type AppRule = AppRule_Serialize | AppRule_Deserialize;
