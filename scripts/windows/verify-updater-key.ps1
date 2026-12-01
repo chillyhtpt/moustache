@@ -12,7 +12,9 @@ $ErrorActionPreference = "Stop"
 
 function Get-KeyId([string]$Base64Blob) {
   $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Base64Blob.Trim()))
-  $line = ($text -split "`n" | Where-Object { $_ -and -not $_.StartsWith("untrusted comment") -and -not $_.StartsWith("trusted comment") })[0]
+  # @() keeps a single match as an array, so [0] is a line and not a character.
+  $lines = @($text -split "`r?`n" | Where-Object { $_.Trim() -and -not $_.StartsWith("untrusted comment") -and -not $_.StartsWith("trusted comment") })
+  $line = [string]$lines[0]
   $bytes = [Convert]::FromBase64String($line.Trim())
   return [BitConverter]::ToString($bytes[2..9])
 }
