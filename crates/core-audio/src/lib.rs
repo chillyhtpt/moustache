@@ -6,8 +6,12 @@
 
 #[cfg(feature = "phase3-meetings")]
 pub mod aec;
+pub mod audio_inspect;
 pub mod capture;
 pub mod config;
+pub mod file_decode;
+#[cfg(all(windows, feature = "media-foundation"))]
+mod file_decode_mf;
 pub mod loopback;
 #[cfg(feature = "phase3-meetings")]
 pub mod meeting;
@@ -16,8 +20,12 @@ pub mod ring;
 
 #[cfg(feature = "phase3-meetings")]
 pub use aec::SonoraAec;
+pub use audio_inspect::{AudioReport, inspect_audio};
 pub use capture::{CaptureEngine, CaptureHandle, OnDemandAudioEngine};
 pub use config::{AudioDeviceInfo, TARGET_SAMPLE_RATE, VAD_FRAME_SAMPLES};
+pub use file_decode::{
+    MediaInfo, SUPPORTED_EXTENSIONS, ScratchPcm, decode_to_16k_mono, for_each_chunk, probe_media,
+};
 pub use loopback::AecProcessor;
 #[cfg(feature = "phase3-meetings")]
 pub use meeting::{
@@ -37,4 +45,8 @@ pub enum AudioError {
     Resample(String),
     #[error("AEC initialization failed: {0}")]
     Aec(String),
+    #[error("could not read the recording: {0}")]
+    Decode(String),
+    #[error("cancelled")]
+    Cancelled,
 }

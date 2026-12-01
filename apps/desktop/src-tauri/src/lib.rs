@@ -8,8 +8,6 @@
 //! - `app_local_data_dir()/data/moustache.db` SQLite database
 
 pub mod ipc;
-pub mod meeting_notes;
-pub mod meeting_segmenter;
 pub mod meetings;
 pub mod orchestrator;
 pub mod system;

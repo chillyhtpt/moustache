@@ -101,12 +101,16 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         M::up(include_str!("../migrations/002_polish_presets.sql")),
         M::up(include_str!("../migrations/003_polish_note.sql")),
         M::up(include_str!("../migrations/004_meetings.sql")),
+        M::up(include_str!("../migrations/005_imported_recordings.sql")),
     ])
 });
 
 pub struct ContextDatabase {
     conn: Mutex<Connection>,
 }
+
+/// `PRAGMA busy_timeout` on every connection.
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
 
 impl ContextDatabase {
     pub fn open(path: &Path) -> Result<Self, ContextError> {
@@ -123,6 +127,9 @@ impl ContextDatabase {
     }
 
     fn init_connection(mut conn: Connection) -> Result<Self, ContextError> {
+        // The tray app and `moustache-cli` may use the database at the same time:
+        // wait up to 5 s for a lock instead of failing with SQLITE_BUSY.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         // Table rebuilds in migrations must not cascade through foreign keys.
         conn.pragma_update(None, "foreign_keys", "OFF")?;
@@ -753,5 +760,48 @@ mod tests {
         assert_eq!(dict.len(), 1);
         assert_eq!(dict[0].term, "Supabase");
         assert_eq!(dict[0].misspelling.as_deref(), Some("super base"));
+    }
+
+    #[test]
+    fn two_processes_share_the_database_without_sqlite_busy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shared.db");
+        let app = ContextDatabase::open(&path).expect("app connection");
+        let cli = ContextDatabase::open(&path).expect("cli connection");
+        let busy: i64 = cli
+            .conn()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("pragma");
+        assert_eq!(busy, 5_000);
+        let mode: String = cli
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("mode");
+        assert_eq!(mode, "wal");
+
+        // The "app" holds a write transaction for 300 ms while the "CLI" writes
+        // and reads: the CLI waits instead of failing.
+        let writer = std::thread::spawn(move || {
+            let mut conn = app.conn();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .expect("lock");
+            tx.execute("INSERT INTO snippets (trigger, expansion, created_at, updated_at) VALUES ('a', 'A', 0, 0)", [])
+                .expect("insert");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            tx.commit().expect("commit");
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // A reader never blocks in WAL mode.
+        assert!(cli.search_history("", 5).is_ok());
+        cli.conn()
+            .execute("INSERT INTO snippets (trigger, expansion, created_at, updated_at) VALUES ('b', 'B', 0, 0)", [])
+            .expect("second writer waits instead of SQLITE_BUSY");
+        writer.join().expect("writer");
+        let n: i64 = cli
+            .conn()
+            .query_row("SELECT COUNT(*) FROM snippets", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(n, 2);
     }
 }

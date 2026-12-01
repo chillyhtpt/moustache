@@ -78,6 +78,27 @@ pub struct MeetingSummary {
     pub status: MeetingStatus,
     /// Matching transcript text when the list comes from a search.
     pub snippet: Option<String>,
+    /// "live" (recorded by Moustache) or "imported_file".
+    pub source_kind: String,
+    /// Original file name of an imported recording (never the file itself).
+    pub source_file: Option<String>,
+    /// Recording length of an imported file.
+    #[specta(type = Option<f64>)]
+    pub duration_ms: Option<i64>,
+}
+
+/// A finished transcript of an imported file, saved in one transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedMeeting {
+    pub title: String,
+    pub mode: MeetingMode,
+    pub source_file: String,
+    pub duration_ms: i64,
+    /// (label, enrolled profile id, voiceprint)
+    pub speakers: Vec<(String, Option<i64>, Option<Vec<f32>>)>,
+    /// (index into `speakers`, start ms, end ms, text)
+    pub segments: Vec<(usize, i64, i64, String)>,
+    pub ai_notes: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -146,8 +167,9 @@ fn l2_normalize(v: &mut [f32]) {
     }
 }
 
-const SUMMARY_COLUMNS: &str =
-    "m.id, m.created_at, m.ended_at, m.title, m.mode, m.source_app, m.status";
+const SUMMARY_COLUMNS: &str = "m.id, m.created_at, m.ended_at, m.title, m.mode, m.source_app, m.status, m.source_kind, m.source_file, m.duration_ms";
+/// Number of columns in `SUMMARY_COLUMNS`.
+const SUMMARY_LEN: usize = 10;
 
 fn row_to_summary(
     row: &rusqlite::Row<'_>,
@@ -162,6 +184,9 @@ fn row_to_summary(
         source_app: row.get(5)?,
         status: MeetingStatus::from_db_str(&row.get::<_, String>(6)?),
         snippet,
+        source_kind: row.get(7)?,
+        source_file: row.get(8)?,
+        duration_ms: row.get(9)?,
     })
 }
 
@@ -190,6 +215,50 @@ impl ContextDatabase {
             params![title, mode.as_db_str(), source_app],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Saves an imported recording with its speakers and transcript in one transaction.
+    pub fn save_imported_meeting(&self, m: &ImportedMeeting) -> Result<i64, ContextError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO meetings (created_at, ended_at, title, mode, user_notes, ai_notes, status,
+                                   source_kind, source_file, duration_ms)
+             VALUES (unixepoch(), unixepoch(), ?1, ?2, '', ?3, 'ready', 'imported_file', ?4, ?5)",
+            params![
+                m.title,
+                m.mode.as_db_str(),
+                m.ai_notes,
+                m.source_file,
+                m.duration_ms
+            ],
+        )?;
+        let meeting_id = tx.last_insert_rowid();
+        let mut ids = Vec::with_capacity(m.speakers.len());
+        for (label, profile, embedding) in &m.speakers {
+            tx.execute(
+                "INSERT INTO meeting_speakers (meeting_id, label, profile_id, is_self, embedding)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                params![
+                    meeting_id,
+                    label,
+                    profile,
+                    embedding.as_deref().map(embedding_to_blob)
+                ],
+            )?;
+            ids.push(tx.last_insert_rowid());
+        }
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO meeting_segments (meeting_id, speaker_id, start_ms, end_ms, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (speaker, start, end, text) in &m.segments {
+                stmt.execute(params![meeting_id, ids.get(*speaker), start, end, text])?;
+            }
+        }
+        tx.commit()?;
+        Ok(meeting_id)
     }
 
     pub fn set_meeting_status(&self, id: i64, status: MeetingStatus) -> Result<(), ContextError> {
@@ -363,7 +432,7 @@ impl ContextDatabase {
         ))?;
         let rows = stmt
             .query_map(params![fts_query(trimmed), like, limit], |r| {
-                let snippet: Option<String> = r.get(7)?;
+                let snippet: Option<String> = r.get(SUMMARY_LEN)?;
                 row_to_summary(r, snippet)
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -381,8 +450,8 @@ impl ContextDatabase {
                 |r| {
                     Ok((
                         row_to_summary(r, None)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, String>(SUMMARY_LEN)?,
+                        r.get::<_, Option<String>>(SUMMARY_LEN + 1)?,
                     ))
                 },
             )
@@ -653,5 +722,37 @@ mod tests {
     fn embedding_blob_round_trip() {
         let v = vec![0.25f32, -1.5, 3.0];
         assert_eq!(blob_to_embedding(&embedding_to_blob(&v)), v);
+    }
+
+    #[test]
+    fn imported_recording_is_saved_and_searchable() {
+        let db = ContextDatabase::open_in_memory().expect("db");
+        let id = db
+            .save_imported_meeting(&ImportedMeeting {
+                title: "Design review".into(),
+                mode: MeetingMode::InPerson,
+                source_file: "review.m4a".into(),
+                duration_ms: 125_000,
+                speakers: vec![
+                    ("Anna".into(), None, Some(vec![1.0, 0.0])),
+                    ("Speaker 2".into(), None, None),
+                ],
+                segments: vec![
+                    (0, 0, 4_000, "The baggage sorter needs a new merge.".into()),
+                    (1, 4_000, 9_000, "Agreed, plan it for March.".into()),
+                ],
+                ai_notes: Some("- Sorter merge in March".into()),
+            })
+            .expect("save");
+        let hits = db.list_meetings("sorter", 10).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_kind, "imported_file");
+        assert_eq!(hits[0].source_file.as_deref(), Some("review.m4a"));
+        assert_eq!(hits[0].duration_ms, Some(125_000));
+        let d = db.meeting_detail(id).expect("detail").expect("some");
+        assert_eq!(d.meeting.status, MeetingStatus::Ready);
+        assert_eq!(d.speakers.len(), 2);
+        assert_eq!(d.ai_notes.as_deref(), Some("- Sorter merge in March"));
+        assert!(format_transcript(&d).contains("Anna: The baggage sorter"));
     }
 }

@@ -1,0 +1,24 @@
+[package]
+name = "core-meetings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meeting and recording transcription pipeline shared by the Moustache app and moustache-cli (no Tauri)."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+core-audio = { workspace = true }
+core-context = { workspace = true }
+core-voice = { workspace = true }
+serde = { workspace = true }
+specta = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

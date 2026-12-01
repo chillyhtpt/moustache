@@ -37,8 +37,8 @@ use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 
 use crate::AppRuntime;
-use crate::meeting_notes::generate_notes;
-use crate::meeting_segmenter::{FRAME, Segmenter, SpeechSegment, energy_is_speech};
+use core_meetings::notes::generate_notes;
+use core_meetings::segmenter::{FRAME, Segmenter, SpeechSegment, energy_is_speech};
 
 /// Same speaker within one meeting when the voiceprints are this similar.
 const SESSION_MATCH: f32 = 0.6;
@@ -1075,6 +1075,9 @@ mod tests {
                 source_app: None,
                 status: MeetingStatus::Refining,
                 snippet: None,
+                source_kind: "live".into(),
+                source_file: None,
+                duration_ms: None,
             },
             user_notes: String::new(),
             ai_notes: None,

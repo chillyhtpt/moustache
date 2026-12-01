@@ -5,6 +5,7 @@ members = [
   "crates/core-audio",
   "crates/core-voice",
   "crates/core-context",
+  "crates/core-meetings",
   "apps/desktop/src-tauri",
 ]
 
@@ -28,6 +29,7 @@ todo = "warn"
 core-platform = { path = "crates/core-platform" }
 core-audio = { path = "crates/core-audio" }
 core-voice = { path = "crates/core-voice" }
+core-meetings = { path = "crates/core-meetings" }
 core-context = { path = "crates/core-context" }
 
 # Async & Serialization
@@ -45,6 +47,7 @@ cpal = "0.18.2"
 ringbuf = "0.6.0"
 rubato = "5.1.0"
 sonora = "0.3.0"
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "mp3", "isomp4", "aac", "flac", "ogg", "vorbis", "mkv", "adpcm"] }
 
 # ONNX Runtime (standalone models: Silero VAD & Smart-Turn; sherpa-onnx C-API v2.0.3 bound dynamically via libloading)
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
