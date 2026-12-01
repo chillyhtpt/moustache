@@ -7,7 +7,7 @@
 //!   explicitly toggles it.
 //! - Ignores Moustache-tagged events (`EventSourceUserData == MOUSTACHE_TAG`).
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -162,7 +162,7 @@ fn active_trigger() -> TriggerKey {
 
 fn with_hid_connect<T>(f: impl FnOnce(u32) -> Result<T, String>) -> Result<T, String> {
     unsafe {
-        let name = CStr::from_bytes_with_nul_unchecked(b"IOHIDSystem\0");
+        let name = c"IOHIDSystem";
         let matching = IOServiceMatching(name.as_ptr());
         if matching.is_null() {
             return Err("IOServiceMatching(IOHIDSystem) failed".into());
