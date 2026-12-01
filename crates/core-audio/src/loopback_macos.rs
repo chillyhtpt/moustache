@@ -288,10 +288,10 @@ fn open_coreaudio_tap() -> Result<(TapCleanup, HeapCons<f32>, u32, usize), Audio
 
     let tap_uid = unsafe { desc.UUID().UUIDString() };
     let sub_tap_key = cstr_to_nsstring(kAudioSubTapUIDKey);
-    let sub_tap_obj: &AnyObject = &*tap_uid;
+    let sub_tap_obj: &AnyObject = &tap_uid;
     let sub_tap_dict: Retained<NSDictionary<NSString, AnyObject>> =
-        NSDictionary::from_slices(&[&*sub_tap_key], &[sub_tap_obj]);
-    let tap_list_entry: &AnyObject = &*sub_tap_dict;
+        NSDictionary::from_slices(&[&*sub_tap_key as &NSString], &[sub_tap_obj]);
+    let tap_list_entry: &AnyObject = &sub_tap_dict;
     let tap_list = NSArray::from_slice(&[tap_list_entry]);
 
     let agg_uid = NSString::from_str(&format!("com.moustache.desktop.tap.{}", std::process::id()));
@@ -305,12 +305,11 @@ fn open_coreaudio_tap() -> Result<(TapCleanup, HeapCons<f32>, u32, usize), Audio
     let k_taps = cstr_to_nsstring(kAudioAggregateDeviceTapListKey);
 
     let keys: [&NSString; 5] = [&k_uid, &k_name, &k_private, &k_autostart, &k_taps];
-    let vals: [&AnyObject; 5] = [&*agg_uid, &*agg_name, &*bool_yes, &*bool_yes, &*tap_list];
+    let vals: [&AnyObject; 5] = [&agg_uid, &agg_name, &bool_yes, &bool_yes, &tap_list];
     let agg_dict: Retained<NSDictionary<NSString, AnyObject>> =
         NSDictionary::from_slices(&keys, &vals);
-    let cf_dict: &CFDictionary = unsafe {
-        &*(&*agg_dict as *const NSDictionary<NSString, AnyObject>).cast::<CFDictionary>()
-    };
+    let cf_dict: &CFDictionary =
+        unsafe { &*Retained::as_ptr(&agg_dict).as_ptr().cast::<CFDictionary>() };
 
     let mut agg_id: AudioObjectID = 0;
     let agg_status =
