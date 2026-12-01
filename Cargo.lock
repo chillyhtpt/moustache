@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "core-audio"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "core-platform",
  "cpal",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "core-context"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "chrono",
  "core-platform",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "core-platform"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "serde",
  "specta",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "core-voice"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "moustache-desktop"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "chrono",
  "core-audio",
