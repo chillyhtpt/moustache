@@ -3,7 +3,7 @@ import type { PolishStyle, TriggerKey } from "../bindings";
 import { formatBytes } from "../lib/format";
 import { CORE_VOICE_PACK, TRIGGER_KEYS, packStatus, tierModelId, triggerLabel } from "../lib/packs";
 import { useApp } from "../lib/state";
-import { DownloadLine, Icon, MicMeter, Toggle } from "./ui";
+import { DownloadLine, Icon, MacPermissionsCard, MicMeter, Toggle } from "./ui";
 
 const STEPS = 4;
 
@@ -132,31 +132,34 @@ function WelcomeStep({ onNext }: { onNext: () => void }) {
 }
 
 function MicStep({ onBack, onNext }: { onBack: () => void; onNext: () => void }) {
-  const { settings, saveSettings, devices } = useApp();
+  const { settings, saveSettings, devices, info } = useApp();
   const [heard, setHeard] = useState(false);
   return (
     <div>
       <span className="pill">Step 2 of 4</span>
       <h1 className="wizard-title">Check your microphone</h1>
       <p className="page-sub">Say a few words so Moustache can hear you.</p>
-      <div className="card stack" style={{ marginTop: 24 }}>
-        <select
-          className="select"
-          value={settings.selectedInputDevice ?? ""}
-          onChange={(e) => {
-            setHeard(false);
-            void saveSettings({ selectedInputDevice: e.target.value || null });
-          }}
-          aria-label="Microphone"
-        >
-          <option value="">Windows default microphone</option>
-          {devices.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name}
-            </option>
-          ))}
-        </select>
-        <MicMeter deviceId={settings.selectedInputDevice} onHeard={() => setHeard(true)} />
+      <div className="stack" style={{ marginTop: 24 }}>
+        <div className="card stack">
+          <select
+            className="select"
+            value={settings.selectedInputDevice ?? ""}
+            onChange={(e) => {
+              setHeard(false);
+              void saveSettings({ selectedInputDevice: e.target.value || null });
+            }}
+            aria-label="Microphone"
+          >
+            <option value="">{info?.isWindows ? "Windows default microphone" : "System default microphone"}</option>
+            {devices.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+          <MicMeter deviceId={settings.selectedInputDevice} onHeard={() => setHeard(true)} />
+        </div>
+        <MacPermissionsCard />
       </div>
       <Nav onBack={onBack} onNext={onNext} nextDisabled={!heard} skip={!heard} />
     </div>

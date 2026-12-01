@@ -387,6 +387,21 @@ fn resolve_runtime_library_in_exe_dir(exe_dir: Option<&Path>, filename: &str) ->
         if bundled.exists() {
             return bundled;
         }
+        // macOS `.app` bundle layout: `Contents/MacOS/<exe>` -> `Contents/Resources/resources/bin/`.
+        if let Some(contents_dir) = dir.parent() {
+            let mac_bundled = contents_dir
+                .join("Resources")
+                .join("resources")
+                .join("bin")
+                .join(filename);
+            if mac_bundled.exists() {
+                return mac_bundled;
+            }
+            let mac_flat = contents_dir.join("Resources").join("bin").join(filename);
+            if mac_flat.exists() {
+                return mac_flat;
+            }
+        }
         let sibling = dir.join(filename);
         if sibling.exists() {
             return sibling;

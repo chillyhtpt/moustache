@@ -7,13 +7,14 @@
 [![Auto Release](https://github.com/chillyhtpt/moustache/actions/workflows/auto-release.yml/badge.svg)](https://github.com/chillyhtpt/moustache/actions/workflows/auto-release.yml)
 [![Latest release](https://img.shields.io/github/v/release/chillyhtpt/moustache?color=E08B3C&label=download)](https://github.com/chillyhtpt/moustache/releases/latest)
 [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-2D2823)](https://github.com/chillyhtpt/moustache/releases/latest)
+[![macOS 14.2+ arm64](https://img.shields.io/badge/macOS-14.2%2B%20Apple%20Silicon-2D2823)](https://github.com/chillyhtpt/moustache/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2D2823)](Cargo.toml)
 
 **Hold one key, talk, and let go. Moustache types your words into any app.**<br />
-Private dictation for Windows. Speech recognition and AI clean-up run on your own computer.<br />
+Private dictation for Windows and macOS. Speech recognition and AI clean-up run on your own computer.<br />
 No account, no subscription, no cloud.
 
-### [Download for Windows](https://github.com/chillyhtpt/moustache/releases/latest)
+### [Download Moustache](https://github.com/chillyhtpt/moustache/releases/latest)
 
 </div>
 

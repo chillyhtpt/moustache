@@ -34,7 +34,7 @@
 | ONNX Runtime | `ort` | `2.0.0-rc.15` | crates.io (`load-dynamic`, shares `onnxruntime` `1.28.2`) |
 | Dynamic FFI | `libloading` | `0.9.1` | crates.io (targeting vendored `sherpa-onnx-v2.0.3-c-api.h`) |
 | Win32 Platform | `windows` | `0.101.0` | crates.io (`2026-11-30`) |
-| macOS Platform | *Phase 4* (`objc2` / Cocoa `NSPanel`) | — | Deferred until Phase 4 (`os/macos_stub.rs` during Ph 1–3) |
+| macOS Platform | `objc2` `0.6.5` / `objc2-*` `0.3.2` (`macos` 14.2+) | `CGEventTap`, `IOHIDSetModifierLockState`, `NSPanel`, `CALayer`, CoreAudio Process Tap |
 | Text/Phonetics | `rphonetic` / `strsim` | `4.0.2` / `0.11.1` | crates.io |
 | Frontend | `react` / `vite` / `tailwindcss` / `typescript` | `19.3.1` / `8.4.0` / `4.3.5` / `7.0.2` | npm |
 
@@ -127,3 +127,14 @@ Memory: decoded audio goes to a 16 kHz mono 16-bit scratch file (about 115 MB pe
 SQLite: every connection sets `busy_timeout = 5000` next to WAL, so the app and `moustache-cli` can use the database at the same time.
 
 Packaging: `moustache-cli.exe` is a Tauri `externalBin` (`tauri.cli.conf.json`, built by `scripts/windows/build-cli.ps1`) installed next to `Moustache.exe`. It finds the sherpa-onnx and llama.cpp files in the same `resources/bin/` folder, so no DLL is duplicated. The NSIS hooks add the install folder to `HKCU\Environment\Path` (keeping the value type) and remove it on uninstall. `scripts/windows/verify-bundle.ps1` installs the package silently in CI and checks both executables, PATH add and PATH remove.
+
+## 7. Phase 4 macOS 14.2+ Parity (`phase4-macos` / v2.4.0)
+
+| Item | Choice | Notes |
+| :--- | :--- | :--- |
+| Global shortcut & Caps Lock | `CGEventTap` + `IOHIDSetModifierLockState` + lock-free `KeyboardFilter` | Same SPSC `ringbuf` worker architecture as Win32; strips `MaskAlphaShift` and clears HID Caps Lock state unless `Shift+CapsLock` or single-tap passthrough. |
+| Flow Bar HUD | Non-activating `NSPanel` + CoreAnimation `CALayer` | `CanJoinAllSpaces \| FullScreenAuxiliary`, zero focus stealing, 16-bar copper waveform. |
+| Focus, paste & auto-learn | `NSWorkspace` + `AXUIElement` + `NSPasteboard` `Cmd+V` + scoped 15s `AXObserver` | Clipboard-preserving `Cmd+V` with configurable settle delay; `AXValueChanged` post-paste learning capped at 15 s. |
+| Meeting system audio | CoreAudio Process Tap (`CATapDescription` excluding own PID, macOS 14.2+) + `sonora` AEC3 | Real-time SPSC `ringbuf` -> `StreamingResampler` -> 16 kHz mono; ScreenCaptureKit availability note/fallback check. |
+| Runtime binaries | `sherpa-onnx-v2.0.3-osx-arm64-shared-no-tts` (`611aee84500fbc8a1295c05c15afeefa74380602ddc1a212e8a703cfe76981fd`) + `llama-b12900-bin-macos-arm64` (`bdd085f886c173251c0b5eb7481581e1bab1a631dcd3a07584c5344cfda8cb5e`) | CoreML + CPU fallback for STT, Metal + CPU fallback for `llama-server`, bundled in `Contents/Resources/resources/bin/`. |
+| Local dev signing | `scripts/macos/sign-local.sh` | Signs with a persistent Keychain self-signed certificate so TCC grants persist across local rebuilds without a paid Apple Developer account. |

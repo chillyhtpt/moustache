@@ -692,6 +692,7 @@ export type PermissionOverview = {
 	microphone: PermissionGrant,
 	accessibility: PermissionGrant,
 	inputMonitoring: PermissionGrant,
+	systemAudioCapture: PermissionGrant,
 };
 
 /**  Writing style applied by AI Polish. */

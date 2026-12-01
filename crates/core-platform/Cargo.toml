@@ -40,3 +40,53 @@ windows = { version = "0.101.0", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+libc = "0.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = [
+  "NSApplication",
+  "NSBezierPath",
+  "NSColor",
+  "NSGraphicsContext",
+  "NSPanel",
+  "NSPasteboard",
+  "NSRunningApplication",
+  "NSScreen",
+  "NSView",
+  "NSWindow",
+  "NSWorkspace",
+] }
+objc2-core-audio = { version = "0.3.2", features = ["AudioHardware"] }
+objc2-core-foundation = { version = "0.3.2", features = [
+  "CFBase",
+  "CFMachPort",
+  "CFRunLoop",
+  "CFString",
+] }
+objc2-core-graphics = { version = "0.3.2", features = [
+  "CGEvent",
+  "CGEventTypes",
+  "CGRemoteOperation",
+  "CGWindow",
+] }
+objc2-foundation = { version = "0.3.2", features = [
+  "NSArray",
+  "NSEnumerator",
+  "NSGeometry",
+  "NSObject",
+  "NSRunLoop",
+  "NSString",
+  "NSThread",
+  "NSTimer",
+  "NSValue",
+] }
+objc2-quartz-core = { version = "0.3.2", features = [
+  "CALayer",
+  "CAShapeLayer",
+  "CATransaction",
+] }
+ringbuf = { workspace = true }
+tracing = { workspace = true }

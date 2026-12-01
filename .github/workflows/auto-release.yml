@@ -254,3 +254,11 @@ jobs:
             --title "Moustache v${VERSION}" \
             --notes-file release-notes.md \
             --verify-tag
+
+  build-macos:
+    name: Build, sign and publish (macOS arm64)
+    needs: [plan, build]
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+    secrets: inherit

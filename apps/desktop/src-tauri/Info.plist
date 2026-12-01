@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.2</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Moustache uses your microphone only while you hold your dictation key or record a meeting.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Moustache captures system call audio during online meetings so remote participants are transcribed offline.</string>
+</dict>
+</plist>

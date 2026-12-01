@@ -1,5 +1,5 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
-import { commands, events } from "../bindings";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type PermissionGrant, type PermissionOverview, commands, events } from "../bindings";
 import { formatBytes, formatDuration } from "../lib/format";
 
 type IconName =
@@ -237,13 +237,113 @@ export function MicMeter({
       </div>
       {error ? (
         <span className="small" style={{ color: "var(--danger)" }}>
-          Moustache cannot open this microphone. Pick another one or check Windows privacy settings.
+          Moustache cannot open this microphone. Pick another one or check system privacy settings.
         </span>
       ) : (
         <span className="small" style={{ color: heard ? "var(--success)" : "var(--text-2)" }}>
           {heard ? "Moustache can hear you." : "Say a few words so Moustache can hear you."}
         </span>
       )}
+    </div>
+  );
+}
+
+const MAC_PERMISSION_ROWS: {
+  area: "microphone" | "accessibility" | "input_monitoring" | "system_audio_capture";
+  field: keyof Pick<PermissionOverview, "microphone" | "accessibility" | "inputMonitoring" | "systemAudioCapture">;
+  title: string;
+  sub: string;
+}[] = [
+  {
+    area: "microphone",
+    field: "microphone",
+    title: "Microphone",
+    sub: "Needed to record dictation and meetings.",
+  },
+  {
+    area: "input_monitoring",
+    field: "inputMonitoring",
+    title: "Input Monitoring",
+    sub: "Needed to listen for your Caps Lock key without typing uppercase.",
+  },
+  {
+    area: "accessibility",
+    field: "accessibility",
+    title: "Accessibility",
+    sub: "Needed to paste text into any app and learn your corrections.",
+  },
+  {
+    area: "system_audio_capture",
+    field: "systemAudioCapture",
+    title: "System Audio Capture",
+    sub: "Needed to record remote participants in online call notes.",
+  },
+];
+
+function grantLabel(g: PermissionGrant): { text: string; ok: boolean } {
+  if (g === "granted") return { text: "Allowed", ok: true };
+  if (g === "notRequired") return { text: "Not needed", ok: true };
+  return { text: "Needed", ok: false };
+}
+
+export function MacPermissionsCard() {
+  const [perms, setPerms] = useState<PermissionOverview | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  const refresh = useCallback(async () => {
+    setChecking(true);
+    try {
+      setPerms(await commands.getPermissions());
+    } catch {
+      setPerms(null);
+    } finally {
+      setChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  if (!perms || perms.hostOs !== "macOs") {
+    return null;
+  }
+
+  return (
+    <div className="card stack">
+      <div className="row-between">
+        <div>
+          <h3 className="card-title">macOS permissions</h3>
+          <p className="card-sub">Allow these in System Settings so Moustache works across every app.</p>
+        </div>
+        <button type="button" className="btn btn-sm btn-ghost" onClick={refresh} disabled={checking}>
+          <Icon name="refresh" size={14} />
+          {checking ? "Checking…" : "Refresh"}
+        </button>
+      </div>
+      {MAC_PERMISSION_ROWS.map((row) => {
+        const { text, ok } = grantLabel(perms[row.field]);
+        return (
+          <div key={row.area} className="row-between" style={{ paddingTop: 6 }}>
+            <div>
+              <div style={{ fontWeight: 500 }}>{row.title}</div>
+              <div className="small muted">{row.sub}</div>
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              <span className={`pill ${ok ? "pill-success" : "pill-warn"}`}>{text}</span>
+              {!ok && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void commands.openPermissionSettings(row.area)}
+                >
+                  Open Settings
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }
