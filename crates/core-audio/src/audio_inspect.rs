@@ -188,7 +188,16 @@ fn warnings(
 
 /// Inspects `path` and returns its quality report. Reads the whole file once.
 pub fn inspect_audio(path: &Path) -> Result<AudioReport, AudioError> {
-    let result = inspect_symphonia(path);
+    inspect_audio_limited(path, None)
+}
+
+/// Like [`inspect_audio`], but measures only the first `max_seconds` of a long
+/// file (the duration still comes from the file header when it states one).
+pub fn inspect_audio_limited(
+    path: &Path,
+    max_seconds: Option<f64>,
+) -> Result<AudioReport, AudioError> {
+    let result = inspect_symphonia(path, max_seconds);
     #[cfg(all(windows, feature = "media-foundation"))]
     if result.is_err()
         && let Ok(r) = inspect_media_foundation(path)
@@ -198,7 +207,7 @@ pub fn inspect_audio(path: &Path) -> Result<AudioReport, AudioError> {
     result
 }
 
-fn inspect_symphonia(path: &Path) -> Result<AudioReport, AudioError> {
+fn inspect_symphonia(path: &Path, max_seconds: Option<f64>) -> Result<AudioReport, AudioError> {
     let mut format = open_symphonia(path)?;
     let container = format.format_info().short_name.to_owned();
     let (track_id, info) = track_info(format.as_ref())?;
@@ -245,12 +254,18 @@ fn inspect_symphonia(path: &Path) -> Result<AudioReport, AudioError> {
         channels = buf.spec().channels().count().max(1);
         interleaved.resize(buf.samples_interleaved(), 0.0);
         buf.copy_to_slice_interleaved(&mut interleaved);
-        stats
-            .get_or_insert_with(|| Stats::new(rate))
-            .push(&interleaved, channels);
+        let st = stats.get_or_insert_with(|| Stats::new(rate));
+        st.push(&interleaved, channels);
+        if max_seconds.is_some_and(|m| st.mono_frames as f64 >= m * f64::from(rate.max(1))) {
+            break;
+        }
     }
     let stats = stats.ok_or_else(|| AudioError::Decode("the file contains no audio".into()))?;
-    let (duration, rms, peak, clipped, speech) = stats.finish(rate);
+    let (measured, rms, peak, clipped, speech) = stats.finish(rate);
+    let duration = match (max_seconds, info.duration_seconds) {
+        (Some(_), Some(stated)) => stated,
+        _ => measured,
+    };
     Ok(AudioReport {
         container,
         codec,
@@ -397,6 +412,16 @@ pub(crate) mod tests {
             "{}",
             r.speech_percent
         );
+    }
+
+    #[test]
+    fn limited_inspection_keeps_header_duration() {
+        let dir = tempfile::tempdir().expect("dir");
+        let p = dir.path().join("long.wav");
+        write_wav(&p, 16_000, 1, &sine(16_000, 6.0, 200.0, 0.3));
+        let r = inspect_audio_limited(&p, Some(1.0)).expect("inspect");
+        assert!((r.duration_seconds - 6.0).abs() < 0.01);
+        assert!(r.warnings.is_empty());
     }
 
     #[test]

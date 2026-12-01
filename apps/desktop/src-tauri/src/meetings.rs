@@ -249,6 +249,11 @@ impl MeetingEngine {
         self.app.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Shared CAM++ / Pyannote models (also used by file imports).
+    pub fn meeting_models(&self) -> Arc<MeetingModels> {
+        Arc::clone(&self.models)
+    }
+
     pub fn meeting_pack_installed(&self) -> bool {
         self.models.is_installed()
     }
@@ -764,7 +769,7 @@ impl MeetingEngine {
     }
 
     /// The active AI provider for notes, or `None` when AI Polish is off.
-    async fn notes_provider(&self) -> Result<Option<Box<dyn LlmProvider>>, String> {
+    pub async fn notes_provider(&self) -> Result<Option<Box<dyn LlmProvider>>, String> {
         let llm = self
             .runtime
             .settings

@@ -7,6 +7,7 @@
 //! - `app_local_data_dir()/models/` downloaded voice + local AI models
 //! - `app_local_data_dir()/data/moustache.db` SQLite database
 
+pub mod imports;
 pub mod ipc;
 pub mod meetings;
 pub mod orchestrator;
@@ -159,6 +160,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_dialog::init())
         .manage(updater::PendingUpdate::default())
         .manage(Arc::new(ipc::MicTest::default()))
         .invoke_handler(builder.invoke_handler())
@@ -184,6 +186,8 @@ pub fn run() {
             app.manage(Arc::clone(&orchestrator));
             let meetings = meetings::MeetingEngine::new(Arc::clone(&runtime));
             app.manage(Arc::clone(&meetings));
+            let imports = imports::ImportManager::new(Arc::clone(&runtime), Arc::clone(&meetings));
+            app.manage(Arc::clone(&imports));
 
             if has_configured_updater_pubkey(app.config()) {
                 app.handle()
@@ -193,6 +197,7 @@ pub fn run() {
             builder.mount_events(app);
             orchestrator.bind_app(app.handle().clone());
             meetings.bind_app(app.handle().clone());
+            imports.bind_app(app.handle().clone());
             build_tray(app)?;
             apply_native_window_icons(app);
 

@@ -26,6 +26,7 @@ use tauri::State;
 use tauri_specta::{Builder, Event, collect_commands, collect_events};
 
 use crate::AppRuntime;
+use crate::imports::{FileImportOptions, FileImportProgressEvent, FileInspection, ImportManager};
 use crate::meetings::{
     ActiveMeetingInfo, CallDetectedEvent, MeetingEngine, MeetingSegmentEvent, MeetingStateEvent,
     MeetingUpdatedEvent,
@@ -782,6 +783,43 @@ pub async fn dismiss_call_prompt(engine: State<'_, Arc<MeetingEngine>>) -> Resul
     Ok(())
 }
 
+/* Import recording (v2.3.0) */
+
+#[tauri::command]
+#[specta::specta]
+pub async fn inspect_media_file(
+    imports: State<'_, Arc<ImportManager>>,
+    path: String,
+) -> Result<FileInspection, String> {
+    Ok(imports.inspect(path).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_file_import(
+    imports: State<'_, Arc<ImportManager>>,
+    options: FileImportOptions,
+) -> Result<String, String> {
+    imports.inner().start(options)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn cancel_file_import(
+    imports: State<'_, Arc<ImportManager>>,
+    job_id: String,
+) -> Result<bool, String> {
+    Ok(imports.cancel(&job_id))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_file_import(
+    imports: State<'_, Arc<ImportManager>>,
+) -> Result<Option<core_meetings::ImportProgress>, String> {
+    Ok(imports.current())
+}
+
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -839,6 +877,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             delete_speaker_profile,
             get_detected_call,
             dismiss_call_prompt,
+            inspect_media_file,
+            start_file_import,
+            cancel_file_import,
+            get_file_import,
         ])
         .events(collect_events![
             SettingsUpdatedEvent,
@@ -853,6 +895,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             MeetingStateEvent,
             MeetingUpdatedEvent,
             CallDetectedEvent,
+            FileImportProgressEvent,
         ])
 }
 

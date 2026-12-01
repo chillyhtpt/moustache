@@ -24,7 +24,8 @@ type IconName =
   | "arrow-up"
   | "people"
   | "stop"
-  | "pencil";
+  | "pencil"
+  | "upload";
 
 const PATHS: Record<IconName, string> = {
   home: "M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
@@ -51,6 +52,7 @@ const PATHS: Record<IconName, string> = {
     "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8",
   stop: "M7 7h10v10H7z",
   pencil: "M4 20h4L19 9l-4-4L4 16zM14 6l4 4",
+  upload: "M12 15V3M7 8l5-5 5 5M5 21h14",
 };
 
 /** Icon-only copy button with a short checkmark confirmation. */

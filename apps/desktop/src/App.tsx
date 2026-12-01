@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { type AppSettings_Serialize, commands } from "./bindings";
 import { DictionaryPage } from "./components/DictionaryPage";
 import { HomePage } from "./components/HomePage";
+import { ImportModal, pickRecording, useFileDrop } from "./components/ImportRecording";
 import { MeetingsPage } from "./components/MeetingsPage";
 import { SettingsPage, type SettingsSection } from "./components/SettingsPage";
 import { SetupWizard } from "./components/SetupWizard";
@@ -44,6 +45,17 @@ function Shell() {
   const [view, setView] = useState<View>("home");
   const [section, setSection] = useState<SettingsSection>("general");
   const [wizard, setWizard] = useState(!settings.onboardingCompleted);
+  const [importPath, setImportPath] = useState<string | null>(null);
+  const [dropHover, setDropHover] = useState(false);
+  const openImport = useCallback((path: string) => {
+    setImportPath(path);
+    setView("meetings");
+  }, []);
+  const chooseImport = useCallback(async () => {
+    const p = await pickRecording();
+    if (p) openImport(p);
+  }, [openImport]);
+  useFileDrop(openImport, setDropHover);
 
   if (wizard) {
     return (
@@ -71,8 +83,8 @@ function Shell() {
         onRunWizard={() => setWizard(true)}
       />
       <main className="main">
-        {view === "home" && <HomePage onOpenSettings={openSettings} />}
-        {view === "meetings" && <MeetingsPage onOpenSettings={openSettings} />}
+        {view === "home" && <HomePage onOpenSettings={openSettings} onImport={chooseImport} />}
+        {view === "meetings" && <MeetingsPage onOpenSettings={openSettings} onImport={chooseImport} />}
         {view === "dictionary" && <DictionaryPage />}
         {view === "snippets" && <SnippetsPage />}
         {view === "style" && <StylePage />}
@@ -84,6 +96,26 @@ function Shell() {
           />
         )}
       </main>
+      {importPath && (
+        <ImportModal
+          path={importPath}
+          onClose={() => setImportPath(null)}
+          onStarted={() => setView("meetings")}
+          onOpenSettings={(s) => {
+            setImportPath(null);
+            openSettings(s);
+          }}
+        />
+      )}
+      {dropHover && !wizard && (
+        <div className="drop-overlay">
+          <div>
+            <Icon name="download" size={28} />
+            <div style={{ fontWeight: 700, marginTop: 8 }}>Drop to import the recording</div>
+            <div className="small muted">Audio or video: MP3, M4A, WAV, MP4, WebM, MKV, MOV and more</div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

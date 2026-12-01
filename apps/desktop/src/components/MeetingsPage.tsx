@@ -12,6 +12,7 @@ import {
 import { type DayGroup, dayGroup, formatClock, formatError, formatShortDate } from "../lib/format";
 import { useApp } from "../lib/state";
 import type { SettingsSection } from "./SettingsPage";
+import { ImportProgressCard } from "./ImportRecording";
 import { CopyButton, Icon } from "./ui";
 
 function stamp(ms: number | null): string {
@@ -49,7 +50,13 @@ function download(name: string, text: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-export function MeetingsPage({ onOpenSettings }: { onOpenSettings: (s: SettingsSection) => void }) {
+export function MeetingsPage({
+  onOpenSettings,
+  onImport,
+}: {
+  onOpenSettings: (s: SettingsSection) => void;
+  onImport: () => void;
+}) {
   const { toast } = useApp();
   const [active, setActive] = useState<ActiveMeetingInfo_Serialize | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
@@ -94,11 +101,18 @@ export function MeetingsPage({ onOpenSettings }: { onOpenSettings: (s: SettingsS
           <h1 className="page-title">Meetings</h1>
           <p className="page-sub">Notes and a transcript of your calls and meetings. No bot joins the call.</p>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => setChoosing((v) => !v)}>
-          <Icon name="plus" size={16} />
-          New meeting
-        </button>
+        <div className="row" style={{ gap: 8 }}>
+          <button type="button" className="btn" onClick={onImport}>
+            <Icon name="upload" size={16} />
+            Import recording
+          </button>
+          <button type="button" className="btn btn-primary" onClick={() => setChoosing((v) => !v)}>
+            <Icon name="plus" size={16} />
+            New meeting
+          </button>
+        </div>
       </div>
+      <ImportProgressCard onOpenMeeting={setOpenId} />
 
       {choosing && (
         <div className="grid-2" style={{ marginBottom: 20 }}>
@@ -199,7 +213,9 @@ function MeetingList({ onOpen }: { onOpen: (id: number) => void }) {
       </div>
       {items.length === 0 ? (
         <div className="empty" style={{ marginTop: 14 }}>
-          {query ? "No meetings match your search." : "No meetings yet. Start one above, or join a call and accept the prompt."}
+          {query
+            ? "No meetings match your search."
+            : "No meetings yet. Start one above, join a call and accept the prompt, or drop a recording here."}
         </div>
       ) : (
         (["Today", "Yesterday", "Earlier"] as DayGroup[]).map((g) =>
@@ -217,8 +233,13 @@ function MeetingList({ onOpen }: { onOpen: (id: number) => void }) {
                     </div>
                     {m.snippet && <div className="small muted">...{m.snippet}...</div>}
                     <div className="row" style={{ marginTop: 6, gap: 6 }}>
-                      <span className="pill">{modeLabel(m.mode)}</span>
-                      {m.endedAt && m.createdAt && (
+                      <span className="pill">
+                        {m.sourceKind === "imported_file" ? "Imported recording" : modeLabel(m.mode)}
+                      </span>
+                      {m.durationMs ? (
+                        <span className="pill">{Math.max(1, Math.round(m.durationMs / 60000))} min</span>
+                      ) : null}
+                      {!m.durationMs && m.endedAt && m.createdAt && (
                         <span className="pill">{Math.max(1, Math.round((m.endedAt - m.createdAt) / 60))} min</span>
                       )}
                       {m.status === "refining" && <span className="pill pill-accent">Writing notes...</span>}
@@ -407,7 +428,8 @@ function MeetingDetail({ id, onBack }: { id: number; onBack: () => void }) {
             onBlur={() => title.trim() && title !== m.title && void commands.renameMeeting(id, title)}
           />
           <div className="row" style={{ gap: 6, marginTop: 6 }}>
-            <span className="pill">{modeLabel(m.mode)}</span>
+            <span className="pill">{m.sourceKind === "imported_file" ? "Imported recording" : modeLabel(m.mode)}</span>
+            {m.sourceFile && <span className="pill">{m.sourceFile}</span>}
             <span className="pill">
               {formatShortDate(m.createdAt)} {formatClock(m.createdAt)}
             </span>

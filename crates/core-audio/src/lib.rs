@@ -20,7 +20,7 @@ pub mod ring;
 
 #[cfg(feature = "phase3-meetings")]
 pub use aec::SonoraAec;
-pub use audio_inspect::{AudioReport, inspect_audio};
+pub use audio_inspect::{AudioReport, inspect_audio, inspect_audio_limited};
 pub use capture::{CaptureEngine, CaptureHandle, OnDemandAudioEngine};
 pub use config::{AudioDeviceInfo, TARGET_SAMPLE_RATE, VAD_FRAME_SAMPLES};
 pub use file_decode::{
