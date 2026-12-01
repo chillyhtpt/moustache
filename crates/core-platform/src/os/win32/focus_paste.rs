@@ -32,8 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PWSTR;
 
-use super::hooks::MOUSTACHE_TAG;
-use crate::{ActiveWindow, PasteConfig, PasteError, PasteOutcome};
+use crate::{ActiveWindow, MOUSTACHE_TAG, PasteConfig, PasteError, PasteOutcome};
 
 const CF_UNICODETEXT_FMT: u32 = 13;
 
