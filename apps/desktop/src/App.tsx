@@ -1,285 +1,158 @@
-import { useCallback, useEffect, useState } from "react";
-import {
-  type AppRule_Serialize,
-  type AppSettings_Serialize,
-  type AudioDeviceInfo,
-  type DictionaryEntry_Serialize,
-  type DownloadProgressEvent,
-  type HistoryItem_Serialize,
-  type HudState,
-  type LearnedCandidate,
-  type ModelId,
-  type ModelStatus,
-  type PermissionOverview,
-  type SnippetEntry,
-  commands,
-  events,
-} from "./bindings";
-import { AppRulesTab } from "./components/AppRulesTab";
-import { DictionarySnippetsTab } from "./components/DictionarySnippetsTab";
-import { HistoryTab } from "./components/HistoryTab";
-import { ModelsTab } from "./components/ModelsTab";
-import { OnboardingDictationTab } from "./components/OnboardingDictationTab";
-import { ProvidersTab } from "./components/ProvidersTab";
-import { formatError } from "./components/format";
+import { useEffect, useState } from "react";
+import { type AppSettings_Serialize, commands } from "./bindings";
+import { DictionaryPage } from "./components/DictionaryPage";
+import { HomePage } from "./components/HomePage";
+import { SettingsPage, type SettingsSection } from "./components/SettingsPage";
+import { SetupWizard } from "./components/SetupWizard";
+import { SnippetsPage } from "./components/SnippetsPage";
+import { StylePage } from "./components/StylePage";
+import { Icon } from "./components/ui";
+import { formatError } from "./lib/format";
+import { AppProvider, useApp } from "./lib/state";
 
-type TabId = "dictation" | "models" | "providers" | "rules" | "dictionary" | "history";
+export type View = "home" | "dictionary" | "snippets" | "style" | "settings";
 
-const NAV_TABS: { id: TabId; label: string }[] = [
-  { id: "dictation", label: "Dictation" },
-  { id: "models", label: "Models" },
-  { id: "providers", label: "Providers" },
-  { id: "rules", label: "App Rules" },
-  { id: "dictionary", label: "Dictionary" },
-  { id: "history", label: "History" },
-];
-
-/**
- * Moustache v2 Phase 1 + Phase 2 Desktop Configuration Window.
- * Strictly adheres to Anti-Potemkin policy: exposes only backed features
- * (no unimplemented Phase 3 Meetings tab) and zero WebView HUD.
- */
 export function App() {
-  const [tab, setTab] = useState<TabId>("dictation");
-  const [settings, setSettings] = useState<AppSettings_Serialize | null>(null);
-  const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
-  const [permissions, setPermissions] = useState<PermissionOverview | null>(null);
-  const [hudState, setHudState] = useState<HudState>({ kind: "idle" });
-  const [models, setModels] = useState<ModelStatus[]>([]);
-  const [activeDownloads, setActiveDownloads] = useState<
-    Partial<Record<ModelId, DownloadProgressEvent>>
-  >({});
-  const [rules, setRules] = useState<AppRule_Serialize[]>([]);
-  const [dictionary, setDictionary] = useState<DictionaryEntry_Serialize[]>([]);
-  const [candidates, setCandidates] = useState<LearnedCandidate[]>([]);
-  const [snippets, setSnippets] = useState<SnippetEntry[]>([]);
-  const [historyQuery, setHistoryQuery] = useState("");
-  const [history, setHistory] = useState<HistoryItem_Serialize[]>([]);
-  const [saving, setSaving] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [diagnosticBanner, setDiagnosticBanner] = useState<string | null>(null);
+  const [initial, setInitial] = useState<AppSettings_Serialize | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
-    try {
-      const [s, d, p, h, m, r, dict, cand, snip, hist] = await Promise.all([
-        commands.getSettings(),
-        commands.listAudioDevices(),
-        commands.getPermissions(),
-        commands.getHudState(),
-        commands.listModels(),
-        commands.listAppRules(),
-        commands.listDictionary(),
-        commands.listLearnedCandidates(),
-        commands.listSnippets(),
-        commands.searchHistory("", 50),
-      ]);
-      setSettings(s);
-      setDevices(d);
-      setPermissions(p);
-      setHudState(h);
-      setModels(m);
-      setRules(r);
-      setDictionary(dict);
-      setCandidates(cand);
-      setSnippets(snip);
-      setHistory(hist);
-    } catch (err) {
-      setErrorBanner(formatError(err));
-    }
+  useEffect(() => {
+    commands
+      .getSettings()
+      .then(setInitial)
+      .catch((e) => setError(formatError(e)));
   }, []);
 
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+  if (error) {
+    return (
+      <div className="page">
+        <div className="banner error">Moustache could not start: {error}</div>
+      </div>
+    );
+  }
+  if (!initial) return null;
+  return (
+    <AppProvider initial={initial}>
+      <Shell />
+    </AppProvider>
+  );
+}
 
-  useEffect(() => {
-    const cleanups: Promise<() => void>[] = [
-      events.hudStateChangedEvent.listen((ev) => setHudState(ev.payload)),
-      events.settingsUpdatedEvent.listen((ev) => setSettings(ev.payload)),
-      events.transcriptCompletedEvent.listen((ev) => {
-        setHistory((prev) => [ev.payload, ...prev].slice(0, 100));
-        void commands.listLearnedCandidates().then(setCandidates);
-      }),
-      events.downloadProgressEvent.listen((ev) => {
-        setActiveDownloads((prev) => ({
-          ...prev,
-          [ev.payload.modelId]: ev.payload,
-        }));
-      }),
-      events.runtimeDiagnosticEvent.listen((ev) => {
-        setDiagnosticBanner(`[${ev.payload.source}] ${ev.payload.message}`);
-      }),
-    ];
-    return () => {
-      for (const p of cleanups) {
-        void p.then((unlisten) => unlisten());
-      }
-    };
-  }, []);
+function Shell() {
+  const { settings, saveSettings } = useApp();
+  const [view, setView] = useState<View>("home");
+  const [section, setSection] = useState<SettingsSection>("general");
+  const [wizard, setWizard] = useState(!settings.onboardingCompleted);
 
-  useEffect(() => {
-    void commands
-      .searchHistory(historyQuery, 50)
-      .then(setHistory)
-      .catch((err) => setErrorBanner(formatError(err)));
-  }, [historyQuery]);
+  if (wizard) {
+    return (
+      <SetupWizard
+        onFinish={async () => {
+          await saveSettings({ onboardingCompleted: true });
+          setWizard(false);
+          setView("home");
+        }}
+      />
+    );
+  }
 
-  const handleSaveSettings = async (next: AppSettings_Serialize) => {
-    setSaving(true);
-    setErrorBanner(null);
-    try {
-      const updated = await commands.updateSettings(next);
-      setSettings(updated);
-    } catch (err) {
-      setErrorBanner(formatError(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleDownloadModel = async (id: ModelId) => {
-    setErrorBanner(null);
-    setActiveDownloads((prev) => ({
-      ...prev,
-      [id]: { modelId: id, artifact: "starting", downloadedBytes: 0, totalBytes: 0 },
-    }));
-    try {
-      await commands.downloadModel(id);
-      const updated = await commands.listModels();
-      setModels(updated);
-    } catch (err) {
-      setErrorBanner(formatError(err));
-    } finally {
-      setActiveDownloads((prev) => {
-        const copy = { ...prev };
-        delete copy[id];
-        return copy;
-      });
-    }
-  };
-
-  const handleCancelDownload = async (id: ModelId) => {
-    await commands.cancelDownload(id);
-    const updated = await commands.listModels();
-    setModels(updated);
-  };
-
-  const handleDeleteModel = async (id: ModelId) => {
-    await commands.deleteModel(id);
-    const updated = await commands.listModels();
-    setModels(updated);
+  const openSettings = (s: SettingsSection) => {
+    setSection(s);
+    setView("settings");
   };
 
   return (
-    <div className="min-h-screen flex bg-zinc-950 text-zinc-100">
-      <aside className="w-56 border-r border-zinc-800 p-4 flex flex-col gap-1">
-        <div className="px-2 pb-4 text-sm font-semibold tracking-tight text-zinc-200">
-          Moustache v2
-        </div>
-        {NAV_TABS.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => setTab(item.id)}
-            className={`px-3 py-2 rounded-md text-left text-sm transition-colors ${
-              tab === item.id
-                ? "bg-zinc-800 text-white font-medium"
-                : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900"
-            }`}
-          >
-            {item.label}
-          </button>
-        ))}
-      </aside>
-
-      <main className="flex-1 p-8 max-w-4xl space-y-6">
-        {errorBanner && (
-          <div className="flex items-center justify-between rounded-md border border-red-800 bg-red-950/50 px-4 py-2 text-xs text-red-200">
-            <span>{errorBanner}</span>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="text-red-300 hover:text-white"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-        {diagnosticBanner && (
-          <div className="flex items-center justify-between rounded-md border border-amber-800/70 bg-amber-950/40 px-4 py-2 text-xs text-amber-200">
-            <span>{diagnosticBanner}</span>
-            <button
-              type="button"
-              onClick={() => setDiagnosticBanner(null)}
-              className="text-amber-300 hover:text-white"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {!settings ? (
-          <div className="text-sm text-zinc-400">Loading workspace runtime...</div>
-        ) : (
-          <>
-            {tab === "dictation" && (
-              <OnboardingDictationTab
-                settings={settings}
-                devices={devices}
-                permissions={permissions}
-                hudState={hudState}
-                models={models}
-                onSaveSettings={handleSaveSettings}
-                onOpenModels={() => setTab("models")}
-                onQuickDownload={(id) => {
-                  setTab("models");
-                  void handleDownloadModel(id);
-                }}
-                busy={saving}
-              />
-            )}
-            {tab === "models" && (
-              <ModelsTab
-                models={models}
-                activeDownloads={activeDownloads}
-                onDownload={(id) => void handleDownloadModel(id)}
-                onCancel={(id) => void handleCancelDownload(id)}
-                onDelete={(id) => void handleDeleteModel(id)}
-              />
-            )}
-            {tab === "providers" && (
-              <ProvidersTab
-                settings={settings}
-                onSaveSettings={handleSaveSettings}
-                busy={saving}
-              />
-            )}
-            {tab === "rules" && (
-              <AppRulesTab rules={rules} onRulesChanged={setRules} />
-            )}
-            {tab === "dictionary" && (
-              <DictionarySnippetsTab
-                dictionary={dictionary}
-                candidates={candidates}
-                snippets={snippets}
-                onDictionaryChanged={setDictionary}
-                onCandidatesChanged={setCandidates}
-                onSnippetsChanged={setSnippets}
-                onRefreshDictionary={async () => {
-                  setDictionary(await commands.listDictionary());
-                }}
-              />
-            )}
-            {tab === "history" && (
-              <HistoryTab
-                query={historyQuery}
-                items={history}
-                onQueryChange={setHistoryQuery}
-              />
-            )}
-          </>
+    <div className="shell">
+      <Sidebar
+        view={view}
+        onNavigate={setView}
+        onOpenSettings={openSettings}
+        onRunWizard={() => setWizard(true)}
+      />
+      <main className="main">
+        {view === "home" && <HomePage onOpenSettings={openSettings} />}
+        {view === "dictionary" && <DictionaryPage />}
+        {view === "snippets" && <SnippetsPage />}
+        {view === "style" && <StylePage />}
+        {view === "settings" && (
+          <SettingsPage
+            section={section}
+            onSection={setSection}
+            onRunWizard={() => setWizard(true)}
+          />
         )}
       </main>
     </div>
+  );
+}
+
+const NAV: { id: View; label: string; icon: "home" | "book" | "snippet" | "style" }[] = [
+  { id: "home", label: "Home", icon: "home" },
+  { id: "dictionary", label: "Dictionary", icon: "book" },
+  { id: "snippets", label: "Snippets", icon: "snippet" },
+  { id: "style", label: "Style", icon: "style" },
+];
+
+function Sidebar({
+  view,
+  onNavigate,
+  onOpenSettings,
+  onRunWizard,
+}: {
+  view: View;
+  onNavigate: (v: View) => void;
+  onOpenSettings: (s: SettingsSection) => void;
+  onRunWizard: () => void;
+}) {
+  const { hud, coreReady, update, models } = useApp();
+  const listening = hud.kind === "recording";
+  const working = hud.kind === "processing";
+  let status = { cls: "ready", label: "Ready" };
+  if (models.length > 0 && !coreReady) status = { cls: "setup", label: "Setup needed" };
+  if (working) status = { cls: "listening", label: "Writing..." };
+  if (listening) status = { cls: "listening", label: "Listening" };
+
+  return (
+    <nav className="sidebar" aria-label="Main">
+      <div className="brand">
+        <div className="brand-mark">
+          <img src="/moustache-mark.svg" alt="" />
+        </div>
+        <div>
+          <div className="brand-name">Moustache</div>
+          <span className={`status-dot ${status.cls}`}>{status.label}</span>
+        </div>
+      </div>
+      {NAV.map((n) => (
+        <button
+          key={n.id}
+          type="button"
+          className={`nav-item ${view === n.id ? "active" : ""}`}
+          onClick={() => onNavigate(n.id)}
+        >
+          <Icon name={n.icon} />
+          {n.label}
+        </button>
+      ))}
+      <div className="nav-spacer" />
+      {update && (
+        <button type="button" className="update-pill" onClick={() => onOpenSettings("updates")}>
+          <Icon name="arrow-up" size={15} />
+          Update available: {update.version}
+        </button>
+      )}
+      <button
+        type="button"
+        className={`nav-item ${view === "settings" ? "active" : ""}`}
+        onClick={() => onOpenSettings("general")}
+      >
+        <Icon name="settings" />
+        Settings
+      </button>
+      <button type="button" className="nav-item" onClick={onRunWizard}>
+        <Icon name="help" />
+        Setup Wizard &amp; Help
+      </button>
+    </nav>
   );
 }

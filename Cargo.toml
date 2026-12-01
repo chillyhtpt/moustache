@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0-alpha.1"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -62,7 +62,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 rusqlite_migration = "2.9.0"
 
 # Tauri & Typed IPC
-tauri = { version = "2.13.0", features = ["tray-icon", "specta"] }
+tauri = { version = "2.13.0", features = ["tray-icon", "image-png", "specta"] }
 tauri-build = "2.5"
 tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-updater = "2.14.1"

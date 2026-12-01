@@ -1,10 +1,11 @@
 //! Unified ONNX voice runtime (`sherpa-onnx` v2.0.3 C-API + `ort` v2),
 //! verified model manifest & lifecycle management, VAD/Smart-Turn pipeline,
 //! STT providers (Parakeet TDT v3 / Whisper Turbo / BYOK cloud), and
-//! BYOK LLM providers (Anthropic, OpenRouter, Ollama).
+//! AI Polish providers (Built-In Local AI via `llama.cpp`, OpenRouter, Ollama).
 
 pub mod lifecycle;
 pub mod llm;
+pub mod local_llm;
 pub mod manifest;
 pub mod sherpa_ffi;
 pub mod stt;
@@ -14,9 +15,13 @@ pub use lifecycle::{
     DownloadProgress, ExecutionProvider, FileModelManager, ModelLifecycleManager, ModelStatus,
 };
 pub use llm::{
-    AnthropicProvider, LlmConfig, LlmPreset, LlmProvider, LlmRequest, LlmResponse, LlmTask,
-    OpenAiCompatProvider, keyring_account_name, read_api_key, resolve_llm_target, save_api_key,
+    LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset, LlmProvider, LlmRequest, LlmResponse, LlmTask,
+    LocalLlmTier, OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT, build_cleanup_prompt,
+    keyring_account_name, list_ollama_models, list_openrouter_models, migrate_legacy_llm_json,
+    purge_legacy_anthropic_key, read_api_key, resolve_llm_target, sanitize_polish_output,
+    save_api_key,
 };
+pub use local_llm::{LocalLlmEngine, LocalLlmProvider};
 pub use manifest::{ModelArtifact, ModelId, ModelSpec, ResidencyTier, verified_manifest};
 pub use sherpa_ffi::{resolve_runtime_library, resolve_shared_onnxruntime_path};
 pub use stt::{

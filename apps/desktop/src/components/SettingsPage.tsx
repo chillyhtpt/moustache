@@ -1,0 +1,961 @@
+import { useEffect, useState } from "react";
+import {
+  type HudEdge,
+  type LlmConfig_Serialize,
+  type LlmPreset,
+  type ModelId,
+  type PolishTestResult,
+  commands,
+  events,
+} from "../bindings";
+import { formatBytes, formatError } from "../lib/format";
+import {
+  CORE_VOICE_PACK,
+  EXTRA_LANGUAGES_PACK,
+  LANGUAGES,
+  LOCAL_AI_TIERS,
+  TRIGGER_KEYS,
+  packStatus,
+  tierModelId,
+  triggerLabel,
+} from "../lib/packs";
+import { useApp } from "../lib/state";
+import { DownloadLine, Icon, MicMeter, Modal, ProgressBar, Toggle } from "./ui";
+
+export type SettingsSection = "general" | "microphone" | "models" | "polish" | "updates";
+
+const SECTIONS: { id: SettingsSection; label: string }[] = [
+  { id: "general", label: "General & Shortcuts" },
+  { id: "microphone", label: "Microphone" },
+  { id: "models", label: "Voice & AI Models" },
+  { id: "polish", label: "AI Polish" },
+  { id: "updates", label: "Updates & Uninstall" },
+];
+
+export function SettingsPage({
+  section,
+  onSection,
+  onRunWizard,
+}: {
+  section: SettingsSection;
+  onSection: (s: SettingsSection) => void;
+  onRunWizard: () => void;
+}) {
+  return (
+    <div className="page" style={{ maxWidth: 1000 }}>
+      <div className="page-head">
+        <h1 className="page-title">Settings</h1>
+      </div>
+      <div className="settings">
+        <nav className="settings-nav" aria-label="Settings sections">
+          {SECTIONS.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              className={`nav-item ${section === s.id ? "active" : ""}`}
+              onClick={() => onSection(s.id)}
+            >
+              {s.label}
+            </button>
+          ))}
+          <button type="button" className="nav-item" onClick={onRunWizard}>
+            Run Setup Wizard
+          </button>
+        </nav>
+        <div>
+          {section === "general" && <GeneralSection />}
+          {section === "microphone" && <MicrophoneSection />}
+          {section === "models" && <ModelsSection onOpenPolish={() => onSection("polish")} />}
+          {section === "polish" && <PolishSection />}
+          {section === "updates" && <UpdatesSection />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SettingRow({ title, sub, children }: { title: string; sub?: string; children: React.ReactNode }) {
+  return (
+    <div className="row-between" style={{ padding: "6px 0" }}>
+      <div>
+        <div style={{ fontWeight: 600 }}>{title}</div>
+        {sub && <div className="small muted">{sub}</div>}
+      </div>
+      <div style={{ flex: "none" }}>{children}</div>
+    </div>
+  );
+}
+
+/* General & Shortcuts */
+
+function GeneralSection() {
+  const { settings, saveSettings } = useApp();
+  const key = triggerLabel(settings.triggerKey);
+  const g = settings.gestures;
+  const p = settings.paste;
+  const hud = settings.hud;
+
+  return (
+    <div className="stack">
+      <div className="card">
+        <h3 className="card-title">Your dictation key</h3>
+        <p className="card-sub">One key does everything.</p>
+        <div className="grid-2" style={{ marginTop: 14 }}>
+          <div className="check done" style={{ borderColor: "var(--border)" }}>
+            <Icon name="mic" />
+            <div>
+              <div style={{ fontWeight: 600 }}>
+                Hold <kbd>{key}</kbd>
+              </div>
+              <div className="small muted">Talk while you hold it. Let go to paste.</div>
+            </div>
+          </div>
+          <div className="check done" style={{ borderColor: "var(--border)" }}>
+            <Icon name="spark" />
+            <div>
+              <div style={{ fontWeight: 600 }}>
+                Double-tap <kbd>{key}</kbd>
+              </div>
+              <div className="small muted">Hands-free. Pause or tap once to finish.</div>
+            </div>
+          </div>
+        </div>
+        <div style={{ marginTop: 16 }}>
+          <label className="label" htmlFor="trigger-key">
+            Prefer a different key?
+          </label>
+          <select
+            id="trigger-key"
+            className="select"
+            value={settings.triggerKey}
+            onChange={(e) => saveSettings({ triggerKey: e.target.value as typeof settings.triggerKey })}
+          >
+            {TRIGGER_KEYS.map((k) => (
+              <option key={k.key} value={k.key}>
+                {k.label}
+              </option>
+            ))}
+          </select>
+          <p className="hint">{TRIGGER_KEYS.find((k) => k.key === settings.triggerKey)?.note}</p>
+        </div>
+        <div className="divider" />
+        <SettingRow title="Press Esc to cancel" sub="Stops a recording without pasting anything.">
+          <span className="pill">Always on</span>
+        </SettingRow>
+        {settings.triggerKey === "caps_lock" && (
+          <SettingRow
+            title="Quick single tap types capitals"
+            sub="A short single tap still switches Caps Lock on or off."
+          >
+            <Toggle
+              on={g.singleTapPolicy === "toggleNativeCapsLock"}
+              onChange={(v) =>
+                saveSettings({ gestures: { ...g, singleTapPolicy: v ? "toggleNativeCapsLock" : "ignore" } })
+              }
+              label="Single tap toggles Caps Lock"
+            />
+          </SettingRow>
+        )}
+      </div>
+
+      <details className="advanced">
+        <summary>Advanced</summary>
+        <div className="advanced-body stack">
+          <NumberSetting
+            title="Hold time before recording starts"
+            unit="ms"
+            value={g.holdThresholdMs}
+            min={120}
+            max={800}
+            onChange={(v) => saveSettings({ gestures: { ...g, holdThresholdMs: v } })}
+          />
+          <NumberSetting
+            title="Double-tap window"
+            unit="ms"
+            value={g.doubleTapWindowMs}
+            min={150}
+            max={800}
+            onChange={(v) => saveSettings({ gestures: { ...g, doubleTapWindowMs: v } })}
+          />
+          <SettingRow title="Restore my clipboard after pasting">
+            <Toggle
+              on={p.restoreClipboard}
+              onChange={(v) => saveSettings({ paste: { ...p, restoreClipboard: v } })}
+              label="Restore clipboard"
+            />
+          </SettingRow>
+          <NumberSetting
+            title="Clipboard restore delay"
+            unit="ms"
+            value={p.restoreDelayMs}
+            min={100}
+            max={2000}
+            onChange={(v) => saveSettings({ paste: { ...p, restoreDelayMs: v } })}
+          />
+          <div>
+            <span className="label">Recording pill position</span>
+            <div className="row" style={{ flexWrap: "wrap" }}>
+              <div className="segmented">
+                {(["bottom", "left", "right"] as HudEdge[]).map((edge) => (
+                  <button
+                    key={edge}
+                    type="button"
+                    className={hud.edge === edge ? "on" : ""}
+                    onClick={() => saveSettings({ hud: { ...hud, edge } })}
+                  >
+                    {edge[0].toUpperCase() + edge.slice(1)}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={hud.anchor ?? 0.5}
+                onChange={(e) => saveSettings({ hud: { ...hud, anchor: Number(e.target.value) } })}
+                style={{ flex: 1, minWidth: 160, accentColor: "var(--accent)" }}
+                aria-label="Pill offset"
+              />
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+  );
+}
+
+function NumberSetting({
+  title,
+  unit,
+  value,
+  min,
+  max,
+  onChange,
+}: {
+  title: string;
+  unit: string;
+  value: number;
+  min: number;
+  max: number;
+  onChange: (v: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  return (
+    <SettingRow title={title}>
+      <div className="row" style={{ gap: 6 }}>
+        <input
+          className="input"
+          style={{ width: 96, textAlign: "right" }}
+          inputMode="numeric"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, ""))}
+          onBlur={() => {
+            const n = Math.min(max, Math.max(min, Number(draft) || value));
+            setDraft(String(n));
+            if (n !== value) onChange(n);
+          }}
+        />
+        <span className="muted small">{unit}</span>
+      </div>
+    </SettingRow>
+  );
+}
+
+/* Microphone */
+
+function MicrophoneSection() {
+  const { settings, saveSettings, devices, refreshDevices } = useApp();
+  return (
+    <div className="card stack">
+      <div>
+        <label className="label" htmlFor="mic">
+          Microphone
+        </label>
+        <div className="row">
+          <select
+            id="mic"
+            className="select"
+            value={settings.selectedInputDevice ?? ""}
+            onChange={(e) => saveSettings({ selectedInputDevice: e.target.value || null })}
+          >
+            <option value="">Windows default microphone</option>
+            {devices.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+                {d.isDefault ? " (default)" : ""}
+              </option>
+            ))}
+          </select>
+          <button type="button" className="btn" onClick={refreshDevices} aria-label="Refresh microphones">
+            <Icon name="refresh" size={16} />
+          </button>
+        </div>
+      </div>
+      <MicMeter deviceId={settings.selectedInputDevice} />
+      <p className="hint">The microphone is only on while you hold the key or test it here.</p>
+    </div>
+  );
+}
+
+/* Voice & AI Models */
+
+function PackCard({
+  title,
+  badge,
+  description,
+  ids,
+}: {
+  title: string;
+  badge?: string;
+  description: string;
+  ids: ModelId[];
+}) {
+  const { models, downloadPack, cancelPack, packProgress, refreshModels, toast } = useApp();
+  const [confirm, setConfirm] = useState(false);
+  const status = packStatus(models, ids);
+  const progress = packProgress(ids);
+  return (
+    <div className="card">
+      <div className="row-between">
+        <div>
+          <div className="row" style={{ gap: 8 }}>
+            <h3 className="card-title">{title}</h3>
+            {badge && <span className="pill">{badge}</span>}
+            {status.installed && <span className="pill pill-success">Installed</span>}
+          </div>
+          <p className="card-sub">
+            {description} {formatBytes(status.total)}.
+          </p>
+        </div>
+        <div className="row">
+          {progress ? (
+            <button type="button" className="btn btn-sm" onClick={() => cancelPack(ids)}>
+              Cancel
+            </button>
+          ) : status.installed ? (
+            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirm(true)}>
+              Remove
+            </button>
+          ) : (
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => downloadPack(ids)}>
+              <Icon name="download" size={14} />
+              {status.downloaded > 0 ? "Resume" : "Download"}
+            </button>
+          )}
+        </div>
+      </div>
+      {progress && (
+        <div style={{ marginTop: 12 }}>
+          <DownloadLine progress={progress} />
+        </div>
+      )}
+      {confirm && (
+        <Modal title={`Remove ${title}?`} onClose={() => setConfirm(false)}>
+          <p className="muted">You can download it again at any time.</p>
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setConfirm(false)}>
+              Keep
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={async () => {
+                try {
+                  for (const id of ids) await commands.deleteModel(id);
+                } catch (e) {
+                  toast(formatError(e));
+                }
+                setConfirm(false);
+                await refreshModels();
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
+  const { settings, saveSettings } = useApp();
+  const tier = LOCAL_AI_TIERS.find((t) => t.tier === settings.llm.localTier) ?? LOCAL_AI_TIERS[1];
+  return (
+    <div className="stack">
+      <PackCard
+        title="Core Voice Pack"
+        badge="Required"
+        description="Speech recognition for 25 European languages, including English, Dutch and Portuguese. Runs offline."
+        ids={CORE_VOICE_PACK}
+      />
+      <div className="card">
+        <div className="row-between">
+          <div>
+            <h3 className="card-title">Built-In Local AI Polish</h3>
+            <p className="card-sub">
+              Cleans up punctuation and filler words on your computer. Choose a size below.
+            </p>
+          </div>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onOpenPolish}>
+            AI Polish settings
+          </button>
+        </div>
+        <div className="segmented" style={{ marginTop: 12 }}>
+          {LOCAL_AI_TIERS.map((t) => (
+            <button
+              key={t.tier}
+              type="button"
+              className={settings.llm.localTier === t.tier ? "on" : ""}
+              onClick={() => saveSettings({ llm: { ...settings.llm, localTier: t.tier } })}
+            >
+              {t.name}
+            </button>
+          ))}
+        </div>
+        <p className="hint">{tier.blurb}</p>
+      </div>
+      {LOCAL_AI_TIERS.map((t) => (
+        <PackCard
+          key={t.tier}
+          title={`Local AI: ${t.name}`}
+          badge={t.tier === settings.llm.localTier ? "In use" : undefined}
+          description={`${t.model}. ${t.blurb}`}
+          ids={[t.id]}
+        />
+      ))}
+      <PackCard
+        title="Extra Languages Pack"
+        badge="Optional"
+        description="Adds 99+ languages, including Chinese, Japanese and Arabic."
+        ids={EXTRA_LANGUAGES_PACK}
+      />
+      <div className="card">
+        <label className="label" htmlFor="lang">
+          Language you speak
+        </label>
+        <select
+          id="lang"
+          className="select"
+          value={settings.languageHint ?? ""}
+          onChange={(e) => saveSettings({ languageHint: e.target.value || null })}
+        >
+          {LANGUAGES.map((l) => (
+            <option key={l.code ?? "auto"} value={l.code ?? ""}>
+              {l.label}
+            </option>
+          ))}
+        </select>
+        <p className="hint">
+          Automatic detection covers the Core Voice Pack languages. For Chinese and other languages, install the
+          Extra Languages Pack and pick your language here.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* AI Polish */
+
+const POLISH_OPTIONS: { id: LlmPreset; title: string; sub: string; badge?: string }[] = [
+  {
+    id: "off",
+    title: "Off (fastest, voice only)",
+    sub: "Moustache pastes exactly what it heard, with no AI rewrite.",
+  },
+  {
+    id: "local",
+    title: "Built-In Local AI",
+    sub: "Private and offline. No Ollama, no accounts, no API keys. English, Dutch, Chinese, Portuguese and more.",
+    badge: "Recommended",
+  },
+  {
+    id: "open_router",
+    title: "OpenRouter (cloud)",
+    sub: "One key for Claude, GPT, DeepSeek and many more. Your text is sent to the model you pick.",
+  },
+  {
+    id: "ollama",
+    title: "Ollama (on this computer)",
+    sub: "Use models you already run in Ollama.",
+  },
+];
+
+function PolishSection() {
+  const { settings, saveSettings, models, downloadPack, packProgress, toast } = useApp();
+  const llm = settings.llm;
+  const setLlm = (patch: Partial<LlmConfig_Serialize>) => saveSettings({ llm: { ...llm, ...patch } });
+  const tierId = tierModelId(llm.localTier);
+  const tierInstalled = models.find((m) => m.id === tierId)?.installed ?? false;
+  const progress = packProgress([tierId]);
+  const [result, setResult] = useState<PolishTestResult | null>(null);
+  const [testing, setTesting] = useState(false);
+  const sample = "um so i think we should uh move the demo to friday you know";
+
+  const runTest = async () => {
+    setTesting(true);
+    setResult(null);
+    try {
+      setResult(await commands.testAiPolish(llm, "natural", sample));
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <div className="stack">
+      {POLISH_OPTIONS.map((o) => (
+        <button
+          key={o.id}
+          type="button"
+          className={`choice ${llm.preset === o.id ? "on" : ""}`}
+          onClick={() => setLlm({ preset: o.id })}
+        >
+          <span className="radio" />
+          <span>
+            <span className="row" style={{ gap: 8 }}>
+              <strong>{o.title}</strong>
+              {o.badge && <span className="pill pill-accent">{o.badge}</span>}
+            </span>
+            <span className="small muted" style={{ display: "block", marginTop: 2 }}>
+              {o.sub}
+            </span>
+          </span>
+        </button>
+      ))}
+
+      {llm.preset === "local" && (
+        <div className="card stack">
+          <div>
+            <span className="label">Model size</span>
+            <div className="segmented">
+              {LOCAL_AI_TIERS.map((t) => (
+                <button
+                  key={t.tier}
+                  type="button"
+                  className={llm.localTier === t.tier ? "on" : ""}
+                  onClick={() => setLlm({ localTier: t.tier })}
+                >
+                  {t.name} {t.tier === "fast" ? "0.8B" : t.tier === "balanced" ? "2B" : ""}
+                </button>
+              ))}
+            </div>
+            <p className="hint">{LOCAL_AI_TIERS.find((t) => t.tier === llm.localTier)?.blurb}</p>
+          </div>
+          {!tierInstalled && !progress && (
+            <button type="button" className="btn btn-primary" onClick={() => downloadPack([tierId])}>
+              <Icon name="download" size={16} />
+              Download and enable (
+              {formatBytes(models.find((m) => m.id === tierId)?.totalBytes)})
+            </button>
+          )}
+          {progress && <DownloadLine progress={progress} />}
+          {tierInstalled && <span className="pill pill-success">Ready. Runs only on this computer.</span>}
+        </div>
+      )}
+
+      {llm.preset === "open_router" && <OpenRouterCard llm={llm} setLlm={setLlm} />}
+      {llm.preset === "ollama" && <OllamaCard llm={llm} setLlm={setLlm} />}
+
+      {llm.preset !== "off" && (
+        <div className="card">
+          <div className="row-between">
+            <div>
+              <h3 className="card-title">Test AI Polish</h3>
+              <p className="card-sub">Runs one cleanup with your choice above.</p>
+            </div>
+            <button type="button" className="btn" onClick={runTest} disabled={testing}>
+              {testing ? "Testing..." : "Run test"}
+            </button>
+          </div>
+          {testing && llm.preset === "local" && (
+            <p className="hint">The first run loads the model. This can take a few seconds.</p>
+          )}
+          {result && (
+            <div className="example">
+              <span className="before">{sample}</span>
+              <span className="after">{result.output}</span>
+              <span className="small muted">{result.latencyMs ?? 0} ms</span>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OpenRouterCard({
+  llm,
+  setLlm,
+}: {
+  llm: LlmConfig_Serialize;
+  setLlm: (p: Partial<LlmConfig_Serialize>) => void;
+}) {
+  const { toast } = useApp();
+  const [hasKey, setHasKey] = useState(false);
+  const [key, setKey] = useState("");
+  const [models, setModels] = useState<string[]>([]);
+  const [filter, setFilter] = useState("");
+
+  useEffect(() => {
+    void commands.hasProviderApiKey("open_router").then(setHasKey);
+    commands
+      .listOpenrouterModels()
+      .then(setModels)
+      .catch(() => setModels([]));
+  }, []);
+
+  const shown = models.filter((m) => m.toLowerCase().includes(filter.toLowerCase())).slice(0, 200);
+
+  return (
+    <div className="card stack">
+      <div>
+        <label className="label" htmlFor="or-key">
+          OpenRouter key
+        </label>
+        <div className="row">
+          <input
+            id="or-key"
+            type="password"
+            className="input"
+            placeholder={hasKey ? "Saved in Windows Credential Manager" : "sk-or-..."}
+            value={key}
+            onChange={(e) => setKey(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn"
+            disabled={!key.trim()}
+            onClick={async () => {
+              try {
+                await commands.setProviderApiKey("open_router", key);
+                setKey("");
+                setHasKey(true);
+                toast("Key saved.");
+              } catch (e) {
+                toast(formatError(e));
+              }
+            }}
+          >
+            Save
+          </button>
+          {hasKey && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={async () => {
+                await commands.setProviderApiKey("open_router", "");
+                setHasKey(false);
+              }}
+            >
+              Remove
+            </button>
+          )}
+        </div>
+        <p className="hint">
+          Get a key at <span style={{ color: "var(--accent)", userSelect: "text" }}>openrouter.ai/keys</span>. The key is
+          stored in Windows Credential Manager, not in Moustache files.
+        </p>
+      </div>
+      <div>
+        <label className="label" htmlFor="or-model">
+          Model
+        </label>
+        {models.length > 0 ? (
+          <>
+            <input
+              className="input"
+              placeholder="Filter models, for example: claude, gpt, deepseek"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              style={{ marginBottom: 8 }}
+            />
+            <select
+              id="or-model"
+              className="select"
+              value={llm.openrouterModel}
+              onChange={(e) => setLlm({ openrouterModel: e.target.value })}
+            >
+              <option value="">Choose a model</option>
+              {llm.openrouterModel && !shown.includes(llm.openrouterModel) && (
+                <option value={llm.openrouterModel}>{llm.openrouterModel}</option>
+              )}
+              {shown.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          </>
+        ) : (
+          <input
+            id="or-model"
+            className="input"
+            placeholder="Model ID from openrouter.ai/models"
+            value={llm.openrouterModel}
+            onChange={(e) => setLlm({ openrouterModel: e.target.value })}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function OllamaCard({
+  llm,
+  setLlm,
+}: {
+  llm: LlmConfig_Serialize;
+  setLlm: (p: Partial<LlmConfig_Serialize>) => void;
+}) {
+  const [models, setModels] = useState<string[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const detect = async () => {
+    setError(null);
+    try {
+      setModels(await commands.listOllamaModels(llm.ollamaBaseUrl));
+    } catch (e) {
+      setModels([]);
+      setError(formatError(e));
+    }
+  };
+
+  // biome-ignore lint: detect once per address change
+  useEffect(() => {
+    void detect();
+  }, [llm.ollamaBaseUrl]);
+
+  return (
+    <div className="card stack">
+      <div className="row-between">
+        <div>
+          <h3 className="card-title">Ollama</h3>
+          <p className="card-sub">
+            {error
+              ? "Ollama is not running. Start Ollama, then check again."
+              : models === null
+                ? "Looking for Ollama..."
+                : `Found ${models.length} installed model${models.length === 1 ? "" : "s"}.`}
+          </p>
+        </div>
+        <button type="button" className="btn btn-sm" onClick={detect}>
+          <Icon name="refresh" size={14} />
+          Check again
+        </button>
+      </div>
+      {models && models.length > 0 && (
+        <select
+          className="select"
+          value={llm.ollamaModel}
+          onChange={(e) => setLlm({ ollamaModel: e.target.value })}
+          aria-label="Ollama model"
+        >
+          <option value="">Choose a model</option>
+          {models.map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
+        </select>
+      )}
+      <details className="advanced" style={{ marginTop: 0 }}>
+        <summary>Advanced</summary>
+        <div className="advanced-body">
+          <label className="label" htmlFor="ollama-url">
+            Ollama address
+          </label>
+          <input
+            id="ollama-url"
+            className="input"
+            placeholder="http://127.0.0.1:11434"
+            value={llm.ollamaBaseUrl ?? ""}
+            onChange={(e) => setLlm({ ollamaBaseUrl: e.target.value || null })}
+          />
+        </div>
+      </details>
+    </div>
+  );
+}
+
+/* Updates & Uninstall */
+
+function UpdatesSection() {
+  const { settings, saveSettings, info, update, setUpdate, refreshModels, toast } = useApp();
+  const [checking, setChecking] = useState(false);
+  const [checked, setChecked] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number | null } | null>(null);
+  const [confirm, setConfirm] = useState<"models" | "uninstall" | null>(null);
+
+  useEffect(() => {
+    const sub = events.updateProgressEvent.listen((ev) => {
+      if (ev.payload.finished) return;
+      setProgress({ done: ev.payload.downloadedBytes ?? 0, total: ev.payload.totalBytes ?? null });
+    });
+    return () => {
+      void sub.then((u) => u());
+    };
+  }, []);
+
+  const check = async () => {
+    setChecking(true);
+    setChecked(null);
+    try {
+      const found = await commands.checkForUpdate();
+      setUpdate(found);
+      setChecked(found ? null : "You have the latest version.");
+    } catch (e) {
+      setChecked(formatError(e));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <div className="stack">
+      <div className="card">
+        <div className="row-between">
+          <div>
+            <h3 className="card-title">Moustache {info?.version ?? ""}</h3>
+            <p className="card-sub">Updates keep your models, history and settings.</p>
+          </div>
+          <button type="button" className="btn" onClick={check} disabled={checking || installing}>
+            <Icon name="refresh" size={16} />
+            {checking ? "Checking..." : "Check for Updates"}
+          </button>
+        </div>
+        {checked && <p className="hint">{checked}</p>}
+        {update && (
+          <div className="banner" style={{ marginTop: 14, marginBottom: 0, display: "block" }}>
+            <div className="row-between">
+              <strong>Version {update.version} is available</strong>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={installing}
+                onClick={async () => {
+                  setInstalling(true);
+                  try {
+                    await commands.installUpdate();
+                  } catch (e) {
+                    toast(formatError(e));
+                    setInstalling(false);
+                  }
+                }}
+              >
+                {installing ? "Updating..." : "Update & Restart"}
+              </button>
+            </div>
+            {update.notes && (
+              <div className="small muted feed-text" style={{ marginTop: 8, maxHeight: 160, overflowY: "auto" }}>
+                {update.notes}
+              </div>
+            )}
+            {progress && (
+              <div style={{ marginTop: 10 }}>
+                <ProgressBar value={progress.total ? progress.done / progress.total : 0} />
+                <div className="small muted" style={{ marginTop: 4 }}>
+                  {formatBytes(progress.done)}
+                  {progress.total ? ` of ${formatBytes(progress.total)}` : ""}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        <div className="divider" />
+        <SettingRow title="Check for updates automatically" sub="At startup and every 12 hours.">
+          <Toggle
+            on={settings.autoUpdateCheck}
+            onChange={(v) => saveSettings({ autoUpdateCheck: v })}
+            label="Automatic update checks"
+          />
+        </SettingRow>
+      </div>
+
+      <div className="card">
+        <SettingRow title="Data folder" sub={info?.dataDir ?? ""}>
+          <button type="button" className="btn btn-sm" onClick={() => commands.openDataFolder().catch((e) => toast(formatError(e)))}>
+            <Icon name="folder" size={14} />
+            Open Data Folder
+          </button>
+        </SettingRow>
+        <div className="divider" />
+        <SettingRow title="Downloaded models" sub="Free disk space. You can download them again later.">
+          <button type="button" className="btn btn-sm" onClick={() => setConfirm("models")}>
+            Clear Downloaded Models
+          </button>
+        </SettingRow>
+        {info?.isWindows && (
+          <>
+            <div className="divider" />
+            <SettingRow title="Uninstall Moustache" sub="Opens the Windows uninstaller. You can choose to keep or delete your data.">
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={!info.uninstallAvailable}
+                onClick={() => setConfirm("uninstall")}
+              >
+                Uninstall Moustache
+              </button>
+            </SettingRow>
+          </>
+        )}
+      </div>
+
+      {confirm === "models" && (
+        <Modal title="Clear all downloaded models?" onClose={() => setConfirm(null)}>
+          <p className="muted">
+            Voice and AI models are removed from this computer. Dictation stops working until you download the Core
+            Voice Pack again.
+          </p>
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setConfirm(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={async () => {
+                try {
+                  await commands.clearDownloadedModels();
+                  toast("Models removed.");
+                } catch (e) {
+                  toast(formatError(e));
+                }
+                setConfirm(null);
+                await refreshModels();
+              }}
+            >
+              Clear models
+            </button>
+          </div>
+        </Modal>
+      )}
+      {confirm === "uninstall" && (
+        <Modal title="Uninstall Moustache?" onClose={() => setConfirm(null)}>
+          <p className="muted">
+            Moustache closes and the Windows uninstaller opens. To also delete your models and history, select "Delete
+            the application data" in the uninstaller.
+          </p>
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setConfirm(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => commands.uninstallMoustache().catch((e) => toast(formatError(e)))}
+            >
+              Uninstall
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

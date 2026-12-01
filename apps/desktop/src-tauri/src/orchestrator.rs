@@ -1,7 +1,8 @@
 //! End-to-end Phase 1 + Phase 2 dictation orchestrator:
 //! Universal Key (`CapsLockStateMachine`) -> On-Demand `cpal` Capture ->
 //! `WaveformMeter` -> Native HUD -> `Silero VAD` / `Smart-Turn` -> `SttProvider` ->
-//! `Dictionary/Phonetic` -> `LlmProvider` (`AppRule` / Anthropic "Use All") ->
+//! `Dictionary/Phonetic` -> AI Polish (Built-In Local AI / OpenRouter / Ollama,
+//! Style category or custom `AppRule`, strict 4 s local timeout) ->
 //! `PasteEngine` (+ delayed restore & elevated hint) -> 15s scoped auto-learn -> FTS5 History.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +12,8 @@ use std::time::{Duration, Instant};
 use core_audio::{CaptureEngine, CaptureHandle};
 use core_context::{
     AppRule, ContextDatabase, HistoryInsert, HistoryItem, PhoneticMatcher, SnippetVars,
-    apply_dictionary_and_phonetic_passes, expand_snippet, extract_respellings, is_learnable,
-    rank_hotwords, resolve_rule,
+    apply_dictionary_and_phonetic_passes, classify_window, expand_snippet, extract_respellings,
+    is_learnable, rank_hotwords, resolve_rule,
 };
 use core_platform::{
     ActiveWindow, CapsLockCommand, CapsLockInput, CapsLockPhase, CapsLockStateMachine,
@@ -20,10 +21,11 @@ use core_platform::{
     PasteEngine, PasteOutcome, RecordingKind, WaveformMeter,
 };
 use core_voice::{
-    AnthropicProvider, CloudStt, LlmConfig, LlmPreset, LlmProvider, LlmRequest, LlmTask,
-    OpenAiCompatProvider, RuntimeDiagnostic, SileroVadSession, SmartTurnSession, SttProvider,
-    SttRequest, TurnDetector, VadDetector, keyring_account_name, read_api_key, resolve_llm_target,
-    resolve_shared_onnxruntime_path, supports_parakeet_language,
+    CloudStt, LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset, LlmProvider, LlmRequest, LlmTask,
+    LocalLlmProvider, OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT, RuntimeDiagnostic,
+    SileroVadSession, SmartTurnSession, SttProvider, SttRequest, TurnDetector, VadDetector,
+    build_cleanup_prompt, keyring_account_name, read_api_key, resolve_llm_target,
+    resolve_shared_onnxruntime_path, sanitize_polish_output, supports_parakeet_language,
 };
 use tauri::AppHandle;
 use tauri_specta::Event;
@@ -97,15 +99,34 @@ impl Orchestrator {
             .set_config(cfg);
     }
 
+    /// Re-installs the keyboard hook after the trigger key changed.
+    pub fn restart_hooks(self: &Arc<Self>) {
+        self.runtime
+            .hook_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop();
+        self.start_hooks_if_permitted();
+    }
+
     pub fn start_hooks_if_permitted(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
+        let trigger = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trigger_key;
         let mut hook = self
             .runtime
             .hook_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let res = hook.start(
-            HookOptions::default(),
+            HookOptions {
+                trigger,
+                ..HookOptions::default()
+            },
             Box::new(move |ev| {
                 if let Some(this) = weak.upgrade() {
                     match ev {
@@ -147,13 +168,21 @@ impl Orchestrator {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 
-                let device_id = self
-                    .runtime
-                    .settings
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .selected_input_device
-                    .clone();
+                let (device_id, llm_cfg) = {
+                    let settings = self
+                        .runtime
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (settings.selected_input_device.clone(), settings.llm.clone())
+                };
+                // Load the local AI model while the user is still speaking.
+                if llm_cfg.preset == LlmPreset::Local {
+                    let engine = Arc::clone(&self.runtime.local_llm);
+                    tauri::async_runtime::spawn(async move {
+                        engine.prewarm(llm_cfg.local_tier).await;
+                    });
+                }
                 let meter: Arc<WaveformMeter> = Arc::clone(&self.runtime.meter);
                 self.runtime.platform.attach_meter(Arc::clone(&meter));
                 self.set_hud(HudState::Recording {
@@ -490,59 +519,89 @@ impl Orchestrator {
         }
 
         let llm_cfg: &LlmConfig = &settings.llm;
-        let (preset, model) = resolve_llm_target(
-            llm_cfg,
-            rule.and_then(|r| r.llm_preset_override),
-            rule.and_then(|r| r.llm_model_override.as_deref()),
-        );
+        let preset = resolve_llm_target(llm_cfg, rule.and_then(|r| r.llm_preset_override));
+        let remote_model = rule
+            .and_then(|r| r.llm_model_override.clone())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| llm_cfg.remote_model(preset).to_owned());
 
-        let provider: Box<dyn LlmProvider> = match preset {
-            LlmPreset::Anthropic => {
-                let Some(key) = read_api_key(keyring_account_name(LlmPreset::Anthropic)) else {
+        let (provider, timeout): (Box<dyn LlmProvider>, Duration) = match preset {
+            LlmPreset::Off => return (raw_text.to_owned(), None, 0),
+            LlmPreset::Local => {
+                if !self.runtime.local_llm.is_available(llm_cfg.local_tier) {
                     return (raw_text.to_owned(), None, 0);
-                };
-                Box::new(AnthropicProvider::new(key, model))
+                }
+                // Load in a detached task: the 4 s timeout below may cancel this call,
+                // but must never cancel a model load that is still in progress.
+                let engine = Arc::clone(&self.runtime.local_llm);
+                let tier = llm_cfg.local_tier;
+                tauri::async_runtime::spawn(async move {
+                    engine.prewarm(tier).await;
+                });
+                (
+                    Box::new(LocalLlmProvider::new(
+                        Arc::clone(&self.runtime.local_llm),
+                        llm_cfg.local_tier,
+                    )),
+                    LOCAL_POLISH_TIMEOUT,
+                )
             }
             LlmPreset::OpenRouter => {
-                let Some(key) = read_api_key(keyring_account_name(LlmPreset::OpenRouter)) else {
+                let Some(key) = keyring_account_name(LlmPreset::OpenRouter).and_then(read_api_key)
+                else {
                     return (raw_text.to_owned(), None, 0);
                 };
-                Box::new(OpenAiCompatProvider::openrouter(key, model))
+                (
+                    Box::new(OpenAiCompatProvider::openrouter(key, remote_model)),
+                    REMOTE_POLISH_TIMEOUT,
+                )
             }
-            LlmPreset::Ollama => Box::new(OpenAiCompatProvider::ollama(
-                llm_cfg.base_url.as_deref(),
-                model,
-            )),
+            LlmPreset::Ollama => (
+                Box::new(OpenAiCompatProvider::ollama(
+                    llm_cfg.ollama_base_url.as_deref(),
+                    remote_model,
+                )),
+                REMOTE_POLISH_TIMEOUT,
+            ),
         };
 
-        let tone = rule.map_or("natural", |r| r.tone.as_str());
+        let style = match rule {
+            Some(r) => PolishStyle::from_tone(&r.tone),
+            None => settings.styles.style_for(classify_window(window)),
+        };
         let custom = rule.map_or("", |r| r.custom_prompt.as_str());
-        let system_prompt = format!(
-            "Clean up dictated speech for {app} ({domain}). Preserve exact meaning, fix punctuation and filler words, tone={tone}. {custom}",
-            app = window.app_name,
-            domain = window.browser_domain.as_deref().unwrap_or("desktop"),
-        );
+        let app_label = match window.browser_domain.as_deref() {
+            Some(domain) => format!("{} ({domain})", window.app_name),
+            None => window.app_name.clone(),
+        };
+        let request = LlmRequest {
+            task: if rule.is_some() {
+                LlmTask::AppRuleFormatting
+            } else {
+                LlmTask::DictationCleanup
+            },
+            system_prompt: build_cleanup_prompt(style, &app_label, custom),
+            user_text: raw_text.to_owned(),
+        };
 
-        match provider
-            .complete(&LlmRequest {
-                task: if rule.is_some() {
-                    LlmTask::AppRuleFormatting
-                } else {
-                    LlmTask::DictationCleanup
-                },
-                system_prompt,
-                user_text: raw_text.to_owned(),
-            })
-            .await
-        {
-            Ok(resp) if !resp.text.is_empty() => (
-                resp.text,
-                Some(resp.provider_id.to_owned()),
-                resp.latency_ms as i64,
-            ),
-            Ok(_) => (raw_text.to_owned(), None, 0),
-            Err(err) => {
-                tracing::warn!("LLM cleanup skipped ({err})");
+        match tokio::time::timeout(timeout, provider.complete(&request)).await {
+            Ok(Ok(resp)) => match sanitize_polish_output(raw_text, &resp.text) {
+                Some(text) => (
+                    text,
+                    Some(resp.provider_id.to_owned()),
+                    resp.latency_ms as i64,
+                ),
+                None => {
+                    tracing::warn!("AI Polish output rejected by guardrails; using raw text");
+                    (raw_text.to_owned(), None, 0)
+                }
+            },
+            Ok(Err(err)) => {
+                tracing::warn!("AI Polish skipped ({err})");
+                (raw_text.to_owned(), None, 0)
+            }
+            Err(_) => {
+                tracing::warn!("AI Polish timed out after {timeout:?}; using raw text");
                 (raw_text.to_owned(), None, 0)
             }
         }

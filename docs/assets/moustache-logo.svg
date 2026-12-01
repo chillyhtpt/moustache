@@ -1,39 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Moustache v2 Logo">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#18181b" />
-      <stop offset="100%" stop-color="#09090b" />
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A2520"/>
+      <stop offset="1" stop-color="#141210"/>
     </linearGradient>
-    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#10b981" />
-      <stop offset="100%" stop-color="#34d399" />
+    <linearGradient id="cu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F0A257"/>
+      <stop offset="1" stop-color="#D97A2B"/>
     </linearGradient>
+    <path id="half" d="M512 452 C566 404 650 402 712 446 C764 483 800 530 846 524 C884 519 900 486 888 452 C934 478 944 548 900 596 C842 658 728 664 634 616 C584 590 548 574 512 600 Z"/>
   </defs>
-
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bgGrad)" stroke="#27272a" stroke-width="3" />
-
-  <!-- Subtle top waveform bars -->
-  <g fill="url(#accentGrad)" opacity="0.92">
-    <rect x="34" y="34" width="6" height="12" rx="3" />
-    <rect x="46" y="28" width="6" height="24" rx="3" />
-    <rect x="58" y="22" width="6" height="36" rx="3" />
-    <rect x="70" y="28" width="6" height="24" rx="3" />
-    <rect x="82" y="34" width="6" height="12" rx="3" />
+  
+  
+  <g fill="url(#cu)" transform="translate(512 512) scale(1.12) translate(-512 -524)">
+    <use href="#half"/>
+    <use href="#half" transform="translate(1024 0) scale(-1 1)"/>
   </g>
-
-  <!-- Crisp geometric handlebar moustache -->
-  <path
-    d="M64 73
-       C55 64, 41 64, 33 74
-       C27 81, 21 82, 18 77
-       C17 75, 14 76, 15 79
-       C18 90, 31 94, 44 89
-       C53 85, 59 81, 64 78
-       C69 81, 75 85, 84 89
-       C97 94, 110 90, 113 79
-       C114 76, 111 75, 110 77
-       C107 82, 101 81, 95 74
-       C87 64, 73 64, 64 73 Z"
-    fill="#f4f4f6"
-  />
 </svg>

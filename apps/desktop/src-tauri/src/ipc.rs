@@ -1,21 +1,23 @@
-//! Phase 1 + Phase 2 `tauri-specta` typed command and event contracts.
+//! `tauri-specta` typed command and event contracts.
 //!
 //! Zero untyped `invoke` strings, zero unbacked Phase 3 Meetings types.
 
 use std::sync::Arc;
 
-use core_audio::{AudioDeviceInfo, CaptureEngine};
+use core_audio::{AudioDeviceInfo, CaptureEngine, CaptureHandle};
 use core_context::{
-    AppRule, DictionaryEntry, HistoryItem, LearnedCandidate, PhoneticMatcher, SnippetEntry,
+    AppRule, DictionaryEntry, HistoryItem, HistoryStats, LearnedCandidate, PhoneticMatcher,
+    SnippetEntry, StyleProfile,
 };
 use core_platform::{
     GestureConfig, HudPosition, HudState, NativeHud, PasteConfig, PermissionOverview,
-    PermissionTracker,
+    PermissionTracker, TriggerKey,
 };
 use core_voice::{
-    AnthropicProvider, CloudSttPreset, LlmConfig, LlmPreset, LlmProvider, LlmRequest, LlmTask,
-    ModelId, ModelLifecycleManager, ModelStatus, OpenAiCompatProvider, RuntimeDiagnostic,
-    keyring_account_name, read_api_key, save_api_key,
+    CloudSttPreset, LlmConfig, LlmPreset, LlmProvider, LlmRequest, LlmTask, LocalLlmProvider,
+    ModelId, ModelLifecycleManager, ModelStatus, OpenAiCompatProvider, PolishStyle,
+    RuntimeDiagnostic, build_cleanup_prompt, keyring_account_name, read_api_key,
+    sanitize_polish_output, save_api_key,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -26,8 +28,8 @@ use tauri_specta::{Builder, Event, collect_commands, collect_events};
 use crate::AppRuntime;
 use crate::orchestrator::Orchestrator;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub gestures: GestureConfig,
     pub paste: PasteConfig,
@@ -36,6 +38,32 @@ pub struct AppSettings {
     pub selected_input_device: Option<String>,
     pub language_hint: Option<String>,
     pub cloud_stt: Option<CloudSttPreset>,
+    /// Key that starts dictation. Caps Lock by default.
+    pub trigger_key: TriggerKey,
+    /// Default AI Polish style per app category (Style screen).
+    pub styles: StyleProfile,
+    /// `false` until the first-run Setup Wizard finishes.
+    pub onboarding_completed: bool,
+    /// Check GitHub Releases for updates at startup and every 12 hours.
+    pub auto_update_check: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            gestures: GestureConfig::default(),
+            paste: PasteConfig::default(),
+            llm: LlmConfig::default(),
+            hud: HudPosition::default(),
+            selected_input_device: None,
+            language_hint: None,
+            cloud_stt: None,
+            trigger_key: TriggerKey::CapsLock,
+            styles: StyleProfile::default(),
+            onboarding_completed: false,
+            auto_update_check: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
@@ -61,6 +89,78 @@ pub struct DownloadProgressEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
 pub struct RuntimeDiagnosticEvent(pub RuntimeDiagnostic);
 
+/// Live microphone level (0.0..=1.0) for the Microphone page and Setup Wizard.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
+pub struct MicLevelEvent(pub f32);
+
+/// Active microphone test capture (separate from dictation capture).
+#[derive(Default)]
+pub struct MicTest {
+    handle: std::sync::Mutex<Option<Box<dyn CaptureHandle>>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+const MIC_TEST_MAX: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_mic_test(
+    app: tauri::AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    mic_test: State<'_, Arc<MicTest>>,
+    device_id: Option<String>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let meter = core_platform::WaveformMeter::new();
+    let handle = runtime
+        .audio
+        .start_capture(device_id.as_deref(), Arc::clone(&meter))
+        .map_err(|e| e.to_string())?;
+    let previous = mic_test
+        .handle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(handle);
+    if let Some(old) = previous {
+        let _ = old.stop();
+    }
+    let generation = mic_test.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let test = Arc::clone(&mic_test);
+    tauri::async_runtime::spawn(async move {
+        let started = std::time::Instant::now();
+        while test.generation.load(Ordering::SeqCst) == generation
+            && started.elapsed() < MIC_TEST_MAX
+        {
+            let (level, _) = meter.snapshot();
+            let _ = MicLevelEvent(level.clamp(0.0, 1.0)).emit(&app);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+        if test.generation.load(Ordering::SeqCst) == generation
+            && let Some(h) = test.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = h.stop();
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn stop_mic_test(mic_test: State<'_, Arc<MicTest>>) -> Result<(), String> {
+    mic_test
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let handle = mic_test
+        .handle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(h) = handle {
+        let _ = h.stop();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn get_settings(runtime: State<'_, Arc<AppRuntime>>) -> Result<AppSettings, String> {
@@ -84,15 +184,20 @@ pub async fn update_settings(
         .db
         .save_settings_json("app", &json)
         .map_err(|e| e.to_string())?;
-    {
+    let previous_trigger = {
         let mut guard = runtime
             .settings
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = guard.trigger_key;
         *guard = settings.clone();
-    }
+        previous
+    };
     let _ = runtime.platform.set_position(settings.hud);
     orchestrator.sync_gesture_config();
+    if previous_trigger != settings.trigger_key {
+        orchestrator.restart_hooks();
+    }
     let _ = SettingsUpdatedEvent(settings.clone()).emit(&app);
     Ok(settings)
 }
@@ -165,6 +270,9 @@ pub async fn cancel_download(
 #[tauri::command]
 #[specta::specta]
 pub async fn delete_model(runtime: State<'_, Arc<AppRuntime>>, id: ModelId) -> Result<(), String> {
+    if id.is_local_llm() {
+        runtime.local_llm.shutdown().await;
+    }
     runtime
         .models
         .delete_model(id)
@@ -182,48 +290,129 @@ pub async fn get_hud_state(runtime: State<'_, Arc<AppRuntime>>) -> Result<HudSta
     Ok(guard.clone())
 }
 
+fn provider_key_account(preset: LlmPreset) -> Result<&'static str, String> {
+    keyring_account_name(preset).ok_or_else(|| "This option does not use an API key.".to_owned())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn set_provider_api_key(preset: LlmPreset, secret: String) -> Result<(), String> {
-    save_api_key(keyring_account_name(preset), &secret).map_err(|e| e.to_string())
+    save_api_key(provider_key_account(preset)?, &secret).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 #[specta::specta]
 pub async fn has_provider_api_key(preset: LlmPreset) -> Result<bool, String> {
-    Ok(read_api_key(keyring_account_name(preset)).is_some())
+    Ok(keyring_account_name(preset).is_some_and(|acc| read_api_key(acc).is_some()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PolishTestResult {
+    pub output: String,
+    #[specta(type = f64)]
+    pub latency_ms: u64,
+    pub provider: String,
+}
+
+/// Runs one real cleanup with the chosen AI Polish option (Settings "Test" button
+/// and the Style screen live preview).
+#[tauri::command]
+#[specta::specta]
+pub async fn test_ai_polish(
+    runtime: State<'_, Arc<AppRuntime>>,
+    llm: LlmConfig,
+    style: PolishStyle,
+    text: String,
+) -> Result<PolishTestResult, String> {
+    let provider: Box<dyn LlmProvider> = match llm.preset {
+        LlmPreset::Off => {
+            return Ok(PolishTestResult {
+                output: text,
+                latency_ms: 0,
+                provider: "off".into(),
+            });
+        }
+        LlmPreset::Local => {
+            if !runtime.local_llm.is_available(llm.local_tier) {
+                return Err("Download the Built-In Local AI pack first.".into());
+            }
+            Box::new(LocalLlmProvider::new(
+                Arc::clone(&runtime.local_llm),
+                llm.local_tier,
+            ))
+        }
+        LlmPreset::OpenRouter => {
+            let key = read_api_key(provider_key_account(LlmPreset::OpenRouter)?)
+                .ok_or_else(|| "Add your OpenRouter key first.".to_owned())?;
+            Box::new(OpenAiCompatProvider::openrouter(
+                key,
+                llm.openrouter_model.clone(),
+            ))
+        }
+        LlmPreset::Ollama => Box::new(OpenAiCompatProvider::ollama(
+            llm.ollama_base_url.as_deref(),
+            llm.ollama_model.clone(),
+        )),
+    };
+    let req = LlmRequest {
+        task: LlmTask::DictationCleanup,
+        system_prompt: build_cleanup_prompt(style, "", ""),
+        user_text: text.clone(),
+    };
+    // First local use loads the model, so the test allows more time than dictation.
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(90), provider.complete(&req))
+        .await
+        .map_err(|_| "The AI did not answer in time.".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let output = sanitize_polish_output(&text, &resp.text).unwrap_or(text);
+    Ok(PolishTestResult {
+        output,
+        latency_ms: resp.latency_ms,
+        provider: resp.provider_id.to_owned(),
+    })
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn test_llm_provider(
-    preset: LlmPreset,
-    model: String,
-    base_url: Option<String>,
-) -> Result<String, String> {
-    let req = LlmRequest {
-        task: LlmTask::DictationCleanup,
-        system_prompt: "Reply with the exact word OK.".into(),
-        user_text: "health check".into(),
-    };
-    let provider: Box<dyn LlmProvider> = match preset {
-        LlmPreset::Anthropic => {
-            let key = read_api_key(keyring_account_name(LlmPreset::Anthropic))
-                .ok_or_else(|| "Anthropic API key missing".to_owned())?;
-            Box::new(AnthropicProvider::new(key, model))
-        }
-        LlmPreset::OpenRouter => {
-            let key = read_api_key(keyring_account_name(LlmPreset::OpenRouter))
-                .ok_or_else(|| "OpenRouter API key missing".to_owned())?;
-            Box::new(OpenAiCompatProvider::openrouter(key, model))
-        }
-        LlmPreset::Ollama => Box::new(OpenAiCompatProvider::ollama(base_url.as_deref(), model)),
-    };
-    let resp = provider.complete(&req).await.map_err(|e| e.to_string())?;
-    Ok(format!(
-        "{} ({} ms): {}",
-        resp.provider_id, resp.latency_ms, resp.text
-    ))
+pub async fn list_ollama_models(base_url: Option<String>) -> Result<Vec<String>, String> {
+    core_voice::list_ollama_models(base_url.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_openrouter_models() -> Result<Vec<String>, String> {
+    core_voice::list_openrouter_models()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_history_item(
+    runtime: State<'_, Arc<AppRuntime>>,
+    id: f64,
+) -> Result<(), String> {
+    runtime
+        .db
+        .delete_history(id as i64)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_home_stats(runtime: State<'_, Arc<AppRuntime>>) -> Result<HistoryStats, String> {
+    let day_start = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+        .map_or(0, |dt| dt.timestamp());
+    runtime
+        .db
+        .history_stats(day_start)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -401,7 +590,19 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             get_hud_state,
             set_provider_api_key,
             has_provider_api_key,
-            test_llm_provider,
+            test_ai_polish,
+            list_ollama_models,
+            list_openrouter_models,
+            delete_history_item,
+            get_home_stats,
+            start_mic_test,
+            stop_mic_test,
+            crate::system::get_app_info,
+            crate::system::open_data_folder,
+            crate::system::clear_downloaded_models,
+            crate::system::uninstall_moustache,
+            crate::updater::check_for_update,
+            crate::updater::install_update,
             list_app_rules,
             upsert_app_rule,
             delete_app_rule,
@@ -422,6 +623,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             TranscriptCompletedEvent,
             DownloadProgressEvent,
             RuntimeDiagnosticEvent,
+            MicLevelEvent,
+            crate::updater::UpdateAvailableEvent,
+            crate::updater::UpdateProgressEvent,
         ])
 }
 

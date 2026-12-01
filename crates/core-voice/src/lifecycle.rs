@@ -194,6 +194,9 @@ impl FileModelManager {
             ModelId::WhisperLargeV3TurboInt8 => "whisper-large-v3-turbo-int8",
             ModelId::CampPlusSpeakerId => "campplus-speaker-id",
             ModelId::PyannoteSegmentation3Int8 => "pyannote-segmentation-3-int8",
+            ModelId::LocalLlmFast => "local-llm-qwen3.5-0.8b",
+            ModelId::LocalLlmBalanced => "local-llm-qwen3.5-2b",
+            ModelId::LocalLlmDeep => "local-llm-gemma-4-e2b",
         };
         self.root_dir.join(folder)
     }
@@ -204,6 +207,27 @@ impl FileModelManager {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tier);
         self.touch(id);
+    }
+
+    pub fn mark_unloaded(&self, id: ModelId) {
+        self.loaded_tiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
+    /// Root folder that holds every downloaded model (`app_local_data_dir()/models`).
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Path of the first artifact of `id` when it is fully downloaded.
+    pub fn installed_primary_file(&self, id: ModelId) -> Option<PathBuf> {
+        let spec = Self::spec_for(id)?;
+        let art = spec.artifacts.first()?;
+        let path = self.model_dir(id).join(art.filename);
+        let meta = std::fs::metadata(&path).ok()?;
+        (meta.len() == art.size_bytes).then_some(path)
     }
 
     pub fn touch(&self, id: ModelId) {
@@ -434,11 +458,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn lists_all_six_verified_models_and_checks_sha256() {
+    async fn lists_all_verified_models_and_checks_sha256() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mgr = FileModelManager::new(dir.path().to_path_buf());
         let list = mgr.list_all().await;
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), ModelId::ALL.len());
+        assert!(
+            mgr.installed_primary_file(ModelId::LocalLlmBalanced)
+                .is_none()
+        );
         assert!(list.iter().all(|m| !m.installed && m.total_bytes > 0));
 
         let sample = dir.path().join("sample.bin");

@@ -71,7 +71,7 @@ impl Win32Hook {
         if self.handle.is_some() {
             return Ok(());
         }
-        if options.suppress_caps_lock_toggle {
+        if options.suppress_caps_lock_toggle && options.trigger == crate::TriggerKey::CapsLock {
             ensure_caps_lock_off();
         }
         let callback: Arc<dyn Fn(HookEvent) + Send + Sync> = Arc::from(on_event);
@@ -332,25 +332,28 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let Some(rt) = slot.as_mut() else {
             return (false, false);
         };
-        if is_win_or_alt(vk) {
+        let trigger_vk = rt.options.trigger.virtual_key();
+        let is_trigger = vk == trigger_vk && rt.options.suppress_caps_lock_toggle;
+        if !is_trigger && is_win_or_alt(vk) {
             rt.alt_or_win_held = down;
             if !down {
                 rt.mask_sent = false;
             }
             return (false, false);
         }
-        if matches!(vk, x if x == VK_RCONTROL.0 || x == VK_LCONTROL.0) {
+        if !is_trigger && matches!(vk, x if x == VK_RCONTROL.0 || x == VK_LCONTROL.0) {
             return (false, false);
         }
         if vk == VK_ESCAPE.0 && down {
             (rt.on_event)(HookEvent::EscapePressed);
             return (false, false);
         }
-        if vk != VK_CAPITAL.0 || !rt.options.suppress_caps_lock_toggle {
+        if !is_trigger {
             return (false, false);
         }
         if down {
-            if rt.options.allow_shift_caps_lock_passthrough
+            if trigger_vk == VK_CAPITAL.0
+                && rt.options.allow_shift_caps_lock_passthrough
                 && is_shift_held()
                 && !rt.caps_swallowed_down
             {

@@ -1,16 +1,29 @@
-//! Moustache v2 Tauri host — Rust owns all canonical settings, SQLite state,
-//! native HUD pill lifecycle, end-to-end dictation orchestrator, and typed IPC.
+//! Moustache v2 Tauri host: Rust owns all canonical settings, SQLite state,
+//! native HUD pill lifecycle, end-to-end dictation orchestrator, the Built-In
+//! Local AI runtime, the update manager and typed IPC.
+//!
+//! Storage layout (never inside the install folder, so NSIS upgrades and
+//! updater installs leave it untouched):
+//! - `app_local_data_dir()/models/` downloaded voice + local AI models
+//! - `app_local_data_dir()/data/moustache.db` SQLite database
 
 pub mod ipc;
 pub mod orchestrator;
+pub mod system;
+pub mod updater;
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use core_audio::OnDemandAudioEngine;
 use core_context::ContextDatabase;
 use core_platform::os::{HostBackend, create_host_backend};
 use core_platform::{HudState, NativeHud, WaveformMeter};
-use core_voice::{FileModelManager, LocalParakeetStt, LocalWhisperTurboStt};
+use core_voice::{
+    FileModelManager, LocalLlmEngine, LocalParakeetStt, LocalWhisperTurboStt,
+    migrate_legacy_llm_json, purge_legacy_anthropic_key,
+};
 use tauri::Manager;
 
 pub struct AppRuntime {
@@ -19,30 +32,99 @@ pub struct AppRuntime {
     pub models: Arc<FileModelManager>,
     pub parakeet: LocalParakeetStt,
     pub whisper_turbo: LocalWhisperTurboStt,
+    pub local_llm: Arc<LocalLlmEngine>,
     pub platform: HostBackend,
     pub hook_guard: Mutex<HostBackend>,
     pub meter: Arc<WaveformMeter>,
     pub settings: Mutex<ipc::AppSettings>,
     pub hud_state: Mutex<HudState>,
+    pub data_root: PathBuf,
+}
+
+/// Paths derived from `app_local_data_dir()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageLayout {
+    pub root: PathBuf,
+    pub models: PathBuf,
+    pub db: PathBuf,
+}
+
+impl StorageLayout {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            models: root.join("models"),
+            db: root.join("data").join("moustache.db"),
+            root,
+        }
+    }
+}
+
+/// Moves models and the database from the v2.0 alpha location
+/// (`%LOCALAPPDATA%\moustache\Moustache\data`) into the new layout once, so
+/// existing users never download models again.
+pub fn migrate_legacy_storage(legacy_dir: &Path, layout: &StorageLayout) {
+    if !legacy_dir.is_dir() || legacy_dir == layout.root {
+        return;
+    }
+    let legacy_models = legacy_dir.join("models");
+    if legacy_models.is_dir() && !layout.models.exists() {
+        if let Some(parent) = layout.models.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(err) = std::fs::rename(&legacy_models, &layout.models) {
+            tracing::warn!("could not move legacy models folder: {err}");
+        }
+    }
+    let legacy_db = legacy_dir.join("moustache.sqlite");
+    if legacy_db.is_file() && !layout.db.exists() {
+        if let Some(parent) = layout.db.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(&legacy_db, &layout.db).is_ok() {
+            for suffix in ["-wal", "-shm"] {
+                let from = legacy_dir.join(format!("moustache.sqlite{suffix}"));
+                let to = PathBuf::from(format!("{}{suffix}", layout.db.display()));
+                if from.is_file() {
+                    let _ = std::fs::rename(from, to);
+                }
+            }
+        }
+    }
+}
+
+fn legacy_data_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("com", "moustache", "Moustache")
+        .map(|dirs| dirs.data_local_dir().to_path_buf())
+}
+
+/// Parses stored settings JSON, upgrading legacy shapes first.
+pub fn parse_settings_json(json: &str) -> Option<ipc::AppSettings> {
+    let mut value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if let Some(llm) = value.get_mut("llm") {
+        migrate_legacy_llm_json(llm);
+    }
+    serde_json::from_value(value).ok()
 }
 
 impl AppRuntime {
-    pub fn open_default() -> Result<Self, String> {
-        let base_dir = directories::ProjectDirs::from("com", "moustache", "Moustache")
-            .map(|dirs| dirs.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let db =
-            ContextDatabase::open(&base_dir.join("moustache.sqlite")).map_err(|e| e.to_string())?;
+    pub fn open(layout: &StorageLayout) -> Result<Self, String> {
+        let db = ContextDatabase::open(&layout.db).map_err(|e| e.to_string())?;
         let settings = db
             .load_settings_json("app")
             .ok()
             .flatten()
-            .and_then(|json| serde_json::from_str::<ipc::AppSettings>(&json).ok())
+            .and_then(|json| parse_settings_json(&json))
             .unwrap_or_default();
+        // Persist the upgraded shape right away and drop the old Anthropic key slot.
+        if let Ok(json) = serde_json::to_string(&settings) {
+            let _ = db.save_settings_json("app", &json);
+        }
+        purge_legacy_anthropic_key();
 
-        let models = Arc::new(FileModelManager::new(base_dir.join("models")));
+        let models = Arc::new(FileModelManager::new(layout.models.clone()));
         let parakeet = LocalParakeetStt::new(Arc::clone(&models));
         let whisper_turbo = LocalWhisperTurboStt::new(Arc::clone(&models));
+        let local_llm = Arc::new(LocalLlmEngine::new(Arc::clone(&models)));
 
         let platform = create_host_backend();
         let _ = platform.set_position(settings.hud);
@@ -53,11 +135,13 @@ impl AppRuntime {
             models,
             parakeet,
             whisper_turbo,
+            local_llm,
             platform,
             hook_guard: Mutex::new(create_host_backend()),
             meter: WaveformMeter::new(),
             settings: Mutex::new(settings),
             hud_state: Mutex::new(HudState::Idle),
+            data_root: layout.root.clone(),
         })
     }
 }
@@ -69,31 +153,104 @@ pub fn run() {
     #[cfg(debug_assertions)]
     ipc::export_bindings(&builder);
 
-    let runtime =
-        Arc::new(AppRuntime::open_default().expect("failed to initialize Moustache runtime"));
-    let orchestrator = orchestrator::Orchestrator::new(Arc::clone(&runtime));
-
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
-        .manage(runtime)
-        .manage(Arc::clone(&orchestrator))
+        .manage(updater::PendingUpdate::default())
+        .manage(Arc::new(ipc::MicTest::default()))
         .invoke_handler(builder.invoke_handler())
+        .on_window_event(|window, event| {
+            // Closing the window keeps Moustache running in the tray so the
+            // dictation key keeps working. "Quit Moustache" in the tray exits.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(move |app| {
+            let root = app.path().app_local_data_dir()?;
+            let layout = StorageLayout::new(root);
+            if let Some(legacy) = legacy_data_dir() {
+                migrate_legacy_storage(&legacy, &layout);
+            }
+            let runtime = Arc::new(AppRuntime::open(&layout)?);
+            let orchestrator = orchestrator::Orchestrator::new(Arc::clone(&runtime));
+            app.manage(Arc::clone(&runtime));
+            app.manage(Arc::clone(&orchestrator));
+
             if has_configured_updater_pubkey(app.config()) {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
+                updater::spawn_background_checks(app.handle().clone(), Arc::clone(&runtime));
             }
             builder.mount_events(app);
             orchestrator.bind_app(app.handle().clone());
+            build_tray(app)?;
+
+            // Unload the local AI model after the idle TTL so baseline RAM stays low.
+            let reaper = Arc::clone(&runtime.local_llm);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    reaper.evict_if_idle().await;
+                }
+            });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error running Moustache");
+        .build(tauri::generate_context!())
+        .expect("error building Moustache");
+
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event
+            && let Some(runtime) = handle.try_state::<Arc<AppRuntime>>()
+        {
+            runtime.local_llm.shutdown_blocking();
+        }
+    });
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let open = MenuItem::with_id(app, "open", "Open Moustache", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Moustache", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &separator, &quit])?;
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+    TrayIconBuilder::with_id("moustache-tray")
+        .icon(icon)
+        .tooltip("Moustache")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
 }
 
 fn has_configured_updater_pubkey(config: &tauri::Config) -> bool {
@@ -113,4 +270,60 @@ fn has_configured_updater_pubkey(config: &tauri::Config) -> bool {
         && !trimmed.contains("YOUR_")
         && !trimmed.starts_with("REPLACE")
         && !trimmed.chars().any(char::is_whitespace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_lives_under_app_local_data_dir() {
+        let layout = StorageLayout::new(PathBuf::from("/x/com.moustache.desktop"));
+        assert_eq!(
+            layout.models,
+            PathBuf::from("/x/com.moustache.desktop/models")
+        );
+        assert_eq!(
+            layout.db,
+            PathBuf::from("/x/com.moustache.desktop/data/moustache.db")
+        );
+    }
+
+    #[test]
+    fn legacy_models_and_db_move_once_without_overwriting() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let legacy = tmp.path().join("legacy");
+        std::fs::create_dir_all(legacy.join("models").join("silero-vad-v6")).expect("mkdir");
+        std::fs::write(legacy.join("models/silero-vad-v6/silero_vad.onnx"), b"m").expect("w");
+        std::fs::write(legacy.join("moustache.sqlite"), b"db").expect("w");
+        std::fs::write(legacy.join("moustache.sqlite-wal"), b"wal").expect("w");
+
+        let layout = StorageLayout::new(tmp.path().join("com.moustache.desktop"));
+        migrate_legacy_storage(&legacy, &layout);
+        assert!(
+            layout
+                .models
+                .join("silero-vad-v6/silero_vad.onnx")
+                .is_file()
+        );
+        assert_eq!(std::fs::read(&layout.db).expect("db"), b"db");
+        assert!(layout.root.join("data/moustache.db-wal").is_file());
+
+        // A second run with new legacy files never overwrites the migrated data.
+        std::fs::write(legacy.join("moustache.sqlite"), b"other").expect("w");
+        migrate_legacy_storage(&legacy, &layout);
+        assert_eq!(std::fs::read(&layout.db).expect("db"), b"db");
+    }
+
+    #[test]
+    fn legacy_anthropic_settings_still_load() {
+        let json = r#"{"gestures":{"holdThresholdMs":250,"doubleTapWindowMs":300,"singleTapPolicy":"ignore"},
+            "llm":{"useAnthropicForAll":true,"preset":"anthropic","model":"claude-sonnet-4-5","baseUrl":null},
+            "selectedInputDevice":"Mic 1"}"#;
+        let settings = parse_settings_json(json).expect("legacy settings parse");
+        assert_eq!(settings.selected_input_device.as_deref(), Some("Mic 1"));
+        assert_eq!(settings.llm.preset, core_voice::LlmPreset::Local);
+        assert!(!settings.onboarding_completed);
+        assert!(settings.auto_update_check);
+    }
 }

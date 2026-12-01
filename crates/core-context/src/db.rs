@@ -28,6 +28,20 @@ pub struct HistoryItem {
     pub llm_provider: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryStats {
+    #[specta(type = f64)]
+    pub words_today: u64,
+    #[specta(type = f64)]
+    pub words_total: u64,
+    #[specta(type = f64)]
+    pub dictations_total: u64,
+    /// Estimated typing time saved, in seconds (40 wpm typing baseline).
+    #[specta(type = f64)]
+    pub seconds_saved: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryInsert {
     pub mode: String,
@@ -76,8 +90,12 @@ pub enum ContextError {
     Json(#[from] serde_json::Error),
 }
 
-static MIGRATIONS: LazyLock<Migrations<'static>> =
-    LazyLock::new(|| Migrations::new(vec![M::up(include_str!("../migrations/001_init.sql"))]));
+static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
+    Migrations::new(vec![
+        M::up(include_str!("../migrations/001_init.sql")),
+        M::up(include_str!("../migrations/002_polish_presets.sql")),
+    ])
+});
 
 pub struct ContextDatabase {
     conn: Mutex<Connection>,
@@ -98,9 +116,11 @@ impl ContextDatabase {
     }
 
     fn init_connection(mut conn: Connection) -> Result<Self, ContextError> {
-        conn.pragma_update(None, "foreign_keys", "ON")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        // Table rebuilds in migrations must not cascade through foreign keys.
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
         MIGRATIONS.to_latest(&mut conn)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -151,12 +171,7 @@ impl ContextDatabase {
                     _ => MatchKind::AppName,
                 };
                 let preset_str: Option<String> = row.get(6)?;
-                let llm_preset_override = preset_str.and_then(|s| match s.as_str() {
-                    "anthropic" => Some(LlmPreset::Anthropic),
-                    "openrouter" => Some(LlmPreset::OpenRouter),
-                    "ollama" => Some(LlmPreset::Ollama),
-                    _ => None,
-                });
+                let llm_preset_override = preset_str.and_then(|s| LlmPreset::from_db_str(&s));
                 let vocab_raw: String = row.get(8)?;
                 let vocabulary_boost: Vec<String> =
                     serde_json::from_str(&vocab_raw).unwrap_or_default();
@@ -185,11 +200,7 @@ impl ContextDatabase {
             MatchKind::BundleOrExe => "bundle_or_exe",
             MatchKind::AppName => "app_name",
         };
-        let preset_str = rule.llm_preset_override.map(|p| match p {
-            LlmPreset::Anthropic => "anthropic",
-            LlmPreset::OpenRouter => "openrouter",
-            LlmPreset::Ollama => "ollama",
-        });
+        let preset_str = rule.llm_preset_override.map(LlmPreset::as_db_str);
         let vocab_json = serde_json::to_string(&rule.vocabulary_boost)?;
         self.conn().execute(
             "INSERT INTO app_rules (
@@ -488,6 +499,42 @@ impl ContextDatabase {
         Ok(inserted)
     }
 
+    pub fn delete_history(&self, id: i64) -> Result<(), ContextError> {
+        self.conn()
+            .execute("DELETE FROM history WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Aggregates Home screen statistics. `day_start_unix` is local midnight.
+    pub fn history_stats(&self, day_start_unix: i64) -> Result<HistoryStats, ContextError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT created_at, final_text, audio_ms FROM history")?;
+        let mut stats = HistoryStats::default();
+        let mut audio_ms_total: i64 = 0;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (created_at, text, audio_ms) = row?;
+            let words = count_words(&text);
+            stats.words_total += words;
+            stats.dictations_total += 1;
+            if created_at >= day_start_unix {
+                stats.words_today += words;
+            }
+            audio_ms_total = audio_ms_total.saturating_add(audio_ms.max(0));
+        }
+        // Average typing speed of 40 words per minute versus the time spent speaking.
+        let typing_seconds = stats.words_total as f64 * 60.0 / 40.0;
+        let speaking_seconds = audio_ms_total as f64 / 1000.0;
+        stats.seconds_saved = (typing_seconds - speaking_seconds).max(0.0).round() as u64;
+        Ok(stats)
+    }
+
     pub fn search_history(
         &self,
         query: &str,
@@ -515,10 +562,39 @@ impl ContextDatabase {
              LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![trimmed, limit], row_to_history)?
+            .query_map(params![fts_query(trimmed), limit], row_to_history)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+}
+
+/// Turns free text into a safe FTS5 prefix query (`"word"* AND "other"*`).
+fn fts_query(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|w| w.replace('"', ""))
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{w}\"*"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// Counts words the way people read them: whitespace words for alphabetic
+/// scripts, one word per CJK character.
+pub fn count_words(text: &str) -> u64 {
+    let mut words = 0u64;
+    for token in text.split_whitespace() {
+        let cjk = token.chars().filter(|c| is_cjk_char(*c)).count() as u64;
+        let has_other = token
+            .chars()
+            .any(|c| c.is_alphanumeric() && !is_cjk_char(c));
+        words += cjk + u64::from(has_other);
+    }
+    words
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
 }
 
 fn row_to_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
@@ -566,7 +642,7 @@ mod tests {
             final_text: "Deploy Kubernetes".into(),
             language: Some("en".into()),
             stt_provider: "parakeet-tdt-v3".into(),
-            llm_provider: Some("anthropic".into()),
+            llm_provider: Some("local".into()),
             audio_ms: 1400,
             stt_ms: 95,
             llm_ms: 210,
@@ -576,6 +652,63 @@ mod tests {
         let items = db.search_history("Kubernetes", 10).expect("search_history");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].final_text, "Deploy Kubernetes");
+        // Punctuation and partial words never break the FTS5 query.
+        assert_eq!(db.search_history("kube\"rn", 10).expect("prefix").len(), 1);
+        assert!(db.search_history("a-b (c)", 10).is_ok());
+
+        let stats = db.history_stats(0).expect("stats");
+        assert_eq!(stats.words_total, 2);
+        assert_eq!(stats.words_today, 2);
+        assert_eq!(stats.dictations_total, 1);
+        assert_eq!(stats.seconds_saved, 2);
+        db.delete_history(items[0].id).expect("delete");
+        assert!(db.search_history("", 10).expect("list").is_empty());
+        assert!(db.search_history("Kubernetes", 10).expect("fts").is_empty());
+    }
+
+    #[test]
+    fn counts_words_across_scripts() {
+        assert_eq!(count_words("Hello, world!"), 2);
+        assert_eq!(count_words("我们明天开会"), 6);
+        assert_eq!(count_words("Olá, tudo bem? Ja hoor."), 5);
+        assert_eq!(count_words("  - "), 0);
+    }
+
+    #[test]
+    fn migration_002_drops_anthropic_rules_and_keeps_history_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let mut conn = Connection::open(&path).expect("open legacy");
+            Migrations::new(vec![M::up(include_str!("../migrations/001_init.sql"))])
+                .to_latest(&mut conn)
+                .expect("v1 schema");
+            conn.execute_batch(
+                "INSERT INTO app_rules (id, match_kind, pattern, llm_preset_override, llm_model_override, created_at, updated_at)
+                 VALUES ('r1', 'app_name', 'Slack', 'anthropic', 'claude-x', 0, 0),
+                        ('r2', 'app_name', 'Outlook', 'ollama', 'qwen3:4b', 0, 0);
+                 INSERT INTO history (created_at, mode, applied_rule_id, raw_text, final_text, stt_provider)
+                 VALUES (0, 'push_to_talk', 'r1', 'a', 'a', 'parakeet');",
+            )
+            .expect("seed legacy rows");
+        }
+        let db = ContextDatabase::open(&path).expect("migrate");
+        let rules = db.list_app_rules().expect("rules");
+        let slack = rules.iter().find(|r| r.id == "r1").expect("r1");
+        assert_eq!(slack.llm_preset_override, None);
+        assert_eq!(slack.llm_model_override, None);
+        let outlook = rules.iter().find(|r| r.id == "r2").expect("r2");
+        assert_eq!(outlook.llm_preset_override, Some(LlmPreset::Ollama));
+        let linked: Option<String> = db
+            .conn()
+            .query_row("SELECT applied_rule_id FROM history", [], |r| r.get(0))
+            .expect("history row");
+        assert_eq!(linked.as_deref(), Some("r1"));
+        let fk: i64 = db
+            .conn()
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .expect("fk");
+        assert_eq!(fk, 1);
     }
 
     #[test]
@@ -588,7 +721,7 @@ mod tests {
             tone: "casual".into(),
             cleanup_level: "balanced".into(),
             custom_prompt: String::new(),
-            llm_preset_override: Some(LlmPreset::Anthropic),
+            llm_preset_override: Some(LlmPreset::Local),
             llm_model_override: None,
             vocabulary_boost: vec!["Moustache".into()],
             auto_enter: false,

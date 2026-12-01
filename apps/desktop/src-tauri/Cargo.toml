@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Moustache local-first voice dictation with native HUD pill"
+description = "Moustache: private voice typing for Windows with built-in local AI polish"
 authors = ["Moustache Contributors"]
 
 [build-dependencies]
@@ -14,6 +14,7 @@ tauri-build = { workspace = true }
 workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 core-audio = { workspace = true }
 core-context = { workspace = true }
 core-platform = { workspace = true }
@@ -30,3 +31,6 @@ tauri-specta = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

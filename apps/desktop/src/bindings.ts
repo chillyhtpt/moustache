@@ -18,7 +18,23 @@ export const commands = {
 	getHudState: (options?: InvokeOptions) => __TAURI_INVOKE<HudState>("get_hud_state", undefined, options),
 	setProviderApiKey: (preset: LlmPreset, secret: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_provider_api_key", { preset, secret }, options),
 	hasProviderApiKey: (preset: LlmPreset, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("has_provider_api_key", { preset }, options),
-	testLlmProvider: (preset: LlmPreset, model: string, baseUrl: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("test_llm_provider", { preset, model, baseUrl }, options),
+	/**
+	 *  Runs one real cleanup with the chosen AI Polish option (Settings "Test" button
+	 *  and the Style screen live preview).
+	 */
+	testAiPolish: (llm: LlmConfig_Deserialize, style: PolishStyle, text: string, options?: InvokeOptions) => __TAURI_INVOKE<PolishTestResult>("test_ai_polish", { llm, style, text }, options),
+	listOllamaModels: (baseUrl: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("list_ollama_models", { baseUrl }, options),
+	listOpenrouterModels: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("list_openrouter_models", undefined, options),
+	deleteHistoryItem: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_history_item", { id }, options),
+	getHomeStats: (options?: InvokeOptions) => __TAURI_INVOKE<HistoryStats>("get_home_stats", undefined, options),
+	startMicTest: (deviceId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("start_mic_test", { deviceId }, options),
+	stopMicTest: (options?: InvokeOptions) => __TAURI_INVOKE<null>("stop_mic_test", undefined, options),
+	getAppInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo>("get_app_info", undefined, options),
+	openDataFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_folder", undefined, options),
+	clearDownloadedModels: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_downloaded_models", undefined, options),
+	uninstallMoustache: (options?: InvokeOptions) => __TAURI_INVOKE<null>("uninstall_moustache", undefined, options),
+	checkForUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateInfo_Serialize | null>("check_for_update", undefined, options),
+	installUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<null>("install_update", undefined, options),
 	listAppRules: (options?: InvokeOptions) => __TAURI_INVOKE<AppRule_Serialize[]>("list_app_rules", undefined, options),
 	upsertAppRule: (rule: AppRule_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AppRule_Serialize[]>("upsert_app_rule", { rule }, options),
 	deleteAppRule: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<AppRule_Serialize[]>("delete_app_rule", { id }, options),
@@ -38,12 +54,25 @@ export const commands = {
 export const events = {
 	downloadProgressEvent: makeEvent<DownloadProgressEvent, DownloadProgressEvent>("download-progress-event"),
 	hudStateChangedEvent: makeEvent<HudStateChangedEvent, HudStateChangedEvent>("hud-state-changed-event"),
+	micLevelEvent: makeEvent<MicLevelEvent, MicLevelEvent>("mic-level-event"),
 	runtimeDiagnosticEvent: makeEvent<RuntimeDiagnosticEvent, RuntimeDiagnosticEvent>("runtime-diagnostic-event"),
 	settingsUpdatedEvent: makeEvent<SettingsUpdatedEvent_Serialize, SettingsUpdatedEvent_Deserialize>("settings-updated-event"),
 	transcriptCompletedEvent: makeEvent<TranscriptCompletedEvent_Serialize, TranscriptCompletedEvent_Deserialize>("transcript-completed-event"),
+	updateAvailableEvent: makeEvent<UpdateAvailableEvent_Serialize, UpdateAvailableEvent_Deserialize>("update-available-event"),
+	updateProgressEvent: makeEvent<UpdateProgressEvent_Serialize, UpdateProgressEvent_Deserialize>("update-progress-event"),
 };
 
 /* Types */
+export type AppInfo = {
+	version: string,
+	dataDir: string,
+	modelsDir: string,
+	localAiRuntimeBundled: boolean,
+	localAiLoaded: boolean,
+	uninstallAvailable: boolean,
+	isWindows: boolean,
+};
+
 export type AppRule = AppRule_Serialize | AppRule_Deserialize;
 
 export type AppRule_Deserialize = {
@@ -79,13 +108,21 @@ export type AppRule_Serialize = {
 export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize;
 
 export type AppSettings_Deserialize = {
-	gestures: GestureConfig,
-	paste: PasteConfig,
-	llm: LlmConfig_Deserialize,
-	hud: HudPosition,
+	gestures?: GestureConfig,
+	paste?: PasteConfig,
+	llm?: LlmConfig_Deserialize,
+	hud?: HudPosition,
 	selectedInputDevice?: string | null,
 	languageHint?: string | null,
 	cloudStt?: CloudSttPreset | null,
+	/**  Key that starts dictation. Caps Lock by default. */
+	triggerKey?: TriggerKey,
+	/**  Default AI Polish style per app category (Style screen). */
+	styles?: StyleProfile_Deserialize,
+	/**  `false` until the first-run Setup Wizard finishes. */
+	onboardingCompleted?: boolean,
+	/**  Check GitHub Releases for updates at startup and every 12 hours. */
+	autoUpdateCheck?: boolean,
 };
 
 export type AppSettings_Serialize = {
@@ -96,6 +133,14 @@ export type AppSettings_Serialize = {
 	selectedInputDevice: string | null,
 	languageHint: string | null,
 	cloudStt: CloudSttPreset | null,
+	/**  Key that starts dictation. Caps Lock by default. */
+	triggerKey: TriggerKey,
+	/**  Default AI Polish style per app category (Style screen). */
+	styles: StyleProfile_Serialize,
+	/**  `false` until the first-run Setup Wizard finishes. */
+	onboardingCompleted: boolean,
+	/**  Check GitHub Releases for updates at startup and every 12 hours. */
+	autoUpdateCheck: boolean,
 };
 
 export type AudioDeviceInfo = {
@@ -169,6 +214,14 @@ export type HistoryItem_Serialize = {
 	llmProvider: string | null,
 };
 
+export type HistoryStats = {
+	wordsToday: number | null,
+	wordsTotal: number | null,
+	dictationsTotal: number | null,
+	/**  Estimated typing time saved, in seconds (40 wpm typing baseline). */
+	secondsSaved: number | null,
+};
+
 export type HostOs = "windows" | "macOs" | "linux";
 
 export type HudEdge = "bottom" | "left" | "right";
@@ -195,32 +248,55 @@ export type LearnedCandidate = {
 export type LlmConfig = LlmConfig_Serialize | LlmConfig_Deserialize;
 
 export type LlmConfig_Deserialize = {
-	/**
-	 *  Global one-switch mode: a single Anthropic API key & model drives every
-	 *  `LlmTask` unless an `AppRule` explicitly overrides preset/model.
-	 */
-	useAnthropicForAll: boolean,
-	preset: LlmPreset,
-	model: string,
-	baseUrl?: string | null,
+	preset?: LlmPreset,
+	localTier?: LocalLlmTier,
+	/**  OpenRouter model slug, for example one picked from the live model list. */
+	openrouterModel?: string,
+	/**  Installed Ollama model tag. */
+	ollamaModel?: string,
+	/**  Ollama base URL. `None` means `http://127.0.0.1:11434`. */
+	ollamaBaseUrl?: string | null,
 };
 
 export type LlmConfig_Serialize = {
-	/**
-	 *  Global one-switch mode: a single Anthropic API key & model drives every
-	 *  `LlmTask` unless an `AppRule` explicitly overrides preset/model.
-	 */
-	useAnthropicForAll: boolean,
 	preset: LlmPreset,
-	model: string,
-	baseUrl: string | null,
+	localTier: LocalLlmTier,
+	/**  OpenRouter model slug, for example one picked from the live model list. */
+	openrouterModel: string,
+	/**  Installed Ollama model tag. */
+	ollamaModel: string,
+	/**  Ollama base URL. `None` means `http://127.0.0.1:11434`. */
+	ollamaBaseUrl: string | null,
 };
 
-export type LlmPreset = "anthropic" | "open_router" | "ollama";
+/**  Which engine rewrites dictated text. */
+export type LlmPreset = 
+/**  Voice only: paste the transcript without any AI rewrite. */
+"off" | 
+/**  Built-in local AI through the bundled `llama.cpp` runtime. */
+"local" | "open_router" | "ollama";
+
+/**  Size / quality tier of the Built-In Local AI pack. */
+export type LocalLlmTier = 
+/**  Qwen3.5-0.8B (~533 MB). */
+"fast" | 
+/**  Qwen3.5-2B (~1.28 GB). Recommended default. */
+"balanced" | 
+/**  Gemma 4 E2B-it QAT (~3.35 GB). */
+"deep";
 
 export type MatchKind = "domain" | "bundle_or_exe" | "app_name";
 
-export type ModelId = "silero-vad-v6" | "smart-turn-v3-2" | "parakeet-tdt-v3-int8" | "whisper-large-v3-turbo-int8" | "camp-plus-speaker-id" | "pyannote-segmentation3-int8";
+/**  Live microphone level (0.0..=1.0) for the Microphone page and Setup Wizard. */
+export type MicLevelEvent = number | null;
+
+export type ModelId = "silero-vad-v6" | "smart-turn-v3-2" | "parakeet-tdt-v3-int8" | "whisper-large-v3-turbo-int8" | "camp-plus-speaker-id" | "pyannote-segmentation3-int8" | 
+/**  "Fast Local AI": Qwen3.5-0.8B Q4_K_M (unsloth GGUF). */
+"local-llm-fast" | 
+/**  "Balanced Local AI" (default): Qwen3.5-2B Q4_K_M (unsloth GGUF). */
+"local-llm-balanced" | 
+/**  "Deep Local AI": Gemma 4 E2B-it QAT Q4_0 (official Google GGUF). */
+"local-llm-deep";
 
 export type ModelStatus = {
 	id: ModelId,
@@ -248,6 +324,15 @@ export type PermissionOverview = {
 	microphone: PermissionGrant,
 	accessibility: PermissionGrant,
 	inputMonitoring: PermissionGrant,
+};
+
+/**  Writing style applied by AI Polish. */
+export type PolishStyle = "natural" | "formal" | "casual" | "concise";
+
+export type PolishTestResult = {
+	output: string,
+	latencyMs: number | null,
+	provider: string,
 };
 
 export type ResidencyTier = 
@@ -288,11 +373,71 @@ export type SnippetEntry = {
 	expansion: string,
 };
 
+/**  Style chosen per category on the Style screen. */
+export type StyleProfile = StyleProfile_Serialize | StyleProfile_Deserialize;
+
+/**  Style chosen per category on the Style screen. */
+export type StyleProfile_Deserialize = {
+	workChat?: PolishStyle,
+	email?: PolishStyle,
+	notesDocs?: PolishStyle,
+	code?: PolishStyle,
+	other?: PolishStyle,
+};
+
+/**  Style chosen per category on the Style screen. */
+export type StyleProfile_Serialize = {
+	workChat: PolishStyle,
+	email: PolishStyle,
+	notesDocs: PolishStyle,
+	code: PolishStyle,
+	other: PolishStyle,
+};
+
 export type TranscriptCompletedEvent = TranscriptCompletedEvent_Serialize | TranscriptCompletedEvent_Deserialize;
 
 export type TranscriptCompletedEvent_Deserialize = HistoryItem_Deserialize;
 
 export type TranscriptCompletedEvent_Serialize = HistoryItem_Serialize;
+
+/**  Key that drives dictation (hold = push-to-talk, double-tap = hands-free). */
+export type TriggerKey = "caps_lock" | "right_ctrl" | "scroll_lock" | "insert";
+
+export type UpdateAvailableEvent = UpdateAvailableEvent_Serialize | UpdateAvailableEvent_Deserialize;
+
+export type UpdateAvailableEvent_Deserialize = UpdateInfo_Deserialize;
+
+export type UpdateAvailableEvent_Serialize = UpdateInfo_Serialize;
+
+export type UpdateInfo = UpdateInfo_Serialize | UpdateInfo_Deserialize;
+
+export type UpdateInfo_Deserialize = {
+	version: string,
+	currentVersion: string,
+	notes?: string | null,
+	date?: string | null,
+};
+
+export type UpdateInfo_Serialize = {
+	version: string,
+	currentVersion: string,
+	notes: string | null,
+	date: string | null,
+};
+
+export type UpdateProgressEvent = UpdateProgressEvent_Serialize | UpdateProgressEvent_Deserialize;
+
+export type UpdateProgressEvent_Deserialize = {
+	downloadedBytes: number | null,
+	totalBytes?: number | null,
+	finished: boolean,
+};
+
+export type UpdateProgressEvent_Serialize = {
+	downloadedBytes: number | null,
+	totalBytes: number | null,
+	finished: boolean,
+};
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

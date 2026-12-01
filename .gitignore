@@ -20,3 +20,6 @@ apps/desktop/src-tauri/resources/bin/*.dll
 *.sig
 *.tsbuildinfo
 .DS_Store
+apps/desktop/src-tauri/resources/bin/*.exe
+apps/desktop/src-tauri/resources/bin/*.txt
+release-assets/

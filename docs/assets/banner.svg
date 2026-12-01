@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Moustache: private voice typing for Windows">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1D1A17"/>
+      <stop offset="1" stop-color="#141210"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.22" cy="0.35" r="0.6">
+      <stop offset="0" stop-color="#E08B3C" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#E08B3C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F0A257"/>
+      <stop offset="1" stop-color="#D97A2B"/>
+    </linearGradient>
+    <path id="half" d="M512 452 C566 404 650 402 712 446 C764 483 800 530 846 524 C884 519 900 486 888 452 C934 478 944 548 900 596 C842 658 728 664 634 616 C584 590 548 574 512 600 Z"/>
+  </defs>
+  <rect width="1280" height="400" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="400" rx="24" fill="url(#glow)"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="398.5" rx="23.25" fill="none" stroke="#2D2823" stroke-width="1.5"/>
+  <g transform="translate(96 88) scale(0.22)">
+    <rect x="32" y="32" width="960" height="960" rx="224" fill="#141210" stroke="#3A332C" stroke-width="6"/>
+    <g fill="url(#cu)" transform="translate(512 528) scale(0.86) translate(-512 -524)">
+      <use href="#half"/>
+      <use href="#half" transform="translate(1024 0) scale(-1 1)"/>
+    </g>
+  </g>
+  <text x="96" y="318" fill="#F5F1E8" font-family="Georgia, 'Times New Roman', serif" font-size="84" font-weight="700">Moustache</text>
+  <text x="560" y="150" fill="#F5F1E8" font-family="'Segoe UI', system-ui, sans-serif" font-size="34" font-weight="600">Hold Caps Lock. Talk. Done.</text>
+  <text x="560" y="196" fill="#A69E92" font-family="'Segoe UI', system-ui, sans-serif" font-size="22">Private voice typing for every Windows app,</text>
+  <text x="560" y="228" fill="#A69E92" font-family="'Segoe UI', system-ui, sans-serif" font-size="22">with built-in local AI polish. No account. No cloud.</text>
+  <g font-family="'Segoe UI', system-ui, sans-serif" font-size="17" font-weight="600">
+    <rect x="560" y="268" width="178" height="38" rx="19" fill="#E08B3C" fill-opacity="0.14" stroke="#E08B3C" stroke-opacity="0.4"/>
+    <text x="649" y="293" fill="#E08B3C" text-anchor="middle">100% on-device</text>
+    <rect x="752" y="268" width="190" height="38" rx="19" fill="#24201C" stroke="#3A332C"/>
+    <text x="847" y="293" fill="#F5F1E8" text-anchor="middle">25-99+ languages</text>
+    <rect x="956" y="268" width="210" height="38" rx="19" fill="#24201C" stroke="#3A332C"/>
+    <text x="1061" y="293" fill="#F5F1E8" text-anchor="middle">EN / NL / ZH / PT polish</text>
+  </g>
+</svg>

@@ -50,3 +50,52 @@
 | **B (On-Demand, TTL)** | 99+ Lang Fallback STT | **Whisper Large v3 Turbo INT8** (`csukuangfj/sherpa-onnx-whisper-turbo`) | `turbo-encoder.int8.onnx`<br>`turbo-decoder.int8.onnx`<br>`turbo-tokens.txt` | `674,716,297`<br>`361,080,764`<br>`816,730` | encoder: `b02dcdf54f348741e93fe732b67d933c8dcb6735655f710640143081db38878b`<br>decoder: `20accd02388482eb3a46bd615631adfdc85e1eb2c7db9ea3f02a40ffe6b81547`<br>tokens: `b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126` |
 | **C (Meeting-Only, TTL)** | Voiceprint Embeddings | **3D-Speaker CAM++** (`k2-fsa/sherpa-onnx`, `speaker-recongition-models`) | `3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx` | `29,596,979` | `98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5` |
 | **C (Meeting-Only, TTL)** | Diarization Segmentation | **Pyannote Segmentation 3.0 INT8** (`csukuangfj/sherpa-onnx-pyannote-segmentation-3-0`) | `model.int8.onnx` | `1,540,506` | `d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d` |
+
+---
+
+## 4. Built-In Local AI Polish (verified 2026-12-01)
+
+Sizes and SHA-256 values come from the Hugging Face tree API (`/api/models/<repo>/tree/main`, LFS `oid`). URLs pin the exact repository commit, so a moved `main` cannot change the bytes. The same values are in `crates/core-voice/src/manifest.rs`.
+
+| Pack | Model (upstream) | File | Pinned commit | Size (bytes) | SHA-256 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Fast | `unsloth/Qwen3.5-0.8B-GGUF` (Apache-2.0, `Qwen/Qwen3.5-0.8B`) | `Qwen3.5-0.8B-Q4_K_M.gguf` | `6ab461498e2023f6e3c1baea90a8f0fe38ab64d0` | `532,517,120` | `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517` |
+| Balanced (default) | `unsloth/Qwen3.5-2B-GGUF` (Apache-2.0, `Qwen/Qwen3.5-2B`) | `Qwen3.5-2B-Q4_K_M.gguf` | `f6d5376be1edb4d416d56da11e5397a961aca8ae` | `1,280,835,840` | `aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223` |
+| Deep | `google/gemma-4-E2B-it-qat-q4_0-gguf` (Apache-2.0) | `gemma-4-E2B_q4_0-it.gguf` | `675cff42a74c774d6cb76f76d8eacb49b48c9b93` | `3,349,516,256` | `fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634` |
+
+Download URLs:
+
+- `https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf`
+- `https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf`
+- `https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/resolve/675cff42a74c774d6cb76f76d8eacb49b48c9b93/gemma-4-E2B_q4_0-it.gguf`
+
+All three repositories reported `gated: false` and `license:apache-2.0` on 2026-12-01.
+
+### llama.cpp runtime
+
+| Item | Value |
+| :--- | :--- |
+| Release | `ggml-org/llama.cpp` tag **`b12900`** (published `2026-12-01T14:18:39Z`) |
+| Asset | `llama-b12900-bin-win-cpu-x64.zip` |
+| Size | `25,441,198` bytes |
+| SHA-256 | `a42bf47b04636cc41a7bde6f3c8da2ce42435d8d8f5403123dc172aaf64316cc` (GitHub asset digest, re-hashed locally) |
+| Bundled files | `llama-server.exe`, `llama-server-impl.dll`, `llama-common.dll`, `llama.dll`, `mtmd.dll`, `ggml*.dll` (CPU variants, no RPC), `libomp.dll` + licenses |
+| Fetch script | `scripts/windows/fetch-runtime.ps1` (verifies the SHA-256 before use) |
+
+Note: the repository's "latest" release (`v1.1.0`) has no Windows binaries attached. The `bNNNNN` build releases carry them, so Moustache pins a build tag.
+
+### Integration design (`crates/core-voice/src/local_llm.rs`)
+
+- **Process model:** a managed `llama-server` child, started lazily on first use (and prewarmed when the user starts speaking). Only the bundled binary in `resources/bin/` is used, never one from `PATH`.
+- **Network:** `--host 127.0.0.1` on a free ephemeral port picked per start. A random 256-bit token from the OS RNG is required on every request. The token goes to the child in `LLAMA_API_KEY`, not on the command line. `--offline`, `--no-webui`, `--no-slots` and `--no-mmproj` reduce the surface further.
+- **No orphan processes:** on Windows the child is assigned to a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When Moustache exits for any reason, including a crash or a forced kill, Windows closes the job handle and kills the child. The child is also killed explicitly on idle eviction, model removal, update install, uninstall and `RunEvent::Exit`. The NSIS hooks stop any `llama-server.exe` that runs from the install folder before files change.
+- **RAM hygiene:** registered in `FileModelManager` as `OnDemandTtl`. A background task unloads the model after 7 minutes idle, so baseline RAM returns to near zero.
+- **Thinking disabled:** `--reasoning off`, `--reasoning-budget 0`, `--chat-template-kwargs {"enable_thinking":false}` at start, and `chat_template_kwargs.enable_thinking=false` on every request. Any `<think>` block that still appears is stripped; an unterminated one makes Moustache paste the raw text.
+- **Guardrails:** temperature `0.1`, few-shot examples (an English question that is cleaned, not answered, and a Dutch self-correction), a strict system prompt (keep the speaker's language, never answer or add facts), and an output check that rejects answers (output much longer or much shorter than the input). Inference over 4 s falls back to the raw dictation.
+
+### Storage and upgrades
+
+- Models: `app_local_data_dir()/models/` = `%LOCALAPPDATA%\com.moustache.desktop\models\`
+- Database: `app_local_data_dir()/data/moustache.db` = `%LOCALAPPDATA%\com.moustache.desktop\data\moustache.db`
+- Installs go to `%LOCALAPPDATA%\Moustache` (Tauri NSIS default for `installMode: currentUser`). The uninstaller and upgrades delete only the files they installed.
+- v2.0 alphas kept data in `%LOCALAPPDATA%\moustache\Moustache\data\`, which is inside the install folder. v2.1 moves it once to `com.moustache.desktop` on first start, so models are never downloaded again.

@@ -1,7 +1,8 @@
 //! Verified upstream ONNX model manifest with pinned release tags, byte
 //! sizes, SHA-256 checksums, and 3 strict RAM residency tiers.
 //!
-//! Moonshine v2 is intentionally excluded.
+//! Moonshine v2 is intentionally excluded. Local LLM polish packs (GGUF) are
+//! pinned to exact Hugging Face commits so a moved `main` can never change bytes.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -15,6 +16,37 @@ pub enum ModelId {
     WhisperLargeV3TurboInt8,
     CampPlusSpeakerId,
     PyannoteSegmentation3Int8,
+    /// "Fast Local AI": Qwen3.5-0.8B Q4_K_M (unsloth GGUF).
+    #[serde(rename = "local-llm-fast")]
+    LocalLlmFast,
+    /// "Balanced Local AI" (default): Qwen3.5-2B Q4_K_M (unsloth GGUF).
+    #[serde(rename = "local-llm-balanced")]
+    LocalLlmBalanced,
+    /// "Deep Local AI": Gemma 4 E2B-it QAT Q4_0 (official Google GGUF).
+    #[serde(rename = "local-llm-deep")]
+    LocalLlmDeep,
+}
+
+impl ModelId {
+    /// Every downloadable model, in manifest order.
+    pub const ALL: [ModelId; 9] = [
+        ModelId::SileroVadV6,
+        ModelId::SmartTurnV3_2,
+        ModelId::ParakeetTdtV3Int8,
+        ModelId::WhisperLargeV3TurboInt8,
+        ModelId::CampPlusSpeakerId,
+        ModelId::PyannoteSegmentation3Int8,
+        ModelId::LocalLlmFast,
+        ModelId::LocalLlmBalanced,
+        ModelId::LocalLlmDeep,
+    ];
+
+    pub fn is_local_llm(self) -> bool {
+        matches!(
+            self,
+            ModelId::LocalLlmFast | ModelId::LocalLlmBalanced | ModelId::LocalLlmDeep
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -121,6 +153,27 @@ const PYANNOTE_SEG_ARTIFACTS: &[ModelArtifact] = &[ModelArtifact {
     sha256: "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d",
 }];
 
+const QWEN35_08B_ARTIFACTS: &[ModelArtifact] = &[ModelArtifact {
+    filename: "Qwen3.5-0.8B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
+    size_bytes: 532_517_120,
+    sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+}];
+
+const QWEN35_2B_ARTIFACTS: &[ModelArtifact] = &[ModelArtifact {
+    filename: "Qwen3.5-2B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+    size_bytes: 1_280_835_840,
+    sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+}];
+
+const GEMMA4_E2B_ARTIFACTS: &[ModelArtifact] = &[ModelArtifact {
+    filename: "gemma-4-E2B_q4_0-it.gguf",
+    url: "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/resolve/675cff42a74c774d6cb76f76d8eacb49b48c9b93/gemma-4-E2B_q4_0-it.gguf",
+    size_bytes: 3_349_516_256,
+    sha256: "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
+}];
+
 pub fn verified_manifest() -> &'static [ModelSpec] {
     &[
         ModelSpec {
@@ -165,6 +218,27 @@ pub fn verified_manifest() -> &'static [ModelSpec] {
             tier: ResidencyTier::MeetingOnlyTtl,
             artifacts: PYANNOTE_SEG_ARTIFACTS,
         },
+        ModelSpec {
+            id: ModelId::LocalLlmFast,
+            display_name: "Fast Local AI (Qwen3.5-0.8B)",
+            upstream_repo: "unsloth/Qwen3.5-0.8B-GGUF@6ab4614 (Apache-2.0, Qwen/Qwen3.5-0.8B)",
+            tier: ResidencyTier::OnDemandTtl,
+            artifacts: QWEN35_08B_ARTIFACTS,
+        },
+        ModelSpec {
+            id: ModelId::LocalLlmBalanced,
+            display_name: "Balanced Local AI (Qwen3.5-2B)",
+            upstream_repo: "unsloth/Qwen3.5-2B-GGUF@f6d5376 (Apache-2.0, Qwen/Qwen3.5-2B)",
+            tier: ResidencyTier::OnDemandTtl,
+            artifacts: QWEN35_2B_ARTIFACTS,
+        },
+        ModelSpec {
+            id: ModelId::LocalLlmDeep,
+            display_name: "Deep Local AI (Gemma 4 E2B)",
+            upstream_repo: "google/gemma-4-E2B-it-qat-q4_0-gguf@675cff4 (Apache-2.0)",
+            tier: ResidencyTier::OnDemandTtl,
+            artifacts: GEMMA4_E2B_ARTIFACTS,
+        },
     ]
 }
 
@@ -175,7 +249,10 @@ mod tests {
     #[test]
     fn manifest_entries_have_valid_sha256_and_exclude_moonshine() {
         let specs = verified_manifest();
-        assert_eq!(specs.len(), 6);
+        assert_eq!(specs.len(), ModelId::ALL.len());
+        for (spec, id) in specs.iter().zip(ModelId::ALL) {
+            assert_eq!(spec.id, id);
+        }
         for spec in specs {
             assert!(!spec.display_name.to_lowercase().contains("moonshine"));
             for art in spec.artifacts {
@@ -187,6 +264,14 @@ mod tests {
                 );
                 assert!(art.sha256.chars().all(|c| c.is_ascii_hexdigit()));
                 assert!(art.size_bytes > 0);
+                if spec.id.is_local_llm() {
+                    assert!(art.filename.ends_with(".gguf"));
+                    assert!(art.url.starts_with("https://huggingface.co/"));
+                    assert!(
+                        !art.url.contains("/resolve/main/"),
+                        "LLM packs must pin a commit"
+                    );
+                }
             }
         }
     }

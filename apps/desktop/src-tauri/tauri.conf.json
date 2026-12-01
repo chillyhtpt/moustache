@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Moustache",
-  "version": "2.0.0-alpha.1",
+  "version": "2.1.0",
   "identifier": "com.moustache.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -14,41 +14,56 @@
       {
         "label": "main",
         "title": "Moustache",
-        "width": 960,
-        "height": 680,
-        "minWidth": 780,
-        "minHeight": 560,
+        "width": 1080,
+        "height": 740,
+        "minWidth": 900,
+        "minHeight": 640,
         "resizable": true,
-        "visible": true
+        "visible": true,
+        "center": true,
+        "theme": "Dark",
+        "backgroundColor": "#141210"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "publisher": "Moustache",
     "copyright": "Copyright (c) 2026 Moustache Contributors (MIT)",
-    "shortDescription": "Local-first voice dictation with native HUD pill",
+    "shortDescription": "Private voice typing with built-in local AI polish",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "resources": ["resources/bin/*"],
+    "resources": [
+      "resources/bin/*"
+    ],
     "createUpdaterArtifacts": true,
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "windows/nsis-header.bmp",
+        "uninstallerHeaderImage": "windows/nsis-header.bmp",
+        "sidebarImage": "windows/nsis-sidebar.bmp",
+        "installerHooks": "windows/hooks.nsh",
+        "startMenuFolder": "Moustache"
       }
-    }
+    },
+    "longDescription": "Moustache turns your voice into clean text in any Windows app. Speech recognition and AI polish run on your own computer."
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg1RTIzMDE3Q0U4QTE3NEIKUldSTEY0ck9GekRpaGFjUi93d29Bc2R6emVEaGJKcm1kaGkvbW5TZ2YxOVpsMmNqSUVoYnBHVG8K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYxMDk1MDhERDgwMTBDRDUKUldUVkRBSFlqVkFKWWRKbEFpbSs0ZlpoRkFyZ0ZhVGhZYW9NMysrUUFSL0FYOUx6Nnp5eWJFdGUK",
       "endpoints": [
         "https://github.com/chillyhtpt/moustache/releases/latest/download/latest.json"
       ],

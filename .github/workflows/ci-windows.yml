@@ -1,8 +1,6 @@
 name: Windows CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -30,18 +28,9 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Fetch Third-Party Runtime DLLs (sherpa-onnx v2.0.3 + onnxruntime 1.28.2)
+      - name: Fetch pinned third-party runtimes (sherpa-onnx v2.0.3 + llama.cpp b12900)
         shell: pwsh
-        run: |
-          $url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts.tar.bz2"
-          Invoke-WebRequest -Uri $url -OutFile "sherpa.tar.bz2"
-          tar -xjf sherpa.tar.bz2
-          New-Item -ItemType Directory -Force -Path "apps/desktop/src-tauri/resources/bin" | Out-Null
-          Copy-Item "sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts/lib/*.dll" "apps/desktop/src-tauri/resources/bin/"
-          if (-not (Test-Path "apps/desktop/src-tauri/resources/bin/sherpa-onnx-c-api.dll")) { throw "Missing sherpa-onnx-c-api.dll" }
-          if (-not (Test-Path "apps/desktop/src-tauri/resources/bin/onnxruntime.dll")) { throw "Missing onnxruntime.dll" }
-          if (-not (Test-Path "apps/desktop/src-tauri/resources/bin/onnxruntime_providers_shared.dll")) { throw "Missing onnxruntime_providers_shared.dll" }
-          Remove-Item -Recurse -Force "sherpa.tar.bz2", "sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts"
+        run: ./scripts/windows/fetch-runtime.ps1
 
       - name: Install Frontend Dependencies & Typecheck
         working-directory: apps/desktop

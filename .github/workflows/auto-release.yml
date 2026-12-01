@@ -1,0 +1,246 @@
+name: Auto Release
+
+# Releases automatically on every release-worthy push to main, or manually.
+# - Docs-only pushes and commits with [skip release] / [skip ci] do not release.
+# - The version bump commit is pushed with GITHUB_TOKEN and carries
+#   [skip release], so it can never trigger another run (no loops).
+# - If the version in the files has no tag yet, that version is released as-is.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan version
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!contains(github.event.head_commit.message, '[skip release]') &&
+       !contains(github.event.head_commit.message, '[skip ci]') &&
+       github.actor != 'github-actions[bot]')
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute and sync version
+        id: version
+        env:
+          BUMP: ${{ github.event.inputs.bump || 'patch' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          conf_path = "apps/desktop/src-tauri/tauri.conf.json"
+          current = json.load(open(conf_path))["version"]
+          tags = set(subprocess.run(["git", "tag", "--list", "v*"], capture_output=True, text=True).stdout.split())
+          base = re.match(r"(\d+)\.(\d+)\.(\d+)", current)
+          major, minor, patch = map(int, base.groups())
+          if f"v{current}" not in tags and "-" not in current:
+              version = current
+          else:
+              bump = os.environ["BUMP"]
+              if "-" in current and bump == "patch":
+                  version = f"{major}.{minor}.{patch}"
+              elif bump == "major":
+                  version = f"{major + 1}.0.0"
+              elif bump == "minor":
+                  version = f"{major}.{minor + 1}.0"
+              else:
+                  version = f"{major}.{minor}.{patch + 1}"
+              while f"v{version}" in tags:
+                  a, b, c = map(int, version.split("."))
+                  version = f"{a}.{b}.{c + 1}"
+
+          conf = json.load(open(conf_path))
+          conf["version"] = version
+          with open(conf_path, "w") as f:
+              json.dump(conf, f, indent=2)
+              f.write("\n")
+
+          pkg_path = "apps/desktop/package.json"
+          pkg = json.load(open(pkg_path))
+          pkg["version"] = version
+          with open(pkg_path, "w") as f:
+              json.dump(pkg, f, indent=2)
+              f.write("\n")
+
+          cargo = open("Cargo.toml").read()
+          cargo = re.sub(r'(\[workspace\.package\]\s*\nversion = ")[^"]+(")', rf"\g<1>{version}\g<2>", cargo, count=1)
+          open("Cargo.toml", "w").write(cargo)
+
+          lock = open("Cargo.lock").read()
+          for crate in ["core-platform", "core-audio", "core-voice", "core-context", "moustache-desktop"]:
+              lock = re.sub(rf'(name = "{crate}"\nversion = ")[^"]+(")', rf"\g<1>{version}\g<2>", lock)
+          open("Cargo.lock", "w").write(lock)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={version}\n")
+          print(f"Releasing v{version} (files had {current})")
+          PY
+
+      - name: Commit version and tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git commit -am "chore(release): v${VERSION} [skip release]"
+            git push origin HEAD:main
+          fi
+          git tag -a "v${VERSION}" -m "Moustache v${VERSION}"
+          git push origin "v${VERSION}"
+
+  build:
+    name: Build, sign and publish (Windows x64)
+    needs: plan
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.plan.outputs.version }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Fetch pinned third-party runtimes (sherpa-onnx v2.0.3 + llama.cpp b12900)
+        shell: pwsh
+        run: ./scripts/windows/fetch-runtime.ps1
+
+      - name: Frontend typecheck and build
+        working-directory: apps/desktop
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm typecheck
+          pnpm build
+
+      - name: Rust fmt, clippy and tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets
+          cargo test --workspace
+
+      - name: Require updater signing key
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "Set the TAURI_SIGNING_PRIVATE_KEY repository secret."
+          }
+
+      - name: Build signed NSIS installer and updater bundle
+        working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --bundles nsis
+
+      - name: Verify per-user PE manifest
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "target/release/moustache-desktop.exe" | Select-Object -First 1
+          ./scripts/windows/verify-per-user.ps1 -ExePath $exe.FullName
+
+      - name: Verify updater signature matches configured public key
+        shell: pwsh
+        run: |
+          $sig = Get-ChildItem "target/release/bundle/nsis/*-setup.exe.sig" | Select-Object -First 1
+          ./scripts/windows/verify-updater-key.ps1 -SigPath $sig.FullName -ConfigPath "apps/desktop/src-tauri/tauri.conf.json"
+
+      - name: Collect assets, latest.json and SHA256SUMS.txt
+        shell: pwsh
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          $setup = Get-ChildItem "target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          Copy-Item $setup.FullName "release-assets/"
+          Copy-Item "$($setup.FullName).sig" "release-assets/"
+          $name = $setup.Name
+          $url = "https://github.com/$env:REPO/releases/download/v$env:VERSION/$name"
+          $signature = (Get-Content -Raw "$($setup.FullName).sig").Trim()
+          $platform = @{ signature = $signature; url = $url }
+          $latest = [ordered]@{
+            version   = $env:VERSION
+            notes     = "Moustache v$env:VERSION. See the release page for details."
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{ "windows-x86_64" = $platform; "windows-x86_64-nsis" = $platform }
+          }
+          $latest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM "release-assets/latest.json"
+          Get-ChildItem "release-assets" -File |
+            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
+            Set-Content -Encoding utf8NoBOM "release-assets/SHA256SUMS.txt"
+          Get-Content "release-assets/SHA256SUMS.txt"
+
+      - name: Attest build provenance (Sigstore / SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.exe
+            release-assets/latest.json
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prev=$(git describe --tags --abbrev=0 "v${VERSION}^" 2>/dev/null || true)
+          {
+            echo "## Moustache v${VERSION}"
+            echo
+            echo "Download **$(ls release-assets/*-setup.exe | xargs -n1 basename)** and run it. No admin rights are needed."
+            echo "Installed copies update themselves from Settings > Updates & Uninstall. Your models and history are kept."
+            echo
+            echo "### Changes"
+            if [ -n "$prev" ]; then
+              git log --no-merges --pretty='- %s' "${prev}..v${VERSION}" | grep -v '\[skip release\]' || true
+            else
+              git log --no-merges --pretty='- %s' -n 30 "v${VERSION}" | grep -v '\[skip release\]' || true
+            fi
+            echo
+            echo "Verify downloads with SHA256SUMS.txt or \`gh attestation verify <file> -R ${GITHUB_REPOSITORY}\`."
+          } > release-notes.md
+          gh release create "v${VERSION}" release-assets/* \
+            --title "Moustache v${VERSION}" \
+            --notes-file release-notes.md \
+            --verify-tag

@@ -7,12 +7,15 @@ pub mod dictionary;
 pub mod learn;
 pub mod phonetic;
 pub mod snippets;
+pub mod style;
 
 pub use app_rules::{AppRule, MatchKind, resolve_rule};
 pub use db::{
-    ContextDatabase, ContextError, HistoryInsert, HistoryItem, LearnedCandidate, SnippetEntry,
+    ContextDatabase, ContextError, HistoryInsert, HistoryItem, HistoryStats, LearnedCandidate,
+    SnippetEntry, count_words,
 };
 pub use dictionary::{BiasTerm, DictionaryEntry, rank_hotwords};
 pub use learn::{extract_respellings, is_learnable};
 pub use phonetic::{PhoneticMatcher, apply_dictionary_and_phonetic_passes, is_common_english_word};
 pub use snippets::{SnippetVars, expand_snippet};
+pub use style::{StyleCategory, StyleProfile, classify_window};

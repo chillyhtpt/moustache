@@ -15,7 +15,7 @@ pub use gestures::{
     CapsLockCommand, CapsLockInput, CapsLockPhase, CapsLockStateMachine, GestureConfig,
     RecordingKind, SingleTapPolicy,
 };
-pub use hooks::{HookEvent, HookOptions, KeyboardHook};
+pub use hooks::{HookEvent, HookOptions, KeyboardHook, TriggerKey};
 pub use hud::{HudClickAction, HudError, HudPosition, HudState, NativeHud, WaveformMeter};
 pub use paste::{PasteConfig, PasteEngine, PasteError, PasteOutcome};
 pub use permissions::{HostOs, PermissionGrant, PermissionOverview, PermissionTracker};

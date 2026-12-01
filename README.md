@@ -1,135 +1,97 @@
 <div align="center">
 
-<picture>
-  <img src="docs/assets/moustache-banner.svg" alt="Moustache v2 — Local-First Voice Dictation" width="100%" />
-</picture>
+<img src="docs/assets/banner.svg" alt="Moustache: private voice typing for Windows" width="100%" />
 
 <br />
-<br />
 
-[![Windows CI](https://github.com/chillyhtpt/moustache/actions/workflows/ci-windows.yml/badge.svg)](https://github.com/chillyhtpt/moustache/actions/workflows/ci-windows.yml)
-[![Release Workflow](https://img.shields.io/badge/release-NSIS%20per--user%20%2B%20SLSA-10b981)](https://github.com/chillyhtpt/moustache/actions/workflows/release-windows.yml)
-[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0ea5e9)](https://github.com/chillyhtpt/moustache/actions/workflows/ci-windows.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-zinc)](Cargo.toml)
+[![Auto Release](https://github.com/chillyhtpt/moustache/actions/workflows/auto-release.yml/badge.svg)](https://github.com/chillyhtpt/moustache/actions/workflows/auto-release.yml)
+[![Latest release](https://img.shields.io/github/v/release/chillyhtpt/moustache?color=E08B3C&label=download)](https://github.com/chillyhtpt/moustache/releases/latest)
+[![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-2D2823)](https://github.com/chillyhtpt/moustache/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2D2823)](Cargo.toml)
 
-<p>
-  <strong>Clean-slate Rust + Tauri v2 voice dictation desktop app.</strong><br />
-  Strict zero-idle microphone capture, hardware-accelerated native Direct2D HUD pill,<br />
-  NVIDIA Parakeet TDT v3 hotword biasing, Pipecat Smart-Turn v3.2, and self-learning phonetic dictionary.
-</p>
+**Hold Caps Lock, talk, and let go. Moustache types your words into any app.**<br />
+Speech recognition and AI clean-up run on your own computer. No account, no subscription, no cloud.
 
-<h3>
-  <a href="#download--install-windows-1011">Install on Windows</a>
-  <span> · </span>
-  <a href="https://github.com/chillyhtpt/moustache/actions/workflows/ci-windows.yml">Latest CI Builds</a>
-  <span> · </span>
-  <a href="https://github.com/chillyhtpt/moustache/releases">Releases</a>
-  <span> · </span>
-  <a href="docs/VERIFIED_STACK.md">Verified Stack</a>
-</h3>
+### [Download for Windows](https://github.com/chillyhtpt/moustache/releases/latest)
 
 </div>
 
 ---
 
-## Download & Install (Windows 10/11)
+## What Moustache does
 
-Moustache v2 installs per-user into `%LOCALAPPDATA%` (`asInvoker`, no `uiAccess`, **zero UAC / admin prompt required**) and bundles `sherpa-onnx v2.0.3` + `onnxruntime 1.28.2` directly inside the installer.
+- **Voice typing in every app.** Slack, Teams, Outlook, Word, your browser, your code editor.
+- **One key.** Hold <kbd>Caps Lock</kbd> to talk. Double-tap it for hands-free. You can pick another key.
+- **Built-in Local AI Polish.** A small AI model on your computer removes "um" and "uh", fixes punctuation and applies your style. It keeps your language: English stays English, Dutch stays Dutch, Chinese stays Chinese, Portuguese stays Portuguese. It never answers your questions or adds facts.
+- **Many languages.** 25 European languages out of the box. Add the Extra Languages Pack for 99+ languages, including Chinese, Japanese and Arabic.
+- **Learns your words.** Add names and terms to the Dictionary. When you fix a word after pasting, Moustache suggests it for you.
+- **Snippets.** Say "my address" and Moustache types the full address.
+- **Styles per app.** Casual in chat, formal in email, natural in documents.
 
-### Option 1 — Latest Preview Installer (GitHub Actions CI)
+## Privacy
 
-1. Open the latest passing [**Windows CI** workflow run](https://github.com/chillyhtpt/moustache/actions/workflows/ci-windows.yml).
-2. Under **Artifacts**, download **`moustache-windows-x64-nsis-ci`**.
-3. Unzip and run the `Moustache_*_x64-setup.exe` installer (no admin approval needed).
+- Your voice never leaves your computer. Speech recognition runs offline.
+- Built-In Local AI runs offline on `127.0.0.1` only, with a random key per session. It stops after a few idle minutes to free memory.
+- The microphone is only on while you hold the key.
+- Cloud AI is optional. If you choose OpenRouter, only the text of a dictation goes to the model you pick. Your key is stored in Windows Credential Manager.
 
-Or pull the latest passing Windows build directly with GitHub CLI:
+## Install
 
-```powershell
-gh run download --repo chillyhtpt/moustache --name moustache-windows-x64-nsis-ci --dir .\moustache-installer
-```
+1. Download **`Moustache_x.y.z_x64-setup.exe`** from the [latest release](https://github.com/chillyhtpt/moustache/releases/latest).
+2. Run it. You do not need admin rights.
+3. Follow the Setup Wizard: download the Voice Engine, check your microphone, try your key, pick a style.
 
-### Option 2 — Tagged Signed Releases (`v*`)
+Downloads to expect: Voice Engine about 680 MB, Built-In Local AI (Balanced, Qwen3.5 2B) about 1.3 GB. The Fast option (Qwen3.5 0.8B) is about 530 MB. The Gemma 4 E2B option is about 3.4 GB.
 
-Signed updater installers, `SHA256SUMS.txt`, and Sigstore SLSA build provenance attestations are published on tagged releases via [**GitHub Releases**](https://github.com/chillyhtpt/moustache/releases).
+## AI Polish options
 
-### First-Run Setup
+| Option | Where it runs | Needs |
+| --- | --- | --- |
+| Off | Nothing to run | Nothing. Fastest. |
+| **Built-In Local AI** (recommended) | Your computer | One-click download. No Ollama, no account. |
+| OpenRouter | Cloud | An OpenRouter key. One key for Claude, GPT, DeepSeek and others. |
+| Ollama | Your computer | Ollama installed and running. |
 
-1. Open the **Models** tab (or click the first-run banner in **Dictation**).
-2. Download the verified Tier-A local ONNX core models (all SHA-256 verified with pause/cancel/resume):
-   - **Silero VAD v6.3** (`2.2 MB`)
-   - **Pipecat Smart-Turn v3.2** (`8.7 MB`)
-   - **NVIDIA Parakeet TDT 0.6B v3 INT8** (`~670 MB`, 25 European languages + auto-LID + hotwords)
-   - *(Optional Tier-B fallback)* **Whisper Large v3 Turbo INT8** (`~1.0 GB`, 99+ languages)
-3. *(Optional)* In **Providers**, toggle **Use Anthropic for All** (or configure OpenRouter / Local Ollama). API keys are stored exclusively in **Windows Credential Manager / OS Keychain** via `keyring` — never in SQLite or logs.
+If the AI takes longer than 4 seconds, Moustache pastes your words without changes. You never wait for the AI.
 
----
+## Updates
 
-## Key Capabilities (Phase 1 + Phase 2 Shipped on Windows)
+Moustache checks for updates at startup and every 12 hours. When an update is ready, you see "Update available" in the sidebar. Click **Update & Restart**. Every update is signed and verified before it installs.
 
-| Capability | Design & Behavior |
-| :--- | :--- |
-| **Strict On-Demand Mic** | Pre-warmed SPSC `ringbuf`, SIMD `rubato` (48 kHz -> 16 kHz mono), and worker thread at launch — OS capture stream opens only while recording and closes immediately on stop. **Zero idle mic dot**, **zero Bluetooth A2DP -> HFP downgrade**. |
-| **Native OS HUD Pill** | Pure Win32 `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW` + Direct2D `UpdateLayeredWindow` (`~120fps` live waveform). Zero WebView overhead, zero focus stealing, crisp Per-Monitor DPIv2 scaling. |
-| **Universal Key (`Caps Lock`)** | Deterministic `CapsLockStateMachine` on isolated `WH_KEYBOARD_LL` thread: **Hold `> 250 ms`** = Push-to-Talk; **Double-Tap `<= 300 ms`** = Hands-Free (stops on tap, HUD Stop, or Smart-Turn pause); **Short Tap `< 250 ms`** cancels silently or forwards native toggle; `Shift + CapsLock` passes through normally. |
-| **Local + BYOK Speech-to-Text** | Primary **Parakeet TDT v3** via direct `sherpa-onnx v2.0.3` C-API (`modified_beam_search` + `hotwords_buf`), on-demand **Whisper Turbo** for non-European languages, plus pluggable **OpenAI Transcribe**, **Deepgram**, and **ElevenLabs Scribe**. |
-| **Semantic Endpointing** | **Silero VAD v6.3** (`sherpa-onnx` C-API) detects speech-to-silence transitions during Hands-Free mode and evaluates trailing 8s audio through **Pipecat Smart-Turn v3.2** (`ort` v2 `WhisperFeatureExtractor`, Slaney mel bins, calibrated Sigmoid). |
-| **Context Rules & Auto-Learn** | SQLite WAL + FTS5 storage (`Domain -> Executable -> AppName` rule precedence), up to 1,000 ranked hotwords, Double Metaphone + Jaro-Winkler phonetic correction with common-word/stopword guards, dynamic snippets (`{{date}}`, `{{time}}`, `{{clipboard}}`), delayed clipboard restore (`400–600 ms`), and scoped 15s UIA post-paste correction learning. |
+Your models, history and settings are kept in `%LOCALAPPDATA%\com.moustache.desktop`. Updates never download your models again.
 
----
+## Uninstall
 
-## Architecture & Workspace Layout
+Use **Settings > Updates & Uninstall > Uninstall Moustache**, or Windows **Settings > Apps > Installed apps**. To also remove your models and history, select **Delete the application data** in the uninstaller.
 
-```text
-moustache/
-├── crates/
-│   ├── core-platform/   # Win32 WH_KEYBOARD_LL, CapsLockStateMachine, Direct2D HUD, UIA & Paste
-│   ├── core-audio/      # Strict on-demand cpal engine, lock-free SPSC ringbuf, rubato 16k resampler
-│   ├── core-voice/      # sherpa-onnx v2.0.3 C-API (ASR + Silero VAD), ort v2 Smart-Turn, BYOK LLMs
-│   └── core-context/    # SQLite FTS5, app rules, ranked hotwords, phonetic matcher, snippets, learn
-├── apps/
-│   └── desktop/         # Tauri v2 + React 19 + Vite + Tailwind v4 + typed tauri-specta IPC
-├── docs/
-│   └── VERIFIED_STACK.md
-└── scripts/
-    ├── windows/verify-per-user.ps1
-    └── macos/sign-local.sh
-```
+## Verify a download
 
-See [docs/VERIFIED_STACK.md](docs/VERIFIED_STACK.md) for primary-source crate pins, ONNX artifact URLs, and SHA-256 verification manifests.
-
----
-
-## Building from Source (Windows 10/11)
-
-**Prerequisites:** Rust `1.90+` (`x86_64-pc-windows-msvc`), Node.js `22`, `pnpm 10+`.
+Each release includes `SHA256SUMS.txt` and a Sigstore build attestation:
 
 ```powershell
-# 1. Fetch sherpa-onnx v2.0.3 Windows x64 shared DLLs into resources/bin/
-$url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts.tar.bz2"
-Invoke-WebRequest -Uri $url -OutFile sherpa.tar.bz2
-tar -xjf sherpa.tar.bz2
-New-Item -ItemType Directory -Force -Path apps\desktop\src-tauri\resources\bin | Out-Null
-Copy-Item sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts\lib\*.dll apps\desktop\src-tauri\resources\bin\
-Remove-Item -Recurse -Force sherpa.tar.bz2, sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts
+gh attestation verify .\Moustache_2.1.0_x64-setup.exe -R chillyhtpt/moustache
+```
 
-# 2. Verify & build unsigned per-user NSIS installer
-cd apps\desktop
+## For developers
+
+Moustache is Rust + Tauri 2 + React. See [docs/VERIFIED_STACK.md](docs/VERIFIED_STACK.md) for pinned versions, model checksums and the llama.cpp integration.
+
+```powershell
+pwsh ./scripts/windows/fetch-runtime.ps1   # sherpa-onnx + llama.cpp into resources/bin
+cd apps/desktop
 pnpm install
-pnpm typecheck && pnpm build
-cargo test --workspace
-pnpm tauri build --bundles nsis --config src-tauri/tauri.ci.conf.json
+pnpm tauri dev
 ```
 
----
+Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, `pnpm typecheck`, `pnpm build`.
 
-## Roadmap
+Releases: every push to `main` that changes code builds, signs and publishes a new patch release. Add `[skip release]` to a commit message to skip it. Run the **Auto Release** workflow by hand for a minor or major release.
 
-- [x] **Phase 1 + 2 (Windows 10/11):** Clean-slate core workspace, Direct2D HUD pill, strict zero-idle audio capture, `sherpa-onnx` Parakeet + Silero VAD + `ort` Smart-Turn v3.2, BYOK Anthropic/OpenRouter/Ollama, App Rules, Phonetic Dictionary + Auto-Learn, FTS5 History, Per-User NSIS CI.
-- [ ] **Phase 3 (Bot-less Meetings):** Dual-stream WASAPI process-exclude loopback + `sonora` WebRTC AEC3 + 3D-Speaker CAM++ & Pyannote Segmentation diarization + meeting notes & speaker enrollment UI.
-- [ ] **Phase 4 (macOS 14.2+ & Linux Tier-2):** Native non-activating Cocoa `NSPanel` / Metal `NSView`, `CGEventTap`, CoreAudio Process Tap (`CATapDescription`), and PipeWire/Wayland backend.
+### Suggested GitHub settings
 
----
+- **Description:** Private voice typing for Windows. Hold Caps Lock, talk, done. Built-in local AI polish, no account, no cloud.
+- **Topics:** `voice-typing`, `dictation`, `speech-to-text`, `windows`, `tauri`, `rust`, `local-ai`, `llama-cpp`, `whisper`, `parakeet`, `privacy`, `offline`
 
 ## License
 
-MIT — see [Cargo.toml](Cargo.toml). Built from scratch with zero GPL/stale fork dependencies.
+MIT. Third-party runtimes (sherpa-onnx, onnxruntime, llama.cpp) and models keep their own licenses. All bundled AI models are Apache-2.0.
