@@ -349,16 +349,9 @@ fn activate_default_render_loopback_client() -> Result<IAudioClient, AudioError>
             .map_err(|e| win_err("CoCreateInstance(MMDeviceEnumerator)", &e))?;
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
         .map_err(|e| win_err("GetDefaultAudioEndpoint(eRender)", &e))?;
-    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-    unsafe { device.Activate(CLSCTX_ALL.0, &IAudioClient::IID, Some(&mut raw)) }
-        .map_err(|e| win_err("IMMDevice::Activate(IAudioClient)", &e))?;
-    if raw.is_null() {
-        return Err(AudioError::StreamOpen(
-            "system audio capture: IMMDevice::Activate returned NULL".into(),
-        ));
-    }
-    // SAFETY: `Activate` succeeded and wrote an owned `IAudioClient` interface pointer into `raw`.
-    Ok(unsafe { IAudioClient::from_raw(raw) })
+    // SAFETY: COM MTA is initialized on this thread; `Activate::<IAudioClient>` requests `IAudioClient` directly.
+    unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
+        .map_err(|e| win_err("IMMDevice::Activate(IAudioClient)", &e))
 }
 
 fn activate_process_loopback_client() -> Result<IAudioClient, AudioError> {

@@ -480,7 +480,7 @@ fn write_windows_minidump(
         return;
     };
     let write_dump: FnMiniDumpWriteDump = unsafe { std::mem::transmute(proc) };
-    let mut mei = MinidumpExceptionInformation {
+    let mei = MinidumpExceptionInformation {
         thread_id: unsafe { GetCurrentThreadId() },
         exception_pointers: exc,
         client_pointers: 0,
