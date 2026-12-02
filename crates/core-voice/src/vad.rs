@@ -42,6 +42,8 @@ pub trait VadDetector: Send {
     fn reset(&mut self);
     fn process_512_samples(&mut self, frame_16k: &[f32]) -> Result<VadDecision, VoiceError>;
     fn drain_speech(&mut self) -> Vec<f32>;
+    /// Drops already-completed segments in O(1) without flushing live VAD state.
+    fn discard_pending_segments(&mut self) {}
 }
 
 pub trait TurnDetector: Send {
@@ -79,6 +81,10 @@ impl VadDetector for SileroVadSession {
 
     fn drain_speech(&mut self) -> Vec<f32> {
         self.inner.collect_speech_segments()
+    }
+
+    fn discard_pending_segments(&mut self) {
+        self.inner.pop_completed_segments();
     }
 }
 

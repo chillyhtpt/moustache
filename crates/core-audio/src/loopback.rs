@@ -30,6 +30,37 @@ pub trait AecProcessor: Send {
     ) -> Result<(), AudioError>;
 }
 
+/// Alignment-safe, bounds-checked PCM16 stereo -> f32 interleaved decoder used by WASAPI loopback.
+#[cfg(any(windows, test))]
+pub(crate) fn decode_pcm16_bytes_to_f32(bytes: &[u8], out: &mut Vec<f32>) {
+    let aligned_len = bytes.len() - (bytes.len() % 2);
+    out.reserve(aligned_len / 2);
+    for pair in bytes[..aligned_len].as_chunks::<2>().0 {
+        out.push(f32::from(i16::from_le_bytes(*pair)) / 32_768.0);
+    }
+}
+
+/// Helper deciding whether process-exclude loopback should fall back to default render loopback.
+#[cfg(any(windows, test))]
+pub(crate) fn fallback_on_process_loopback_error<T, F>(
+    primary: Result<T, AudioError>,
+    fallback: F,
+) -> Result<(T, bool), AudioError>
+where
+    F: FnOnce() -> Result<T, AudioError>,
+{
+    match primary {
+        Ok(client) => Ok((client, false)),
+        Err(primary_err) => {
+            tracing::warn!(
+                error = %primary_err,
+                "process-exclude loopback unavailable; falling back to default render endpoint loopback"
+            );
+            fallback().map(|c| (c, true))
+        }
+    }
+}
+
 // Used by the Windows and macOS loopback threads; platform-independent so it is unit tested everywhere.
 #[cfg(all(feature = "phase3-meetings", any(windows, target_os = "macos")))]
 pub(crate) use clock::SilenceClock;
@@ -84,6 +115,7 @@ mod clock {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::AudioError;
 
         #[test]
         fn fills_zero_frames_only_beyond_slack() {
@@ -103,6 +135,25 @@ mod clock {
             assert_eq!(clock.zero_frames_due(Duration::from_millis(500)), 0);
             // Wall clock overtakes the stream by 100 ms (beyond the slack).
             assert_eq!(clock.zero_frames_due(Duration::from_millis(1_150)), 4_800);
+        }
+
+        #[test]
+        fn decodes_unaligned_pcm16_bytes_and_handles_fallback_cleanly() {
+            // Unaligned offset (starts at index 1 in buffer) safely decodes without UB.
+            let raw = [0x99u8, 0x00, 0x40, 0xff, 0x7f, 0x01];
+            let mut out = Vec::new();
+            super::super::decode_pcm16_bytes_to_f32(&raw[1..5], &mut out);
+            assert_eq!(out.len(), 2);
+            assert!((out[0] - (16384.0 / 32768.0)).abs() < 1e-4);
+            assert!((out[1] - (32767.0 / 32768.0)).abs() < 1e-4);
+
+            let (val, used_fallback) = super::super::fallback_on_process_loopback_error(
+                Err(AudioError::StreamOpen("E_NOTIMPL".into())),
+                || Ok(42usize),
+            )
+            .expect("fallback succeeds");
+            assert_eq!(val, 42);
+            assert!(used_fallback);
         }
     }
 }

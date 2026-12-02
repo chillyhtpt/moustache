@@ -144,6 +144,7 @@ mod tests {
                 },
             ],
             notes: Some("- Merge in March".into()),
+            telemetry: core_meetings::ImportTelemetry::default(),
         }
     }
 

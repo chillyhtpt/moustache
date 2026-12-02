@@ -15,8 +15,8 @@ use std::sync::Arc;
 use crate::{
     ActiveWindow, FocusTracker, HookEvent, HookHealth, HookOptions, HostOs, HudClickAction,
     HudError, HudPosition, HudState, KeyboardHook, NativeHud, PasteConfig, PasteEngine, PasteError,
-    PasteOutcome, PermissionGrant, PermissionOverview, PermissionTracker, PlatformError,
-    WaveformMeter,
+    PasteOutcome, PasteTarget, PermissionGrant, PermissionOverview, PermissionTracker,
+    PlatformError, WaveformMeter,
 };
 
 pub struct Win32Backend {
@@ -64,6 +64,10 @@ impl FocusTracker for Win32Backend {
         focus_paste::frontmost_window()
     }
 
+    fn frontmost_target(&self) -> Option<PasteTarget> {
+        focus_paste::frontmost_target()
+    }
+
     fn read_focused_text(&self, max_chars: usize) -> Option<String> {
         focus_paste::read_focused_text(max_chars)
     }
@@ -80,7 +84,16 @@ impl FocusTracker for Win32Backend {
 
 impl PasteEngine for Win32Backend {
     fn insert_text(&self, text: &str, config: PasteConfig) -> Result<PasteOutcome, PasteError> {
-        focus_paste::insert_text(text, config)
+        focus_paste::insert_text(text, None, config)
+    }
+
+    fn insert_text_with_target(
+        &self,
+        text: &str,
+        target: Option<&PasteTarget>,
+        config: PasteConfig,
+    ) -> Result<PasteOutcome, PasteError> {
+        focus_paste::insert_text(text, target, config)
     }
 
     fn copy_only(&self, text: &str) -> Result<(), PasteError> {

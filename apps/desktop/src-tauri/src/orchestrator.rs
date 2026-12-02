@@ -5,11 +5,16 @@
 //! Style category or custom `AppRule`, strict 4 s local timeout) ->
 //! `PasteEngine` (+ delayed restore & elevated hint) -> 15s scoped auto-learn -> FTS5 History.
 
+use std::fs::File;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use core_audio::{CaptureEngine, CaptureHandle};
+use core_audio::{
+    CaptureEngine, CaptureHandle, CaptureStopOutput, SpillConfig, archive_to_recent_ring,
+    discard_recovery_file, meta_path_for, pcm_sample_count,
+};
 use core_context::{
     AppRule, ContextDatabase, HistoryInsert, HistoryItem, PhoneticMatcher, SnippetVars,
     apply_dictionary_and_phonetic_passes, classify_window, clean_fillers, expand_snippet,
@@ -18,15 +23,16 @@ use core_context::{
 use core_platform::{
     ActiveWindow, CapsLockCommand, CapsLockInput, CapsLockPhase, CapsLockStateMachine,
     FocusTracker, HookEvent, HookOptions, HudClickAction, HudState, KeyboardHook, NativeHud,
-    PasteEngine, PasteOutcome, RecordingKind, WaveformMeter,
+    PasteEngine, PasteOutcome, PasteTarget, RecordingKind, WaveformMeter,
 };
 use core_voice::{
-    CloudStt, LOCAL_MODEL_LOAD_TIMEOUT, LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset, LlmProvider,
-    LlmRequest, LlmTask, LocalLlmProvider, OpenAiCompatProvider, PolishStyle,
-    REMOTE_POLISH_TIMEOUT, RuntimeDiagnostic, SileroVadSession, SmartTurnSession, SttProvider,
-    SttRequest, TurnDetector, VadDetector, build_cleanup_prompt, keyring_account_name,
-    read_api_key, resolve_llm_target, resolve_shared_onnxruntime_path, sanitize_polish_output,
-    supports_parakeet_language,
+    CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress, CloudStt, LOCAL_MODEL_LOAD_TIMEOUT,
+    LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset, LlmProvider, LocalLlmProvider,
+    OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT, RuntimeDiagnostic, SafePolishOutcome,
+    SileroVadSession, SmartTurnSession, SttProvider, SttRequest, TranscriptResult, TurnDetector,
+    VadDetector, VoiceError, keyring_account_name, polish_text_safely, read_api_key,
+    resolve_llm_target, resolve_shared_onnxruntime_path, supports_parakeet_language,
+    transcribe_16khz_chunked, transcribe_pcm16_reader_chunked,
 };
 use tauri::AppHandle;
 use tauri_specta::Event;
@@ -42,6 +48,7 @@ pub struct Orchestrator {
     machine: Mutex<CapsLockStateMachine>,
     active_capture: Mutex<Option<Box<dyn CaptureHandle>>>,
     captured_window: Mutex<Option<ActiveWindow>>,
+    captured_target: Mutex<Option<PasteTarget>>,
     capture_started: Mutex<Option<Instant>>,
     last_kind: Mutex<RecordingKind>,
     smart_turn_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -61,6 +68,7 @@ impl Orchestrator {
             machine: Mutex::new(CapsLockStateMachine::new(initial_gestures)),
             active_capture: Mutex::new(None),
             captured_window: Mutex::new(None),
+            captured_target: Mutex::new(None),
             capture_started: Mutex::new(None),
             last_kind: Mutex::new(RecordingKind::PushToTalk),
             smart_turn_cancel: Mutex::new(None),
@@ -194,17 +202,41 @@ impl Orchestrator {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = self.runtime.platform.frontmost();
                 *self
+                    .captured_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = self.runtime.platform.frontmost_target();
+                *self
                     .capture_started
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 
-                let (device_id, llm_cfg) = {
+                let (device_id, llm_cfg, language_hint) = {
                     let settings = self
                         .runtime
                         .settings
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    (settings.selected_input_device.clone(), settings.llm.clone())
+                    (
+                        settings.selected_input_device.clone(),
+                        settings.llm.clone(),
+                        settings.language_hint.clone(),
+                    )
+                };
+                let window_snapshot = self
+                    .captured_window
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_default();
+                let spill = SpillConfig {
+                    recovery_dir: self.runtime.data_root.join("recovery"),
+                    language: language_hint.unwrap_or_else(|| "auto".into()),
+                    app_name: window_snapshot.app_name,
+                    bundle_or_exe: window_snapshot.bundle_or_exe,
+                    mode: match kind {
+                        RecordingKind::PushToTalk => "push_to_talk".into(),
+                        RecordingKind::HandsFree => "hands_free".into(),
+                    },
                 };
                 // Load the local AI model while the user is still speaking.
                 if llm_cfg.preset == LlmPreset::Local {
@@ -219,11 +251,11 @@ impl Orchestrator {
                     hands_free: kind == RecordingKind::HandsFree,
                 });
 
-                match self
-                    .runtime
-                    .audio
-                    .start_capture(device_id.as_deref(), meter)
-                {
+                match self.runtime.audio.start_capture_with_spill(
+                    device_id.as_deref(),
+                    meter,
+                    Some(spill),
+                ) {
                     Ok(handle) => {
                         *self
                             .active_capture
@@ -272,13 +304,24 @@ impl Orchestrator {
                 pass_through_caps_lock,
             } => {
                 self.cancel_smart_turn_monitor();
+                *self
+                    .captured_window
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .captured_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 if let Some(handle) = self
                     .active_capture
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                 {
-                    let _ = handle.stop();
+                    let out = handle.stop_with_recovery();
+                    if let Some(ref path) = out.pcm_path {
+                        let _ = discard_recovery_file(path);
+                    }
                 }
                 self.set_hud(HudState::Idle);
                 let _ = self.runtime.platform.hide();
@@ -307,6 +350,11 @@ impl Orchestrator {
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .unwrap_or_default();
+                let captured_target = self
+                    .captured_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 let audio_ms = self
                     .capture_started
                     .lock()
@@ -317,7 +365,8 @@ impl Orchestrator {
 
                 let this = Arc::clone(self);
                 tauri::async_runtime::spawn(async move {
-                    this.finish_pipeline(handle, window, kind, audio_ms).await;
+                    this.finish_pipeline(handle, window, captured_target, kind, audio_ms)
+                        .await;
                 });
             }
         }
@@ -327,17 +376,35 @@ impl Orchestrator {
         self: &Arc<Self>,
         handle: Option<Box<dyn CaptureHandle>>,
         window: ActiveWindow,
+        captured_target: Option<PasteTarget>,
         kind: RecordingKind,
         audio_ms: i64,
     ) {
         self.set_hud(HudState::Processing);
 
-        let raw_samples = match handle {
-            Some(h) => tokio::task::spawn_blocking(move || h.stop())
+        let stop_out = match handle {
+            Some(h) => tokio::task::spawn_blocking(move || h.stop_with_recovery())
                 .await
-                .unwrap_or_default(),
-            None => Vec::new(),
+                .unwrap_or(CaptureStopOutput {
+                    tail_samples: Vec::new(),
+                    total_samples: 0,
+                    pcm_path: None,
+                }),
+            None => CaptureStopOutput {
+                tail_samples: Vec::new(),
+                total_samples: 0,
+                pcm_path: None,
+            },
         };
+
+        let pcm_path = stop_out.pcm_path.clone();
+        if stop_out.total_samples < 1_600 {
+            if let Some(ref p) = pcm_path {
+                let _ = discard_recovery_file(p);
+            }
+            self.finish_cleanup(HudState::Idle);
+            return;
+        }
 
         let settings = self
             .runtime
@@ -345,13 +412,6 @@ impl Orchestrator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-
-        // Trim leading/trailing silence through Silero VAD v6.3 if installed cleanly.
-        let vad_trimmed = self.apply_silero_trim(&raw_samples).await;
-        if vad_trimmed.len() < 1_600 {
-            self.finish_cleanup(HudState::Idle);
-            return;
-        }
 
         let rules = self.runtime.db.list_app_rules().unwrap_or_default();
         let active_rule: Option<AppRule> = resolve_rule(&rules, &window).cloned();
@@ -368,10 +428,29 @@ impl Orchestrator {
             hotwords,
         };
 
-        let stt_result = self.run_stt(&settings, &vad_trimmed, &stt_req).await;
+        let stt_result = if stop_out.total_samples <= CHUNK_THRESHOLD_SAMPLES as u64
+            && stop_out.total_samples as usize <= stop_out.tail_samples.len()
+        {
+            // Short recording (< 25 s): trim silence cleanly via Silero VAD then single-shot decode.
+            let vad_trimmed = self.apply_silero_trim(&stop_out.tail_samples).await;
+            if vad_trimmed.len() < 1_600 {
+                if let Some(ref p) = pcm_path {
+                    let _ = discard_recovery_file(p);
+                }
+                self.finish_cleanup(HudState::Idle);
+                return;
+            }
+            self.run_stt(&settings, &vad_trimmed, &stt_req).await
+        } else {
+            // Long recording (>= 25 s or spilled beyond RAM tail): stream chunks from disk <= 25 s each.
+            self.run_chunked_stt_from_output(&settings, &stop_out, &stt_req, true)
+                .await
+        };
+
         let transcript = match stt_result {
             Ok(t) => t,
             Err(err) => {
+                // Keep any active_dictation.pcm intact so the user can export WAV or retry on restart!
                 tracing::warn!("STT failed: {err}");
                 self.finish_cleanup(HudState::Notice {
                     message: err.to_string(),
@@ -382,45 +461,103 @@ impl Orchestrator {
         };
 
         if transcript.text.trim().is_empty() {
+            if let Some(ref p) = pcm_path {
+                let _ = discard_recovery_file(p);
+            }
             self.finish_cleanup(HudState::Idle);
             return;
         }
 
-        // Stage 2: Exact misspelling + Double Metaphone/Jaro-Winkler pass.
+        // Stage 2: Exact misspelling + Double Metaphone/Jaro-Winkler pass + deterministic fillers.
         let stage2_text =
             apply_dictionary_and_phonetic_passes(&transcript.text, &dict_entries, &self.phonetic);
-        // Instant filler cleaner (~1 ms): clean text even when AI Polish is off or slow.
         let stage2_text = if settings.remove_fillers {
             clean_fillers(&stage2_text)
         } else {
             stage2_text
         };
         if stage2_text.trim().is_empty() {
+            if let Some(ref p) = pcm_path {
+                let _ = discard_recovery_file(p);
+            }
             self.finish_cleanup(HudState::Idle);
             return;
         }
 
-        // Snippet shortcut check (with dynamic {{date}}, {{time}}, {{clipboard}}).
-        let (final_text, llm_provider_id, llm_ms, polish_note) = if let Some(expanded) =
-            expand_snippet(&stage2_text, &snippets, &SnippetVars::default())
-        {
-            (expanded, None, 0i64, None)
-        } else {
-            self.run_llm_cleanup(&settings, active_rule.as_ref(), &window, &stage2_text)
-                .await
+        let snippet_expanded = expand_snippet(&stage2_text, &snippets, &SnippetVars::default());
+        let mode_str = match kind {
+            RecordingKind::PushToTalk => "push_to_talk",
+            RecordingKind::HandsFree => "hands_free",
+        };
+        let raw_insert = HistoryInsert {
+            mode: mode_str.to_owned(),
+            app_name: window.app_name.clone(),
+            bundle_or_exe: window.bundle_or_exe.clone(),
+            browser_domain: window.browser_domain.clone(),
+            applied_rule_id: active_rule.as_ref().map(|r| r.id.clone()),
+            raw_text: transcript.text.clone(),
+            final_text: stage2_text.clone(),
+            language: transcript.detected_language.clone(),
+            stt_provider: transcript.provider_id.clone(),
+            llm_provider: None,
+            polish_note: None,
+            audio_ms,
+            stt_ms: transcript.latency_ms as i64,
+            llm_ms: 0,
+            paste_ms: 0,
         };
 
+        let cleanup_target = if snippet_expanded.is_none() {
+            Some(
+                self.resolve_llm_cleanup_target(&settings, active_rule.as_ref(), &window)
+                    .await,
+            )
+        } else {
+            None
+        };
+
+        // Commit raw STT transcript to SQLite BEFORE AI polish or clipboard paste.
+        let (saved_item, final_text) = persist_raw_then_polish(
+            &self.runtime.db,
+            &raw_insert,
+            cleanup_target,
+            snippet_expanded,
+            &stage2_text,
+        )
+        .await;
+
+        // Only archive the spill file into `recovery/recent/` after SQLite commit succeeded.
+        if saved_item.is_some()
+            && let Some(ref p) = pcm_path
+        {
+            let _ = archive_to_recent_ring(&self.runtime.data_root.join("recovery"), p);
+        }
+
+        let paste_started = Instant::now();
         let paste_res = {
             let platform = &self.runtime.platform;
             let text_clone = final_text.clone();
             let paste_cfg = settings.paste;
-            platform.insert_text(&text_clone, paste_cfg)
+            platform.insert_text_with_target(&text_clone, captured_target.as_ref(), paste_cfg)
         };
+        let paste_ms = paste_started.elapsed().as_millis() as i64;
+
+        if let Some(mut saved) = saved_item {
+            let _ = self.runtime.db.update_history_paste_ms(saved.id, paste_ms);
+            saved.paste_ms = paste_ms;
+            self.emit_history_item(saved);
+        }
 
         match paste_res {
             Ok(PasteOutcome::CopiedElevatedTarget) => {
                 self.set_hud(HudState::Notice {
                     message: "Elevated window: text copied (Ctrl+V manually)".into(),
+                    is_error: false,
+                });
+            }
+            Ok(PasteOutcome::CopiedNoTarget) => {
+                self.set_hud(HudState::Notice {
+                    message: "Copied — press Ctrl+V".into(),
                     is_error: false,
                 });
             }
@@ -442,8 +579,8 @@ impl Orchestrator {
         // Stage 3: Scoped 15s post-paste accessibility listener for self-learning dictionary.
         if window.pid != 0 {
             let db_ref = Arc::clone(&self.runtime);
-            let pasted_baseline = final_text.clone();
-            let app_label = window.app_name.clone();
+            let pasted_baseline = final_text;
+            let app_label = window.app_name;
             self.runtime.platform.watch_post_paste_edits(
                 window.pid,
                 15_000,
@@ -458,29 +595,111 @@ impl Orchestrator {
             );
         }
 
-        if let Ok(saved) = self.runtime.db.insert_history(&HistoryInsert {
-            mode: match kind {
-                RecordingKind::PushToTalk => "push_to_talk".into(),
-                RecordingKind::HandsFree => "hands_free".into(),
-            },
-            app_name: window.app_name,
-            bundle_or_exe: window.bundle_or_exe,
-            browser_domain: window.browser_domain,
-            applied_rule_id: active_rule.map(|r| r.id),
-            raw_text: transcript.text,
-            final_text,
-            language: transcript.detected_language,
-            stt_provider: transcript.provider_id,
-            llm_provider: llm_provider_id,
-            polish_note,
-            audio_ms,
-            stt_ms: transcript.latency_ms as i64,
-            llm_ms,
-        }) {
-            self.emit_history_item(saved);
+        self.dispatch_input(CapsLockInput::ProcessingCompleted);
+    }
+
+    /// Transcribes an unfinalized `.pcm` recovery recording in bounded chunks and saves
+    /// it to History without touching the user's clipboard/active window.
+    pub async fn transcribe_recovery_file(&self, pcm_path: &Path) -> Result<HistoryItem, String> {
+        let samples_count = pcm_sample_count(pcm_path).map_err(|e| e.to_string())?;
+        if samples_count < 1_600 {
+            let _ = discard_recovery_file(pcm_path);
+            return Err("Recovery recording has no audible audio.".into());
         }
 
-        self.dispatch_input(CapsLockInput::ProcessingCompleted);
+        let sidecar: Option<core_audio::DictationMeta> =
+            std::fs::read_to_string(meta_path_for(pcm_path))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+        let audio_ms = ((samples_count * 1000) / 16_000) as i64;
+        let mode_str = match sidecar.as_ref().map(|m| m.mode.as_str()) {
+            Some("hands_free") => "hands_free",
+            _ => "push_to_talk",
+        };
+        let app_name = sidecar
+            .as_ref()
+            .map(|m| m.app_name.clone())
+            .unwrap_or_default();
+        let bundle_or_exe = sidecar
+            .as_ref()
+            .map(|m| m.bundle_or_exe.clone())
+            .unwrap_or_default();
+
+        let settings = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let language_hint = sidecar
+            .as_ref()
+            .map(|m| m.language.clone())
+            .filter(|l| !l.is_empty() && l != "auto")
+            .or_else(|| settings.language_hint.clone());
+        let dict_entries = self.runtime.db.list_dictionary().unwrap_or_default();
+        let hotwords = rank_hotwords(&dict_entries, &[]);
+        let stt_req = SttRequest {
+            language_hint,
+            hotwords,
+        };
+        let stop_out = CaptureStopOutput {
+            tail_samples: Vec::new(),
+            total_samples: samples_count,
+            pcm_path: Some(pcm_path.to_path_buf()),
+        };
+
+        let transcript = self
+            .run_chunked_stt_from_output(&settings, &stop_out, &stt_req, false)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if transcript.text.trim().is_empty() {
+            return Err("No speech was detected in the recovered recording.".into());
+        }
+
+        let stage2_text =
+            apply_dictionary_and_phonetic_passes(&transcript.text, &dict_entries, &self.phonetic);
+        let stage2_text = if settings.remove_fillers {
+            clean_fillers(&stage2_text)
+        } else {
+            stage2_text
+        };
+
+        let raw_insert = HistoryInsert {
+            mode: mode_str.to_owned(),
+            app_name: app_name.clone(),
+            bundle_or_exe,
+            browser_domain: None,
+            applied_rule_id: None,
+            raw_text: transcript.text.clone(),
+            final_text: stage2_text.clone(),
+            language: transcript.detected_language.clone(),
+            stt_provider: transcript.provider_id.clone(),
+            llm_provider: None,
+            polish_note: None,
+            audio_ms,
+            stt_ms: transcript.latency_ms as i64,
+            llm_ms: 0,
+            paste_ms: 0,
+        };
+        let win = ActiveWindow {
+            app_name,
+            ..Default::default()
+        };
+        let cleanup_target = Some(self.resolve_llm_cleanup_target(&settings, None, &win).await);
+        let (saved_item, _) = persist_raw_then_polish(
+            &self.runtime.db,
+            &raw_insert,
+            cleanup_target,
+            None,
+            &stage2_text,
+        )
+        .await;
+
+        let saved = saved_item.ok_or_else(|| "Failed to save transcript to history.".to_owned())?;
+        let _ = archive_to_recent_ring(&self.runtime.data_root.join("recovery"), pcm_path);
+        self.emit_history_item(saved.clone());
+        Ok(saved)
     }
 
     async fn apply_silero_trim(&self, samples: &[f32]) -> Vec<f32> {
@@ -512,7 +731,7 @@ impl Orchestrator {
         settings: &AppSettings,
         samples_16k: &[f32],
         req: &SttRequest,
-    ) -> Result<core_voice::TranscriptResult, core_voice::VoiceError> {
+    ) -> Result<TranscriptResult, VoiceError> {
         if let Some(cloud_preset) = settings.cloud_stt {
             let key_name = match cloud_preset {
                 core_voice::CloudSttPreset::OpenAiTranscribe => "api_key_openai_stt",
@@ -547,17 +766,86 @@ impl Orchestrator {
         }
     }
 
-    async fn run_llm_cleanup(
+    async fn run_chunked_stt_from_output(
+        &self,
+        settings: &AppSettings,
+        stop_out: &CaptureStopOutput,
+        req: &SttRequest,
+        update_hud: bool,
+    ) -> Result<TranscriptResult, VoiceError> {
+        let silero = self
+            .runtime
+            .models
+            .installed_primary_file(core_voice::ModelId::SileroVadV6);
+        let cloud_provider = settings.cloud_stt.map(|preset| {
+            let key_name = match preset {
+                core_voice::CloudSttPreset::OpenAiTranscribe => "api_key_openai_stt",
+                core_voice::CloudSttPreset::DeepgramFlux => "api_key_deepgram_stt",
+                core_voice::CloudSttPreset::ElevenLabsScribe => "api_key_elevenlabs_stt",
+            };
+            let key = read_api_key(key_name).unwrap_or_default();
+            CloudStt::new(preset, key)
+        });
+        let provider: &dyn SttProvider = if let Some(ref c) = cloud_provider {
+            c
+        } else if supports_parakeet_language(req.language_hint.as_deref()) {
+            &self.runtime.parakeet
+        } else {
+            &self.runtime.whisper_turbo
+        };
+
+        let on_progress = |p: ChunkTranscodeProgress| {
+            if !update_hud {
+                return;
+            }
+            let pct = p
+                .total_samples
+                .filter(|&t| t > 0)
+                .map(|t| ((p.processed_samples * 100) / t).min(99));
+            let msg = match pct {
+                Some(pct) => format!("Transcribing part {} ({pct}%)", p.chunk_index),
+                None => format!("Transcribing part {}", p.chunk_index),
+            };
+            self.set_hud(HudState::Notice {
+                message: msg,
+                is_error: false,
+            });
+        };
+
+        if let Some(ref pcm_path) = stop_out.pcm_path
+            && let Ok(file) = File::open(pcm_path)
+        {
+            return transcribe_pcm16_reader_chunked(
+                provider,
+                file,
+                Some(stop_out.total_samples),
+                req.language_hint.clone(),
+                req.hotwords.clone(),
+                silero.as_deref(),
+                on_progress,
+            )
+            .await;
+        }
+
+        transcribe_16khz_chunked(
+            provider,
+            &stop_out.tail_samples,
+            req.language_hint.clone(),
+            req.hotwords.clone(),
+            silero.as_deref(),
+            on_progress,
+        )
+        .await
+    }
+
+    async fn resolve_llm_cleanup_target(
         &self,
         settings: &AppSettings,
         rule: Option<&AppRule>,
         window: &ActiveWindow,
-        raw_text: &str,
-    ) -> (String, Option<String>, i64, Option<String>) {
-        let cleanup_enabled = rule.is_none_or(|r| r.cleanup_level != "none");
-        let raw = |note: Option<&str>| (raw_text.to_owned(), None, 0, note.map(str::to_owned));
-        if !cleanup_enabled {
-            return raw(None);
+    ) -> LlmCleanupTarget {
+        if rule.is_some_and(|r| r.cleanup_level == "none") {
+            return LlmCleanupTarget::Skip { note: None };
         }
 
         let llm_cfg: &LlmConfig = &settings.llm;
@@ -567,15 +855,14 @@ impl Orchestrator {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| llm_cfg.remote_model(preset).to_owned());
 
-        let (provider, timeout): (Box<dyn LlmProvider>, Duration) = match preset {
-            LlmPreset::Off => return raw(None),
+        let (provider, timeout, is_local): (Arc<dyn LlmProvider>, Duration, bool) = match preset {
+            LlmPreset::Off => return LlmCleanupTarget::Skip { note: None },
             LlmPreset::Local => {
                 if !self.runtime.local_llm.is_available(llm_cfg.local_tier) {
-                    return raw(Some("Local AI model is not downloaded"));
+                    return LlmCleanupTarget::Skip {
+                        note: Some("Local AI model is not downloaded".into()),
+                    };
                 }
-                // Cold start: wait up to 10 s for the model to load. The load runs in a
-                // detached task, so this timeout never cancels a load in progress; the
-                // 4 s generation timeout below starts only after the model is ready.
                 let engine = Arc::clone(&self.runtime.local_llm);
                 let tier = llm_cfg.local_tier;
                 let load =
@@ -584,43 +871,54 @@ impl Orchestrator {
                     Ok(Ok(Ok(()))) => {}
                     Ok(Ok(Err(err))) => {
                         tracing::warn!("local AI could not start: {err}");
-                        return raw(Some("Local AI could not start"));
+                        return LlmCleanupTarget::Skip {
+                            note: Some("Local AI could not start".into()),
+                        };
                     }
                     Ok(Err(err)) => {
                         tracing::warn!("local AI load task failed: {err}");
-                        return raw(Some("Local AI could not start"));
+                        return LlmCleanupTarget::Skip {
+                            note: Some("Local AI could not start".into()),
+                        };
                     }
                     Err(_) => {
                         tracing::warn!(
                             "local AI still loading after {LOCAL_MODEL_LOAD_TIMEOUT:?}; using raw text"
                         );
-                        return raw(Some("Local AI was still loading"));
+                        return LlmCleanupTarget::Skip {
+                            note: Some("Local AI was still loading".into()),
+                        };
                     }
                 }
                 (
-                    Box::new(LocalLlmProvider::new(
+                    Arc::new(LocalLlmProvider::new(
                         Arc::clone(&self.runtime.local_llm),
                         llm_cfg.local_tier,
                     )),
                     LOCAL_POLISH_TIMEOUT,
+                    true,
                 )
             }
             LlmPreset::OpenRouter => {
                 let Some(key) = keyring_account_name(LlmPreset::OpenRouter).and_then(read_api_key)
                 else {
-                    return raw(Some("OpenRouter key is missing"));
+                    return LlmCleanupTarget::Skip {
+                        note: Some("OpenRouter key is missing".into()),
+                    };
                 };
                 (
-                    Box::new(OpenAiCompatProvider::openrouter(key, remote_model)),
+                    Arc::new(OpenAiCompatProvider::openrouter(key, remote_model)),
                     REMOTE_POLISH_TIMEOUT,
+                    false,
                 )
             }
             LlmPreset::Ollama => (
-                Box::new(OpenAiCompatProvider::ollama(
+                Arc::new(OpenAiCompatProvider::ollama(
                     llm_cfg.ollama_base_url.as_deref(),
                     remote_model,
                 )),
                 REMOTE_POLISH_TIMEOUT,
+                false,
             ),
         };
 
@@ -628,46 +926,19 @@ impl Orchestrator {
             Some(r) => PolishStyle::from_tone(&r.tone),
             None => settings.styles.style_for(classify_window(window)),
         };
-        let custom = rule.map_or("", |r| r.custom_prompt.as_str());
+        let custom_prompt = rule.map_or("", |r| r.custom_prompt.as_str()).to_owned();
         let app_label = match window.browser_domain.as_deref() {
             Some(domain) => format!("{} ({domain})", window.app_name),
             None => window.app_name.clone(),
         };
-        let request = LlmRequest {
-            task: if rule.is_some() {
-                LlmTask::AppRuleFormatting
-            } else {
-                LlmTask::DictationCleanup
-            },
-            system_prompt: build_cleanup_prompt(style, &app_label, custom),
-            user_text: raw_text.to_owned(),
-        };
 
-        match tokio::time::timeout(timeout, provider.complete(&request)).await {
-            Ok(Ok(resp)) => match sanitize_polish_output(raw_text, &resp.text) {
-                Some(text) => (
-                    text,
-                    Some(resp.provider_id.to_owned()),
-                    resp.latency_ms as i64,
-                    None,
-                ),
-                None => {
-                    tracing::warn!("AI Polish output rejected by guardrails; using raw text");
-                    raw(Some("AI Polish answer was rejected by the safety check"))
-                }
-            },
-            Ok(Err(err)) => {
-                tracing::warn!("AI Polish skipped ({err})");
-                raw(Some("AI Polish failed"))
-            }
-            Err(_) => {
-                tracing::warn!("AI Polish timed out after {timeout:?}; using raw text");
-                raw(Some(if timeout == LOCAL_POLISH_TIMEOUT {
-                    "AI Polish took longer than 4 s"
-                } else {
-                    "AI Polish took longer than 8 s"
-                }))
-            }
+        LlmCleanupTarget::Active {
+            provider,
+            style,
+            app_label,
+            custom_prompt,
+            timeout,
+            is_local,
         }
     }
 
@@ -853,4 +1124,238 @@ fn record_post_paste_corrections(
         let _ = db.record_learned_candidate(&old, &new, app_name, &pkey, false);
     }
     let _ = Duration::from_secs(1);
+}
+
+pub enum LlmCleanupTarget {
+    Skip {
+        note: Option<String>,
+    },
+    Active {
+        provider: Arc<dyn LlmProvider>,
+        style: PolishStyle,
+        app_label: String,
+        custom_prompt: String,
+        timeout: Duration,
+        is_local: bool,
+    },
+}
+
+/// Persists raw transcript into SQLite FIRST before attempting AI polish or paste,
+/// catching LLM errors, timeouts, AND panics cleanly without ever dropping the transcript.
+pub async fn persist_raw_then_polish(
+    db: &ContextDatabase,
+    raw_insert: &HistoryInsert,
+    cleanup_target: Option<LlmCleanupTarget>,
+    snippet_expansion: Option<String>,
+    stage2_text: &str,
+) -> (Option<HistoryItem>, String) {
+    let mut saved = match db.insert_history(raw_insert) {
+        Ok(item) => Some(item),
+        Err(err) => {
+            tracing::warn!("failed to persist initial raw history: {err}");
+            None
+        }
+    };
+
+    if let Some(expanded) = snippet_expansion {
+        if let Some(ref item) = saved
+            && let Ok(updated) = db.update_history_polish(item.id, &expanded, None, 0, None)
+        {
+            saved = Some(updated);
+        }
+        return (saved, expanded);
+    }
+
+    let outcome = match cleanup_target {
+        Some(LlmCleanupTarget::Active {
+            provider,
+            style,
+            app_label,
+            custom_prompt,
+            timeout,
+            is_local,
+        }) => {
+            let text_owned = stage2_text.to_owned();
+            match tokio::spawn(async move {
+                polish_text_safely(
+                    provider.as_ref(),
+                    style,
+                    &app_label,
+                    &custom_prompt,
+                    &text_owned,
+                    timeout,
+                    is_local,
+                )
+                .await
+            })
+            .await
+            {
+                Ok(out) => out,
+                Err(join_err) => {
+                    tracing::warn!("AI Polish task panicked or failed ({join_err}); kept raw text");
+                    SafePolishOutcome {
+                        text: stage2_text.to_owned(),
+                        provider_id: None,
+                        latency_ms: 0,
+                        polish_note: Some(
+                            "AI Polish crashed unexpectedly; kept raw transcript".into(),
+                        ),
+                    }
+                }
+            }
+        }
+        Some(LlmCleanupTarget::Skip { note }) => SafePolishOutcome {
+            text: stage2_text.to_owned(),
+            provider_id: None,
+            latency_ms: 0,
+            polish_note: note,
+        },
+        None => SafePolishOutcome {
+            text: stage2_text.to_owned(),
+            provider_id: None,
+            latency_ms: 0,
+            polish_note: None,
+        },
+    };
+
+    if let Some(ref item) = saved
+        && (outcome.text != item.final_text
+            || outcome.provider_id.is_some()
+            || outcome.polish_note.is_some())
+        && let Ok(updated) = db.update_history_polish(
+            item.id,
+            &outcome.text,
+            outcome.provider_id.as_deref(),
+            outcome.latency_ms,
+            outcome.polish_note.as_deref(),
+        )
+    {
+        saved = Some(updated);
+    }
+
+    (saved, outcome.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use core_voice::{LlmRequest, LlmResponse};
+
+    use super::*;
+
+    struct FailingMockLlm;
+    impl LlmProvider for FailingMockLlm {
+        fn preset(&self) -> LlmPreset {
+            LlmPreset::Local
+        }
+
+        fn complete<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _request: &'life1 LlmRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, VoiceError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(VoiceError::Provider("simulated outage".into())) })
+        }
+    }
+
+    struct PanickingMockLlm;
+    impl LlmProvider for PanickingMockLlm {
+        fn preset(&self) -> LlmPreset {
+            LlmPreset::Local
+        }
+
+        #[allow(clippy::panic)]
+        fn complete<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _request: &'life1 LlmRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, VoiceError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                panic!("simulated runtime panic inside mock LLM");
+            })
+        }
+    }
+
+    fn sample_insert(raw: &str) -> HistoryInsert {
+        HistoryInsert {
+            mode: "hands_free".into(),
+            app_name: "Notes".into(),
+            bundle_or_exe: "notes.exe".into(),
+            browser_domain: None,
+            applied_rule_id: None,
+            raw_text: raw.into(),
+            final_text: raw.into(),
+            language: Some("en".into()),
+            stt_provider: "parakeet-tdt-v3".into(),
+            llm_provider: None,
+            polish_note: None,
+            audio_ms: 10_000,
+            stt_ms: 400,
+            llm_ms: 0,
+            paste_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_history_is_persisted_even_when_mock_llm_fails_or_panics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = ContextDatabase::open(&dir.path().join("ctx.sqlite")).expect("open db");
+
+        let raw1 = "important note one from ten minute dictation";
+        let (saved_fail, final_fail) = persist_raw_then_polish(
+            &db,
+            &sample_insert(raw1),
+            Some(LlmCleanupTarget::Active {
+                provider: Arc::new(FailingMockLlm),
+                style: PolishStyle::Natural,
+                app_label: "Notes".into(),
+                custom_prompt: String::new(),
+                timeout: Duration::from_secs(1),
+                is_local: true,
+            }),
+            None,
+            raw1,
+        )
+        .await;
+        assert_eq!(final_fail, raw1);
+        let item1 = saved_fail.expect("failing LLM must still persist history");
+        assert_eq!(item1.raw_text, raw1);
+        assert_eq!(item1.final_text, raw1);
+        assert!(item1.polish_note.is_some());
+
+        let raw2 = "important note two surviving panic";
+        let (saved_panic, final_panic) = persist_raw_then_polish(
+            &db,
+            &sample_insert(raw2),
+            Some(LlmCleanupTarget::Active {
+                provider: Arc::new(PanickingMockLlm),
+                style: PolishStyle::Natural,
+                app_label: "Notes".into(),
+                custom_prompt: String::new(),
+                timeout: Duration::from_secs(1),
+                is_local: true,
+            }),
+            None,
+            raw2,
+        )
+        .await;
+        assert_eq!(final_panic, raw2);
+        let item2 = saved_panic.expect("panicking LLM must still persist history");
+        assert_eq!(item2.raw_text, raw2);
+        assert_eq!(item2.final_text, raw2);
+        assert!(item2.polish_note.is_some());
+
+        let rows = db.search_history("", 10).expect("search history");
+        assert_eq!(rows.len(), 2);
+    }
 }

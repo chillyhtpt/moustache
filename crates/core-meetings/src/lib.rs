@@ -7,6 +7,9 @@ pub mod segmenter;
 
 pub use import::{
     FileImportRequest, ImportContext, ImportError, ImportMode, ImportProgress, ImportResult,
-    ImportStage, LocalTranscriber, SpeakerEngine, SttModelChoice, Transcriber, TranscriptLine,
-    default_title, format_lines, run_file_import,
+    ImportStage, ImportTelemetry, LocalTranscriber, SpeakerEngine, SttModelChoice, Transcriber,
+    TranscriptLine, default_title, format_lines, run_file_import,
+};
+pub use notes::{
+    NotesGenerationResult, generate_notes, generate_notes_with_metadata, sanitize_and_dedupe_notes,
 };

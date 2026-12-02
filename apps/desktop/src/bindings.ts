@@ -32,6 +32,11 @@ export const commands = {
 	getAppInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo_Serialize>("get_app_info", undefined, options),
 	restartKeyboardHook: (options?: InvokeOptions) => __TAURI_INVOKE<HookHealth_Serialize>("restart_keyboard_hook", undefined, options),
 	openDataFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_folder", undefined, options),
+	openLogsFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_logs_folder", undefined, options),
+	getDiagnosticsReport: (tailLines: number | null, options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticsReport_Serialize>("get_diagnostics_report", { tailLines }, options),
+	acknowledgeCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<null>("acknowledge_crash_report", undefined, options),
+	exportDiagnosticsZip: (destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_diagnostics_zip", { destPath }, options),
+	connectClaudeCode: (options?: InvokeOptions) => __TAURI_INVOKE<string>("connect_claude_code", undefined, options),
 	clearDownloadedModels: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_downloaded_models", undefined, options),
 	uninstallMoustache: (options?: InvokeOptions) => __TAURI_INVOKE<null>("uninstall_moustache", undefined, options),
 	checkForUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateInfo_Serialize | null>("check_for_update", undefined, options),
@@ -60,9 +65,16 @@ export const commands = {
 	deleteMeeting: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_meeting", { id }, options),
 	/**  Renames a speaker; a remote voice is also enrolled for later meetings. */
 	renameMeetingSpeaker: (speakerId: number | null, name: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("rename_meeting_speaker", { speakerId, name }, options),
+	renameMeetingSpeakerV2: (speakerId: number | null, name: string, rememberVoice: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("rename_meeting_speaker_v2", { speakerId, name, rememberVoice }, options),
+	reassignMeetingSegment: (meetingId: number | null, segmentId: number | null, targetSpeakerId: number | null, newLabel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<MeetingSpeaker_Serialize>("reassign_meeting_segment", { meetingId, segmentId, targetSpeakerId, newLabel }, options),
 	regenerateMeetingNotes: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("regenerate_meeting_notes", { id }, options),
 	meetingMarkdown: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("meeting_markdown", { id }, options),
+	finishVoiceSampleCapture: (name: string, isSelf: boolean, profileId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerProfile[]>("finish_voice_sample_capture", { name, isSelf, profileId }, options),
+	enrollVoiceFromFile: (path: string, name: string, isSelf: boolean, profileId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerProfile[]>("enroll_voice_from_file", { path, name, isSelf, profileId }, options),
 	listSpeakerProfiles: (options?: InvokeOptions) => __TAURI_INVOKE<SpeakerProfile[]>("list_speaker_profiles", undefined, options),
+	listSpeakerSamples: (profileId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerSample[]>("list_speaker_samples", { profileId }, options),
+	renameSpeakerProfile: (profileId: number | null, name: string, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerProfile[]>("rename_speaker_profile", { profileId, name }, options),
+	deleteSpeakerSample: (sampleId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerProfile[]>("delete_speaker_sample", { sampleId }, options),
 	deleteSpeakerProfile: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerProfile[]>("delete_speaker_profile", { id }, options),
 	/**  Call prompt window: the detected app name, or `None`. */
 	getDetectedCall: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_detected_call", undefined, options),
@@ -71,6 +83,10 @@ export const commands = {
 	startFileImport: (options: FileImportOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<string>("start_file_import", { options }, _options),
 	cancelFileImport: (jobId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_file_import", { jobId }, options),
 	getFileImport: (options?: InvokeOptions) => __TAURI_INVOKE<ImportProgress_Serialize | null>("get_file_import", undefined, options),
+	getRecoveryRecording: (options?: InvokeOptions) => __TAURI_INVOKE<RecoveryRecording | null>("get_recovery_recording", undefined, options),
+	transcribeRecoveryRecording: (pcmPath: string, options?: InvokeOptions) => __TAURI_INVOKE<HistoryItem_Serialize>("transcribe_recovery_recording", { pcmPath }, options),
+	exportRecoveryWav: (pcmPath: string, wavPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_recovery_wav", { pcmPath, wavPath }, options),
+	discardRecoveryRecording: (pcmPath: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("discard_recovery_recording", { pcmPath }, options),
 };
 
 /** Events */
@@ -78,6 +94,7 @@ export const events = {
 	callDetectedEvent: makeEvent<CallDetectedEvent, CallDetectedEvent>("call-detected-event"),
 	downloadProgressEvent: makeEvent<DownloadProgressEvent, DownloadProgressEvent>("download-progress-event"),
 	fileImportProgressEvent: makeEvent<FileImportProgressEvent_Serialize, FileImportProgressEvent_Deserialize>("file-import-progress-event"),
+	fileImportTelemetryEvent: makeEvent<FileImportTelemetryEvent, FileImportTelemetryEvent>("file-import-telemetry-event"),
 	hudStateChangedEvent: makeEvent<HudStateChangedEvent, HudStateChangedEvent>("hud-state-changed-event"),
 	meetingSegmentEvent: makeEvent<MeetingSegmentEvent_Serialize, MeetingSegmentEvent_Deserialize>("meeting-segment-event"),
 	meetingStateEvent: makeEvent<MeetingStateEvent_Serialize, MeetingStateEvent_Deserialize>("meeting-state-event"),
@@ -123,6 +140,8 @@ export type AppInfo_Deserialize = {
 	cliPath?: string | null,
 	/**  Global keyboard hook diagnostic status. */
 	hookHealth: HookHealth_Deserialize,
+	/**  True when Wispr Flow is detected (competing Caps Lock hook risk). */
+	wisprFlowDetected: boolean,
 };
 
 export type AppInfo_Serialize = {
@@ -137,6 +156,8 @@ export type AppInfo_Serialize = {
 	cliPath: string | null,
 	/**  Global keyboard hook diagnostic status. */
 	hookHealth: HookHealth_Serialize,
+	/**  True when Wispr Flow is detected (competing Caps Lock hook risk). */
+	wisprFlowDetected: boolean,
 };
 
 export type AppRule = AppRule_Serialize | AppRule_Deserialize;
@@ -175,7 +196,7 @@ export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize;
 
 export type AppSettings_Deserialize = {
 	gestures?: GestureConfig,
-	paste?: PasteConfig,
+	paste?: PasteConfig_Deserialize,
 	llm?: LlmConfig_Deserialize,
 	hud?: HudPosition,
 	selectedInputDevice?: string | null,
@@ -201,7 +222,7 @@ export type AppSettings_Deserialize = {
 
 export type AppSettings_Serialize = {
 	gestures: GestureConfig,
-	paste: PasteConfig,
+	paste: PasteConfig_Serialize,
 	llm: LlmConfig_Serialize,
 	hud: HudPosition,
 	selectedInputDevice: string | null,
@@ -286,6 +307,44 @@ export type DetectedCall = {
 
 export type DiagnosticLevel = "info" | "warning";
 
+/**
+ *  Sanitized diagnostics report shared by Settings UI, `moustache-cli diagnostics`,
+ *  and the `get_diagnostics` MCP tool. Zero transcripts, keys, or clipboard data.
+ */
+export type DiagnosticsReport = DiagnosticsReport_Serialize | DiagnosticsReport_Deserialize;
+
+/**
+ *  Sanitized diagnostics report shared by Settings UI, `moustache-cli diagnostics`,
+ *  and the `get_diagnostics` MCP tool. Zero transcripts, keys, or clipboard data.
+ */
+export type DiagnosticsReport_Deserialize = {
+	appVersion: string,
+	os: string,
+	logsDir: string,
+	previousUncleanExit: boolean,
+	hasUnacknowledgedCrash: boolean,
+	latestCrashSummary?: string | null,
+	latestCrashFile?: string | null,
+	crashFiles: string[],
+	recentLogLines: string[],
+};
+
+/**
+ *  Sanitized diagnostics report shared by Settings UI, `moustache-cli diagnostics`,
+ *  and the `get_diagnostics` MCP tool. Zero transcripts, keys, or clipboard data.
+ */
+export type DiagnosticsReport_Serialize = {
+	appVersion: string,
+	os: string,
+	logsDir: string,
+	previousUncleanExit: boolean,
+	hasUnacknowledgedCrash: boolean,
+	latestCrashSummary: string | null,
+	latestCrashFile: string | null,
+	crashFiles: string[],
+	recentLogLines: string[],
+};
+
 export type DictionaryEntry = DictionaryEntry_Serialize | DictionaryEntry_Deserialize;
 
 export type DictionaryEntry_Deserialize = {
@@ -322,6 +381,8 @@ export type FileImportOptions_Deserialize = {
 	/**  `None` = auto-detect. */
 	language?: string | null,
 	title?: string | null,
+	/**  Optional known speaker count (`> 0`) for diarization clustering. */
+	numSpeakers?: number | null,
 };
 
 export type FileImportOptions_Serialize = {
@@ -331,6 +392,8 @@ export type FileImportOptions_Serialize = {
 	/**  `None` = auto-detect. */
 	language: string | null,
 	title: string | null,
+	/**  Optional known speaker count (`> 0`) for diarization clustering. */
+	numSpeakers: number | null,
 };
 
 export type FileImportProgressEvent = FileImportProgressEvent_Serialize | FileImportProgressEvent_Deserialize;
@@ -338,6 +401,11 @@ export type FileImportProgressEvent = FileImportProgressEvent_Serialize | FileIm
 export type FileImportProgressEvent_Deserialize = ImportProgress_Deserialize;
 
 export type FileImportProgressEvent_Serialize = ImportProgress_Serialize;
+
+export type FileImportTelemetryEvent = {
+	jobId: string,
+	telemetry: ImportTelemetry,
+};
 
 export type FileInspection = FileInspection_Serialize | FileInspection_Deserialize;
 
@@ -389,6 +457,10 @@ export type HistoryItem_Deserialize = {
 	llmProvider?: string | null,
 	/**  Set when AI Polish was expected but the raw text was used (for example a timeout). */
 	polishNote?: string | null,
+	audioMs: number | null,
+	sttMs: number | null,
+	llmMs: number | null,
+	pasteMs: number | null,
 };
 
 export type HistoryItem_Serialize = {
@@ -403,6 +475,10 @@ export type HistoryItem_Serialize = {
 	llmProvider: string | null,
 	/**  Set when AI Polish was expected but the raw text was used (for example a timeout). */
 	polishNote: string | null,
+	audioMs: number | null,
+	sttMs: number | null,
+	llmMs: number | null,
+	pasteMs: number | null,
 };
 
 export type HistoryStats = {
@@ -479,6 +555,18 @@ export type ImportProgress_Serialize = {
 };
 
 export type ImportStage = "decoding" | "detecting_speakers" | "transcribing" | "summarizing" | "completed" | "cancelled" | "failed";
+
+export type ImportTelemetry = {
+	decodeMs: number | null,
+	diarizeMs: number | null,
+	sttMs: number | null,
+	summarizeMs: number | null,
+	segmentCount: number,
+	speakerCount: number,
+	engineUsed: string,
+	threadsUsed: number,
+	notesLoopDetected: boolean,
+};
 
 export type LearnedCandidate = {
 	id: number | null,
@@ -594,6 +682,7 @@ export type MeetingSpeaker_Deserialize = {
 	label: string,
 	profileId?: number | null,
 	isSelf: boolean,
+	matchConfidence: string,
 };
 
 export type MeetingSpeaker_Serialize = {
@@ -601,6 +690,7 @@ export type MeetingSpeaker_Serialize = {
 	label: string,
 	profileId: number | null,
 	isSelf: boolean,
+	matchConfidence: string,
 };
 
 /**  The active meeting changed (`None` = no meeting is recording). */
@@ -676,13 +766,22 @@ export type ModelStatus = {
 	downloadedBytes: number | null,
 };
 
-export type PasteConfig = {
-	/**
-	 *  Settle window (400–600 ms recommended) before restoring previous clipboard contents
-	 *  so slow readers (Word, Outlook, Electron apps) consume the pasted text first.
-	 */
+export type PasteConfig = PasteConfig_Serialize | PasteConfig_Deserialize;
+
+export type PasteConfig_Deserialize = {
+	/**  Settle window before restoring previous clipboard contents cleanly on a background timer. */
 	restoreDelayMs: number,
 	restoreClipboard: boolean,
+	/**  Restore the window that held focus when dictation started before sending Ctrl+V. */
+	pasteIntoOriginalApp?: boolean,
+};
+
+export type PasteConfig_Serialize = {
+	/**  Settle window before restoring previous clipboard contents cleanly on a background timer. */
+	restoreDelayMs: number,
+	restoreClipboard: boolean,
+	/**  Restore the window that held focus when dictation started before sending Ctrl+V. */
+	pasteIntoOriginalApp: boolean,
 };
 
 export type PermissionGrant = "granted" | "denied" | "notRequired";
@@ -702,6 +801,18 @@ export type PolishTestResult = {
 	output: string,
 	latencyMs: number | null,
 	provider: string,
+};
+
+/**  Summary of an unfinalized dictation recording discovered on disk after a crash. */
+export type RecoveryRecording = {
+	pcmPath: string,
+	startedAtUnix: number | null,
+	durationMs: number | null,
+	sampleCount: number | null,
+	language: string,
+	appName: string,
+	mode: string,
+	sizeBytes: number | null,
 };
 
 export type ResidencyTier = 
@@ -746,6 +857,14 @@ export type SpeakerProfile = {
 	id: number | null,
 	name: string,
 	samples: number,
+	isSelf: boolean,
+	updatedAt: number | null,
+};
+
+export type SpeakerSample = {
+	id: number | null,
+	durationMs: number | null,
+	createdAt: number | null,
 };
 
 export type SttModelChoice = 

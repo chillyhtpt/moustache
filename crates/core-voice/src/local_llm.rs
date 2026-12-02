@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 
 use crate::lifecycle::FileModelManager;
 use crate::llm::{
-    LlmPreset, LlmProvider, LlmRequest, LlmResponse, LocalLlmTier, POLISH_TEMPERATURE,
+    LlmPreset, LlmProvider, LlmRequest, LlmResponse, LlmTask, LocalLlmTier, POLISH_TEMPERATURE,
     build_messages, max_tokens_for,
 };
 use crate::{ModelId, ResidencyTier, VoiceError};
@@ -409,15 +409,31 @@ impl LocalLlmEngine {
     ) -> Result<LlmResponse, VoiceError> {
         let started = Instant::now();
         let (port, token) = self.ensure_ready(tier).await?;
-        let body = json!({
-            "model": "moustache-local",
-            "messages": build_messages(request),
-            "temperature": POLISH_TEMPERATURE,
-            "top_p": 0.9,
-            "max_tokens": max_tokens_for(&request.user_text),
-            "stream": false,
-            "chat_template_kwargs": {"enable_thinking": false},
-        });
+        let body = if request.task == LlmTask::MeetingNotesSummary {
+            json!({
+                "model": "moustache-local",
+                "messages": build_messages(request),
+                "temperature": 0.2,
+                "top_p": 0.9,
+                "repeat_penalty": 1.18,
+                "repeat_last_n": 128,
+                "frequency_penalty": 0.35,
+                "presence_penalty": 0.2,
+                "max_tokens": 1024,
+                "stream": false,
+                "chat_template_kwargs": {"enable_thinking": false},
+            })
+        } else {
+            json!({
+                "model": "moustache-local",
+                "messages": build_messages(request),
+                "temperature": POLISH_TEMPERATURE,
+                "top_p": 0.9,
+                "max_tokens": max_tokens_for(&request.user_text),
+                "stream": false,
+                "chat_template_kwargs": {"enable_thinking": false},
+            })
+        };
         let resp: serde_json::Value = self
             .client
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))

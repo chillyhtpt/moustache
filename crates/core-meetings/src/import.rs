@@ -25,22 +25,24 @@ use core_context::{
 use core_voice::{
     DiarizationTurn, DiarizeOptions, LlmProvider, LocalParakeetStt, LocalWhisperTurboStt,
     MeetingModels, SileroVadSession, SpeakerMatcher, SttRequest, VadDetector,
-    supports_parakeet_language,
+    postprocess_diarization_turns, recommended_cpu_threads, supports_parakeet_language,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use crate::notes::generate_notes;
+use crate::notes::generate_notes_with_metadata;
 use crate::segmenter::{FRAME, Segmenter, energy_is_speech};
 
 /// Diarization holds the whole recording in RAM (4 bytes per sample).
 pub const MAX_DIARIZE_SECONDS: f64 = 3.0 * 3600.0;
-/// Longest audio piece sent to speech recognition at once.
+/// Longest audio piece sent to speech recognition at once (~25 s).
 const MAX_STT_SECONDS: f32 = 25.0;
-/// Same-speaker turns closer than this are joined into one line.
-const JOIN_GAP_SECONDS: f32 = 0.6;
+/// Same-speaker turns closer than this are joined into one line (improves Dutch context).
+const JOIN_GAP_SECONDS: f32 = 1.5;
 /// Voiceprint sample length per speaker.
 const VOICEPRINT_SECONDS: usize = 30;
+/// Minimum clean segment duration before enrolling a voiceprint.
+const MIN_VOICEPRINT_TURN_SECONDS: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +115,26 @@ pub struct FileImportRequest {
     pub title: Option<String>,
     pub save: bool,
     pub summarize: bool,
+    /// Optional known speaker count (`> 0`) for clustering.
+    pub num_speakers: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTelemetry {
+    #[specta(type = f64)]
+    pub decode_ms: i64,
+    #[specta(type = f64)]
+    pub diarize_ms: i64,
+    #[specta(type = f64)]
+    pub stt_ms: i64,
+    #[specta(type = f64)]
+    pub summarize_ms: i64,
+    pub segment_count: u32,
+    pub speaker_count: u32,
+    pub engine_used: String,
+    pub threads_used: i32,
+    pub notes_loop_detected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -140,6 +162,7 @@ pub struct ImportResult {
     pub speakers: Vec<String>,
     pub lines: Vec<TranscriptLine>,
     pub notes: Option<String>,
+    pub telemetry: ImportTelemetry,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -170,6 +193,13 @@ pub trait Transcriber: Send + Sync {
 pub trait SpeakerEngine: Send + Sync {
     fn installed(&self) -> bool;
     async fn diarize(&self, samples_16k: Vec<f32>) -> Result<Vec<DiarizationTurn>, String>;
+    async fn diarize_with_count(
+        &self,
+        samples_16k: Vec<f32>,
+        _num_speakers: Option<i32>,
+    ) -> Result<Vec<DiarizationTurn>, String> {
+        self.diarize(samples_16k).await
+    }
     async fn voiceprint(&self, samples_16k: Vec<f32>) -> Result<Option<Vec<f32>>, String>;
 }
 
@@ -211,6 +241,20 @@ impl SpeakerEngine for Arc<MeetingModels> {
 
     async fn diarize(&self, samples_16k: Vec<f32>) -> Result<Vec<DiarizationTurn>, String> {
         MeetingModels::diarize(self, samples_16k, DiarizeOptions::default())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn diarize_with_count(
+        &self,
+        samples_16k: Vec<f32>,
+        num_speakers: Option<i32>,
+    ) -> Result<Vec<DiarizationTurn>, String> {
+        let opts = DiarizeOptions {
+            num_speakers: num_speakers.filter(|n| *n > 0),
+            ..Default::default()
+        };
+        MeetingModels::diarize(self, samples_16k, opts)
             .await
             .map_err(|e| e.to_string())
     }
@@ -424,6 +468,7 @@ async fn run_inner(
     let matcher = PhoneticMatcher::new();
 
     // 1. Decode to a scratch file (removed when `pcm` drops, on every path).
+    let decode_started = Instant::now();
     rep.report(ImportStage::Decoding, 0.0);
     let pcm: ScratchPcm = {
         let path = req.path.clone();
@@ -462,12 +507,15 @@ async fn run_inner(
         }
     };
     check(cancel)?;
+    let decode_ms = decode_started.elapsed().as_millis() as i64;
     let duration = pcm.duration_seconds();
 
     let mut speakers: Vec<(String, Option<i64>, Option<Vec<f32>>)> = Vec::new();
+    let mut speaker_confidences: Vec<String> = Vec::new();
     let mut segments: Vec<(usize, i64, i64, String)> = Vec::new();
+    let mut diarize_ms: i64 = 0;
 
-    match req.mode {
+    let stt_ms: i64 = match req.mode {
         ImportMode::Meeting => {
             if duration > MAX_DIARIZE_SECONDS {
                 return Err(ImportError::Failed(
@@ -475,23 +523,27 @@ async fn run_inner(
                         .into(),
                 ));
             }
+            let diarize_started = Instant::now();
             rep.report(ImportStage::DetectingSpeakers, 0.05);
             let samples = pcm
                 .read_all()
                 .map_err(|e| ImportError::Failed(e.to_string()))?;
-            let turns = ctx
+            let raw_turns = ctx
                 .speakers
-                .diarize(samples.clone())
+                .diarize_with_count(samples.clone(), req.num_speakers)
                 .await
                 .map_err(ImportError::Failed)?;
+            let turns = postprocess_diarization_turns(&raw_turns);
             check(cancel)?;
             rep.report(ImportStage::DetectingSpeakers, 0.7);
 
-            // Voiceprints per cluster, matched against enrolled voices.
-            let enrolled: Vec<(i64, String, Vec<f32>)> =
-                ctx.db.speaker_voiceprints().unwrap_or_default();
-            let prints: Vec<(i64, Vec<f32>)> =
-                enrolled.iter().map(|(id, _, e)| (*id, e.clone())).collect();
+            // Voiceprints per cluster, matched against enrolled voices using >= 0.65 similarity & >= 0.08 margin.
+            let enrolled: Vec<(i64, String, bool, Vec<f32>)> =
+                ctx.db.speaker_voiceprint_samples().unwrap_or_default();
+            let prints: Vec<(i64, Vec<f32>)> = enrolled
+                .iter()
+                .map(|(id, _, _, e)| (*id, e.clone()))
+                .collect();
             let mut clusters: Vec<i32> = turns.iter().map(|t| t.speaker).collect();
             clusters.sort_unstable();
             clusters.dedup();
@@ -511,8 +563,14 @@ async fn run_inner(
             let mut number = 1;
             for c in &clusters {
                 check(cancel)?;
+                let has_clean_long_turn = turns.iter().any(|t| {
+                    t.speaker == *c && (t.end_s - t.start_s) >= MIN_VOICEPRINT_TURN_SECONDS
+                });
                 let mut audio = Vec::new();
                 for t in turns.iter().filter(|t| t.speaker == *c) {
+                    if has_clean_long_turn && (t.end_s - t.start_s) < MIN_VOICEPRINT_TURN_SECONDS {
+                        continue;
+                    }
                     audio.extend_from_slice(slice_seconds(&samples, t.start_s, t.end_s));
                     if audio.len() >= VOICEPRINT_SECONDS * 16_000 {
                         audio.truncate(VOICEPRINT_SECONDS * 16_000);
@@ -524,26 +582,31 @@ async fn run_inner(
                     .as_ref()
                     .and_then(|p| SpeakerMatcher::default().best_match(&prints, p))
                     .filter(|m| used_profiles.insert(m.profile_id));
-                let (label, profile) = match matched {
+                let (label, profile, confidence) = match matched {
                     Some(m) => (
                         enrolled
                             .iter()
-                            .find(|(id, _, _)| *id == m.profile_id)
-                            .map(|(_, n, _)| n.clone())
+                            .find(|(id, _, _, _)| *id == m.profile_id)
+                            .map(|(_, n, _, _)| n.clone())
                             .unwrap_or_default(),
                         Some(m.profile_id),
+                        "high".to_owned(),
                     ),
                     None => {
                         let l = format!("Speaker {number}");
                         number += 1;
-                        (l, None)
+                        let conf = if prints.is_empty() { "high" } else { "low" };
+                        (l, None, conf.to_owned())
                     }
                 };
                 index_of.insert(*c, speakers.len());
                 speakers.push((label, profile, print));
+                speaker_confidences.push(confidence);
             }
+            diarize_ms = diarize_started.elapsed().as_millis() as i64;
             rep.report(ImportStage::DetectingSpeakers, 1.0);
 
+            let stt_started = Instant::now();
             let pieces = plan_pieces(&turns);
             let total = pieces.len().max(1);
             for (i, p) in pieces.iter().enumerate() {
@@ -565,9 +628,11 @@ async fn run_inner(
                 }
                 rep.report(ImportStage::Transcribing, (i + 1) as f32 / total as f32);
             }
+            stt_started.elapsed().as_millis() as i64
         }
         ImportMode::Memo => {
             speakers.push(("Speaker".into(), None, None));
+            speaker_confidences.push("high".into());
             let mut vad = ctx
                 .vad_model
                 .as_deref()
@@ -592,7 +657,7 @@ async fn run_inner(
                                 .process_512_samples(frame)
                                 .map(|d| d.is_speech)
                                 .unwrap_or_else(|_| energy_is_speech(frame));
-                            let _ = v.drain_speech();
+                            v.discard_pending_segments();
                             s
                         }
                         None => energy_is_speech(frame),
@@ -609,6 +674,7 @@ async fn run_inner(
                 return Err(ImportError::Cancelled);
             }
             pieces.extend(seg.flush());
+            let stt_started = Instant::now();
             let total = pieces.len().max(1);
             for (i, p) in pieces.iter().enumerate() {
                 check(cancel)?;
@@ -623,8 +689,9 @@ async fn run_inner(
                 }
                 rep.report(ImportStage::Transcribing, (i + 1) as f32 / total as f32);
             }
+            stt_started.elapsed().as_millis() as i64
         }
-    }
+    };
     drop(pcm);
     check(cancel)?;
 
@@ -644,19 +711,54 @@ async fn run_inner(
         .collect();
 
     let mut notes = None;
+    let mut summarize_ms: i64 = 0;
+    let mut notes_loop_detected = false;
     if req.summarize
         && let Some(provider) = ctx.notes
         && !lines.is_empty()
     {
+        let sum_started = Instant::now();
         rep.report(ImportStage::Summarizing, 0.1);
         let transcript = format_lines(&lines);
-        match generate_notes(provider, "", &transcript).await {
-            Ok(n) => notes = Some(n),
+        match generate_notes_with_metadata(provider, "", &transcript).await {
+            Ok(n) => {
+                notes_loop_detected = n.loop_detected;
+                notes = Some(n.markdown);
+            }
             Err(e) => tracing::warn!("summary skipped: {e}"),
         }
         check(cancel)?;
+        summarize_ms = sum_started.elapsed().as_millis() as i64;
         rep.report(ImportStage::Summarizing, 1.0);
     }
+
+    let engine_used = match model {
+        SttModelChoice::Whisper => "whisper".to_owned(),
+        _ => "parakeet".to_owned(),
+    };
+    let telemetry = ImportTelemetry {
+        decode_ms,
+        diarize_ms,
+        stt_ms,
+        summarize_ms,
+        segment_count: lines.len() as u32,
+        speaker_count: speakers.len() as u32,
+        engine_used: engine_used.clone(),
+        threads_used: recommended_cpu_threads(),
+        notes_loop_detected,
+    };
+    tracing::info!(
+        decode_ms = telemetry.decode_ms,
+        diarize_ms = telemetry.diarize_ms,
+        stt_ms = telemetry.stt_ms,
+        summarize_ms = telemetry.summarize_ms,
+        segment_count = telemetry.segment_count,
+        speaker_count = telemetry.speaker_count,
+        engine = %telemetry.engine_used,
+        threads = telemetry.threads_used,
+        loop_detected = telemetry.notes_loop_detected,
+        "file transcription finished"
+    );
 
     let meeting_id = if req.save {
         Some(
@@ -670,6 +772,7 @@ async fn run_inner(
                     source_file: file_name.to_owned(),
                     duration_ms: (duration * 1000.0) as i64,
                     speakers: speakers.clone(),
+                    speaker_confidences,
                     segments,
                     ai_notes: notes.clone(),
                 })
@@ -685,13 +788,11 @@ async fn run_inner(
         source_file: file_name.to_owned(),
         duration_seconds: duration,
         mode: req.mode,
-        model: match model {
-            SttModelChoice::Whisper => "whisper".into(),
-            _ => "parakeet".into(),
-        },
+        model: engine_used,
         speakers: speakers.into_iter().map(|s| s.0).collect(),
         lines,
         notes,
+        telemetry,
     })
 }
 

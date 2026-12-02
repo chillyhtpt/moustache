@@ -29,7 +29,8 @@ use core_platform::{DetectedCall, probe_active_call};
 use core_voice::{
     DiarizationTurn, DiarizeOptions, LlmPreset, LlmProvider, LocalLlmProvider, MeetingModels,
     ModelId, OpenAiCompatProvider, SileroVadSession, SpeakerMatcher, SttRequest, VadDetector,
-    cosine_similarity, keyring_account_name, read_api_key, supports_parakeet_language,
+    cosine_similarity, keyring_account_name, postprocess_diarization_turns, read_api_key,
+    supports_parakeet_language,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -37,7 +38,7 @@ use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 
 use crate::AppRuntime;
-use core_meetings::notes::generate_notes;
+use core_meetings::notes::generate_notes_with_metadata;
 use core_meetings::segmenter::{FRAME, Segmenter, SpeechSegment, energy_is_speech};
 
 /// Same speaker within one meeting when the voiceprints are this similar.
@@ -175,8 +176,8 @@ impl StreamSplitter {
                         .process_512_samples(&frame)
                         .map(|d| d.is_speech)
                         .unwrap_or_else(|_| energy_is_speech(&frame));
-                    // The segmenter keeps its own audio; drop sherpa's copy.
-                    let _ = vad.drain_speech();
+                    // The segmenter keeps its own audio; discard sherpa's buffered copy cleanly.
+                    vad.discard_pending_segments();
                     s
                 }
                 None => energy_is_speech(&frame),
@@ -322,6 +323,7 @@ impl MeetingEngine {
                 label: "You".into(),
                 profile_id: None,
                 is_self: true,
+                match_confidence: "high".into(),
             })
         } else {
             None
@@ -456,8 +458,11 @@ impl MeetingEngine {
             last_remote: None,
             next_number: 1,
         };
-        let enrolled = self.runtime.db.speaker_voiceprints().unwrap_or_default();
-        let enrolled: Vec<(i64, String, Vec<f32>)> = enrolled;
+        let enrolled = self
+            .runtime
+            .db
+            .speaker_voiceprint_samples()
+            .unwrap_or_default();
         while let Some(job) = jobs.recv().await {
             match job {
                 Job::Segment(stream, seg) => {
@@ -485,7 +490,7 @@ impl MeetingEngine {
         stream: Stream,
         seg: SpeechSegment,
         speakers: &mut SessionSpeakers,
-        enrolled: &[(i64, String, Vec<f32>)],
+        enrolled: &[(i64, String, bool, Vec<f32>)],
     ) {
         let settings = self
             .runtime
@@ -552,19 +557,29 @@ impl MeetingEngine {
         &self,
         id: i64,
         label: String,
+        is_self: bool,
         profile_id: Option<i64>,
         embedding: Option<&[f32]>,
+        match_confidence: &str,
     ) -> Option<MeetingSpeaker> {
         let sid = self
             .runtime
             .db
-            .add_meeting_speaker(id, &label, false, profile_id, embedding)
+            .add_meeting_speaker_with_confidence(
+                id,
+                &label,
+                is_self,
+                profile_id,
+                embedding,
+                match_confidence,
+            )
             .ok()?;
         Some(MeetingSpeaker {
             id: sid,
             label,
             profile_id,
-            is_self: false,
+            is_self,
+            match_confidence: match_confidence.to_owned(),
         })
     }
 
@@ -573,7 +588,7 @@ impl MeetingEngine {
         id: i64,
         samples: &[f32],
         speakers: &mut SessionSpeakers,
-        enrolled: &[(i64, String, Vec<f32>)],
+        enrolled: &[(i64, String, bool, Vec<f32>)],
     ) -> Option<MeetingSpeaker> {
         let embedding = if self.models.is_installed() {
             self.models.embed(samples.to_vec()).await.ok().flatten()
@@ -591,7 +606,7 @@ impl MeetingEngine {
                 } else {
                     "Speaker 1"
                 };
-                speakers.fallback = self.new_speaker(id, label.into(), None, None);
+                speakers.fallback = self.new_speaker(id, label.into(), false, None, None, "high");
             }
             return speakers.fallback.clone();
         };
@@ -617,32 +632,33 @@ impl MeetingEngine {
             return Some(speakers.others[i].0.clone());
         }
 
-        // 2) An enrolled voice from an earlier meeting.
-        let prints: Vec<(i64, Vec<f32>)> =
-            enrolled.iter().map(|(p, _, e)| (*p, e.clone())).collect();
+        // 2) An enrolled voice from an earlier meeting or voice enrollment.
+        let prints: Vec<(i64, Vec<f32>)> = enrolled
+            .iter()
+            .map(|(p, _, _, e)| (*p, e.clone()))
+            .collect();
         let matched = SpeakerMatcher::default().best_match(&prints, &emb);
-        let (label, profile_id) = match matched {
+        let (label, is_self, profile_id, confidence) = match matched {
             Some(m) => match speakers.speaker_by_profile(m.profile_id) {
                 Some(i) => {
                     speakers.last_remote = Some(i);
                     return Some(speakers.others[i].0.clone());
                 }
-                None => (
-                    enrolled
-                        .iter()
-                        .find(|(p, _, _)| *p == m.profile_id)
-                        .map(|(_, n, _)| n.clone())
-                        .unwrap_or_default(),
-                    Some(m.profile_id),
-                ),
+                None => {
+                    let meta = enrolled.iter().find(|(p, _, _, _)| *p == m.profile_id);
+                    let name = meta.map(|(_, n, _, _)| n.clone()).unwrap_or_default();
+                    let self_flag = meta.is_some_and(|(_, _, is_self, _)| *is_self);
+                    (name, self_flag, Some(m.profile_id), "high")
+                }
             },
             None => {
                 let n = speakers.next_number;
                 speakers.next_number += 1;
-                (format!("Speaker {n}"), None)
+                let conf = if prints.is_empty() { "high" } else { "low" };
+                (format!("Speaker {n}"), false, None, conf)
             }
         };
-        let speaker = self.new_speaker(id, label, profile_id, Some(&emb))?;
+        let speaker = self.new_speaker(id, label, is_self, profile_id, Some(&emb), confidence)?;
         speakers.others.push((speaker.clone(), emb, 1));
         speakers.last_remote = Some(speakers.others.len() - 1);
         Some(speaker)
@@ -687,11 +703,12 @@ impl MeetingEngine {
         if samples.len() > 16_000 * MAX_REFINE_SECONDS {
             return Err("recording is longer than 3 hours".into());
         }
-        let turns = self
+        let raw_turns = self
             .models
             .diarize(samples.clone(), DiarizeOptions::default())
             .await
             .map_err(|e| e.to_string())?;
+        let turns = postprocess_diarization_turns(&raw_turns);
         let plan = plan_reassignment(&detail, &turns);
         if plan.segment_cluster.is_empty() {
             return Ok(());
@@ -704,19 +721,58 @@ impl MeetingEngine {
             .iter()
             .map(|(c, s)| (*c, *s))
             .collect();
+        let enrolled = self
+            .runtime
+            .db
+            .speaker_voiceprint_samples()
+            .unwrap_or_default();
+        let prints: Vec<(i64, Vec<f32>)> = enrolled
+            .iter()
+            .map(|(p, _, _, e)| (*p, e.clone()))
+            .collect();
+        let matcher = SpeakerMatcher::default();
         let first = detail
             .speakers
             .iter()
             .filter(|s| s.label.starts_with("Speaker "))
             .count()
             + 1;
-        for (next, cluster) in (first..).zip(&plan.unmapped_clusters) {
+        let mut unknown_num = first;
+        for cluster in &plan.unmapped_clusters {
             let audio = cluster_audio(&samples, &turns, *cluster, 30);
-            let emb = self.models.embed(audio).await.ok().flatten();
+            let emb = if audio.len() >= 16_000 * 3 {
+                self.models.embed(audio).await.ok().flatten()
+            } else {
+                None
+            };
+            let matched = emb.as_ref().and_then(|e| matcher.best_match(&prints, e));
+            let (label, is_self, profile_id, confidence) = match matched {
+                Some(m) => {
+                    let meta = enrolled.iter().find(|(p, _, _, _)| *p == m.profile_id);
+                    let name = meta
+                        .map(|(_, n, _, _)| n.clone())
+                        .unwrap_or_else(|| format!("Speaker {unknown_num}"));
+                    let self_flag = meta.is_some_and(|(_, _, is_self, _)| *is_self);
+                    (name, self_flag, Some(m.profile_id), "high")
+                }
+                None => {
+                    let lbl = format!("Speaker {unknown_num}");
+                    unknown_num += 1;
+                    let conf = if prints.is_empty() { "high" } else { "low" };
+                    (lbl, false, None, conf)
+                }
+            };
             let sid = self
                 .runtime
                 .db
-                .add_meeting_speaker(id, &format!("Speaker {next}"), false, None, emb.as_deref())
+                .add_meeting_speaker_with_confidence(
+                    id,
+                    &label,
+                    is_self,
+                    profile_id,
+                    emb.as_deref(),
+                    confidence,
+                )
                 .map_err(|e| e.to_string())?;
             cluster_speaker.insert(*cluster, sid);
         }
@@ -759,10 +815,15 @@ impl MeetingEngine {
         let Some(provider) = self.notes_provider().await? else {
             return Ok(());
         };
-        let notes = generate_notes(provider.as_ref(), &detail.user_notes, &transcript).await?;
+        let result =
+            generate_notes_with_metadata(provider.as_ref(), &detail.user_notes, &transcript)
+                .await?;
+        if result.loop_detected {
+            tracing::warn!("meeting {id}: AI notes repetition loop collapsed cleanly");
+        }
         self.runtime
             .db
-            .set_meeting_ai_notes(id, Some(&notes))
+            .set_meeting_ai_notes(id, Some(&result.markdown))
             .map_err(|e| e.to_string())?;
         self.emit_updated(id);
         Ok(())
@@ -907,7 +968,7 @@ impl MeetingEngine {
             let _ = w.show();
             return;
         }
-        let (width, height) = (360.0, 132.0);
+        let (width, height) = (396.0, 122.0);
         let mut builder = tauri::WebviewWindowBuilder::new(
             &app,
             CALL_PROMPT_LABEL,
@@ -922,8 +983,13 @@ impl MeetingEngine {
         .focused(false);
         if let Ok(Some(monitor)) = app.primary_monitor() {
             let scale = monitor.scale_factor();
-            let size = monitor.size().to_logical::<f64>(scale);
-            builder = builder.position(size.width - width - 24.0, size.height - height - 72.0);
+            let area = monitor.work_area();
+            let pos = area.position.to_logical::<f64>(scale);
+            let size = area.size.to_logical::<f64>(scale);
+            builder = builder.position(
+                (pos.x + size.width - width - 20.0).max(pos.x),
+                (pos.y + size.height - height - 20.0).max(pos.y),
+            );
         }
         if let Err(err) = builder.build() {
             tracing::warn!("call prompt window failed: {err}");
@@ -1069,6 +1135,7 @@ mod tests {
             label: String::new(),
             profile_id: None,
             is_self,
+            match_confidence: "high".into(),
         };
         let detail = MeetingDetail {
             meeting: MeetingSummary {

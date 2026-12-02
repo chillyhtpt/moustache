@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
-use core_context::{MeetingMode, MeetingStatus};
+use core_context::MeetingStatus;
 use core_voice::{LlmPreset, LlmRequest, LlmResponse, VoiceError};
 
 use super::*;
@@ -139,6 +139,7 @@ fn request(path: &Path, mode: ImportMode) -> FileImportRequest {
         title: None,
         save: true,
         summarize: true,
+        num_speakers: None,
     }
 }
 
@@ -153,13 +154,8 @@ async fn recorded_meeting_is_diarized_matched_saved_and_searchable() {
 
     let db = ContextDatabase::open_in_memory().expect("db");
     // Enroll "Anna" with the quiet voiceprint from an earlier meeting.
-    let old = db
-        .create_meeting("Earlier", MeetingMode::OnlineCall, None)
-        .expect("meeting");
-    let sp = db
-        .add_meeting_speaker(old, "Speaker 1", false, None, Some(&[1.0, 0.0]))
-        .expect("speaker");
-    db.rename_meeting_speaker(sp, "Anna").expect("enroll");
+    db.enroll_speaker_profile("Anna", false, &[1.0, 0.0], 4_000)
+        .expect("enroll");
 
     let stt = FakeStt::new();
     let speakers = FakeSpeakers {

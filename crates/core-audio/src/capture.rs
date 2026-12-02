@@ -19,8 +19,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 
 use crate::{
-    AudioDeviceInfo, AudioError, PreallocatedAudioRing, RingConsumer, RingProducer,
-    StreamingResampler,
+    AudioDeviceInfo, AudioError, CaptureStopOutput, PcmSpillWriter, PreallocatedAudioRing,
+    RingConsumer, RingProducer, SPILL_RAM_TAIL_SAMPLES, SpillConfig, StreamingResampler,
 };
 
 pub(crate) const RING_CAPACITY_SAMPLES: usize = 48_000 * 10;
@@ -31,6 +31,15 @@ pub trait CaptureHandle: Send {
     /// Non-destructive snapshot of the active buffer (trailing `<= max_samples`) plus current total sample count.
     fn recent_16khz_snapshot(&self, max_samples: usize) -> (usize, Vec<f32>);
     fn stop(self: Box<Self>) -> Vec<f32>;
+    fn stop_with_recovery(self: Box<Self>) -> CaptureStopOutput {
+        let samples = self.stop();
+        let total_samples = samples.len() as u64;
+        CaptureStopOutput {
+            tail_samples: samples,
+            total_samples,
+            pcm_path: None,
+        }
+    }
 }
 
 pub trait CaptureEngine: Send + Sync {
@@ -43,12 +52,22 @@ pub trait CaptureEngine: Send + Sync {
         device_id: Option<&str>,
         meter: Arc<WaveformMeter>,
     ) -> Result<Box<dyn CaptureHandle>, AudioError>;
+
+    fn start_capture_with_spill(
+        &self,
+        device_id: Option<&str>,
+        meter: Arc<WaveformMeter>,
+        _spill: Option<SpillConfig>,
+    ) -> Result<Box<dyn CaptureHandle>, AudioError> {
+        self.start_capture(device_id, meter)
+    }
 }
 
 enum WorkerCmd {
     Start {
         device_id: Option<String>,
         meter: Arc<WaveformMeter>,
+        spill: Option<SpillConfig>,
         reply: Sender<Result<(), AudioError>>,
     },
     Drain {
@@ -59,7 +78,7 @@ enum WorkerCmd {
         reply: Sender<(usize, Vec<f32>)>,
     },
     Stop {
-        reply: Sender<Vec<f32>>,
+        reply: Sender<CaptureStopOutput>,
     },
     Shutdown,
 }
@@ -69,6 +88,9 @@ struct ActiveWorkerState {
     resampler: StreamingResampler,
     meter: Arc<WaveformMeter>,
     collected_16k: Vec<f32>,
+    resample_scratch: Vec<f32>,
+    spill: Option<PcmSpillWriter>,
+    total_16k_samples: u64,
     phase: f32,
 }
 
@@ -158,11 +180,21 @@ impl CaptureEngine for OnDemandAudioEngine {
         device_id: Option<&str>,
         meter: Arc<WaveformMeter>,
     ) -> Result<Box<dyn CaptureHandle>, AudioError> {
+        self.start_capture_with_spill(device_id, meter, None)
+    }
+
+    fn start_capture_with_spill(
+        &self,
+        device_id: Option<&str>,
+        meter: Arc<WaveformMeter>,
+        spill: Option<SpillConfig>,
+    ) -> Result<Box<dyn CaptureHandle>, AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.cmd_tx
             .send(WorkerCmd::Start {
                 device_id: device_id.map(str::to_owned),
                 meter,
+                spill,
                 reply: reply_tx,
             })
             .map_err(|_| AudioError::StreamOpen("audio worker stopped".into()))?;
@@ -208,16 +240,45 @@ impl CaptureHandle for ActiveCaptureHandle {
     }
 
     fn stop(self: Box<Self>) -> Vec<f32> {
+        let out = self.stop_with_recovery();
+        out.load_all_f32().unwrap_or(out.tail_samples)
+    }
+
+    fn stop_with_recovery(self: Box<Self>) -> CaptureStopOutput {
         let (tx, rx) = mpsc::channel();
         if self.cmd_tx.send(WorkerCmd::Stop { reply: tx }).is_ok() {
-            rx.recv().unwrap_or_default()
+            rx.recv().unwrap_or(CaptureStopOutput {
+                tail_samples: Vec::new(),
+                total_samples: 0,
+                pcm_path: None,
+            })
         } else {
-            Vec::new()
+            CaptureStopOutput {
+                tail_samples: Vec::new(),
+                total_samples: 0,
+                pcm_path: None,
+            }
         }
     }
 }
 
 fn audio_worker_loop(
+    cmd_rx: Receiver<WorkerCmd>,
+    prod_slot: Arc<Mutex<Option<RingProducer>>>,
+    cons: RingConsumer,
+    active_flag: Arc<AtomicBool>,
+) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        audio_worker_inner(cmd_rx, prod_slot, cons, Arc::clone(&active_flag));
+    }))
+    .is_err()
+    {
+        active_flag.store(false, Ordering::Release);
+        tracing::error!("dictation audio worker panicked; caught at thread boundary");
+    }
+}
+
+fn audio_worker_inner(
     cmd_rx: Receiver<WorkerCmd>,
     prod_slot: Arc<Mutex<Option<RingProducer>>>,
     mut cons: RingConsumer,
@@ -236,16 +297,32 @@ fn audio_worker_loop(
 
         match cmd_rx.recv_timeout(timeout) {
             Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                drop(active.take());
+                if let Some(mut st) = active.take() {
+                    drop(st.stream.take());
+                    if let Some(w) = st.spill.take() {
+                        let _ = w.finish();
+                    }
+                }
                 active_flag.store(false, Ordering::Release);
                 break;
             }
             Ok(WorkerCmd::Start {
                 device_id,
                 meter,
+                spill,
                 reply,
             }) => {
-                drop(active.take());
+                if let Some(mut old) = active.take() {
+                    drop(old.stream.take());
+                    old.meter.reset();
+                    if let Some(w) = old.spill.take() {
+                        let _ = w.finish();
+                    }
+                    let (new_prod, new_cons) =
+                        PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
+                    returned_prod = Some(new_prod);
+                    cons = new_cons;
+                }
                 active_flag.store(false, Ordering::Release);
                 cons.clear();
                 let Some(prod) = returned_prod.take() else {
@@ -256,12 +333,26 @@ fn audio_worker_loop(
                 };
                 match open_cpal_stream(device_id.as_deref(), prod, Arc::clone(&meter)) {
                     Ok((stream, resampler)) => {
+                        let spill_writer = spill.and_then(|cfg| {
+                            PcmSpillWriter::create(cfg)
+                                .map_err(|e| {
+                                    tracing::warn!("failed to create dictation spill file: {e}");
+                                })
+                                .ok()
+                        });
                         active_flag.store(true, Ordering::Release);
                         active = Some(ActiveWorkerState {
                             stream: Some(stream),
                             resampler,
                             meter,
-                            collected_16k: Vec::with_capacity(16_000 * 30),
+                            collected_16k: Vec::with_capacity(if spill_writer.is_some() {
+                                SPILL_RAM_TAIL_SAMPLES
+                            } else {
+                                16_000 * 30
+                            }),
+                            resample_scratch: Vec::with_capacity(4096),
+                            spill: spill_writer,
+                            total_16k_samples: 0,
                             phase: 0.0,
                         });
                         let _ = reply.send(Ok(()));
@@ -288,9 +379,12 @@ fn audio_worker_loop(
             Ok(WorkerCmd::Snapshot { max_samples, reply }) => {
                 if let Some(st) = active.as_mut() {
                     drain_ring_into_state(&mut cons, &mut scratch, st);
-                    let total = st.collected_16k.len();
-                    let start = total.saturating_sub(max_samples);
-                    let _ = reply.send((total, st.collected_16k[start..].to_vec()));
+                    let len = st.collected_16k.len();
+                    let start = len.saturating_sub(max_samples);
+                    let _ = reply.send((
+                        st.total_16k_samples as usize,
+                        st.collected_16k[start..].to_vec(),
+                    ));
                 } else {
                     let _ = reply.send((0, Vec::new()));
                 }
@@ -300,16 +394,33 @@ fn audio_worker_loop(
                     // Drop cpal::Stream immediately so OS mic indicator disappears at once.
                     drop(st.stream.take());
                     drain_ring_into_state(&mut cons, &mut scratch, &mut st);
-                    st.resampler.flush(&mut st.collected_16k);
+                    st.resample_scratch.clear();
+                    st.resampler.flush(&mut st.resample_scratch);
+                    append_resampled_output(&mut st);
                     st.meter.reset();
                     active_flag.store(false, Ordering::Release);
                     let (new_prod, new_cons) =
                         PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
                     returned_prod = Some(new_prod);
                     cons = new_cons;
-                    let _ = reply.send(st.collected_16k);
+                    let pcm_path = st.spill.take().and_then(|w| {
+                        w.finish()
+                            .map_err(|e| {
+                                tracing::warn!("failed to finalize dictation spill file: {e}");
+                            })
+                            .ok()
+                    });
+                    let _ = reply.send(CaptureStopOutput {
+                        tail_samples: st.collected_16k,
+                        total_samples: st.total_16k_samples,
+                        pcm_path,
+                    });
                 } else {
-                    let _ = reply.send(Vec::new());
+                    let _ = reply.send(CaptureStopOutput {
+                        tail_samples: Vec::new(),
+                        total_samples: 0,
+                        pcm_path: None,
+                    });
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -329,9 +440,29 @@ fn drain_ring_into_state(cons: &mut RingConsumer, scratch: &mut [f32], st: &mut 
         }
         let slice = &scratch[..n];
         push_meter_levels(&st.meter, slice, &mut st.phase);
+        st.resample_scratch.clear();
         st.resampler
-            .downmix_and_resample(slice, &mut st.collected_16k);
+            .downmix_and_resample(slice, &mut st.resample_scratch);
+        append_resampled_output(st);
     }
+}
+
+fn append_resampled_output(st: &mut ActiveWorkerState) {
+    if st.resample_scratch.is_empty() {
+        return;
+    }
+    st.total_16k_samples += st.resample_scratch.len() as u64;
+    if let Some(ref mut spill) = st.spill {
+        spill.push_samples(&st.resample_scratch);
+        st.collected_16k.extend_from_slice(&st.resample_scratch);
+        if st.collected_16k.len() > SPILL_RAM_TAIL_SAMPLES {
+            let excess = st.collected_16k.len() - SPILL_RAM_TAIL_SAMPLES;
+            st.collected_16k.drain(..excess);
+        }
+    } else {
+        st.collected_16k.extend_from_slice(&st.resample_scratch);
+    }
+    st.resample_scratch.clear();
 }
 
 /// Pushes the RMS level and synthetic waveform bars of one raw input slice to the HUD meter.

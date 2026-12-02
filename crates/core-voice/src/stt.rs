@@ -3,6 +3,7 @@
 //! - On-demand Local Whisper Large v3 Turbo fallback (99+ languages)
 //! - BYOK Cloud STT (`OpenAiTranscribe`, `DeepgramFlux`, `ElevenLabsScribe`)
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,6 +11,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::chunked::{CHUNK_THRESHOLD_SAMPLES, split_16khz_into_chunks};
 use crate::lifecycle::{ExecutionProvider, FileModelManager, ModelLifecycleManager};
 use crate::sherpa_ffi::{SherpaOfflineApi, SherpaOfflineRecognizer};
 use crate::{DiagnosticLevel, ModelId, ResidencyTier, RuntimeDiagnostic, VoiceError};
@@ -163,9 +165,12 @@ impl LocalParakeetStt {
         let (rec, diag) = self.get_or_load().await?;
         let audio = samples_16k.to_vec();
         let hotwords = request.hotwords.clone();
-        let (text, lang) = tokio::task::spawn_blocking(move || rec.decode_16khz(&audio, &hotwords))
-            .await
-            .map_err(|e| VoiceError::Inference(e.to_string()))??;
+        let silero_path = self.models.installed_primary_file(ModelId::SileroVadV6);
+        let (text, lang) = tokio::task::spawn_blocking(move || {
+            decode_recognizer_chunked(&rec, &audio, &hotwords, silero_path.as_deref())
+        })
+        .await
+        .map_err(|e| VoiceError::Inference(e.to_string()))??;
         Ok((
             TranscriptResult {
                 text,
@@ -198,11 +203,59 @@ impl SttProvider for LocalParakeetStt {
 
 pub struct LocalWhisperTurboStt {
     models: Arc<FileModelManager>,
+    cached: tokio::sync::Mutex<Option<(Option<String>, Arc<SherpaOfflineRecognizer>)>>,
 }
 
 impl LocalWhisperTurboStt {
     pub fn new(models: Arc<FileModelManager>) -> Self {
-        Self { models }
+        Self {
+            models,
+            cached: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn get_or_load(
+        &self,
+        lang_hint: Option<&str>,
+    ) -> Result<(Arc<SherpaOfflineRecognizer>, Option<RuntimeDiagnostic>), VoiceError> {
+        let normalized_hint = lang_hint.map(str::to_owned);
+        let mut guard = self.cached.lock().await;
+        if let Some((cached_lang, rec)) = guard.as_ref()
+            && *cached_lang == normalized_hint
+        {
+            self.models.touch(ModelId::WhisperLargeV3TurboInt8);
+            return Ok((Arc::clone(rec), None));
+        }
+        let dir = self
+            .models
+            .ensure_downloaded(ModelId::WhisperLargeV3TurboInt8)
+            .await?;
+        let hint_clone = normalized_hint.clone();
+        let (rec, diag) = tokio::task::spawn_blocking(move || {
+            open_with_ep_fallback("whisper-large-v3-turbo", |ep| {
+                let api = SherpaOfflineApi::load_default()?;
+                SherpaOfflineRecognizer::open_whisper_turbo(
+                    api,
+                    &dir.join("turbo-encoder.int8.onnx"),
+                    &dir.join("turbo-decoder.int8.onnx"),
+                    &dir.join("turbo-tokens.txt"),
+                    hint_clone.as_deref(),
+                    ep,
+                )
+            })
+        })
+        .await
+        .map_err(|e| VoiceError::Inference(e.to_string()))??;
+        let rec = Arc::new(rec);
+        self.models
+            .mark_loaded(ModelId::WhisperLargeV3TurboInt8, ResidencyTier::OnDemandTtl);
+        *guard = Some((normalized_hint, Arc::clone(&rec)));
+        Ok((rec, diag))
+    }
+
+    pub async fn unload(&self) {
+        self.cached.lock().await.take();
+        self.models.mark_unloaded(ModelId::WhisperLargeV3TurboInt8);
     }
 
     pub async fn transcribe_16khz_with_diagnostics(
@@ -211,28 +264,11 @@ impl LocalWhisperTurboStt {
         request: &SttRequest,
     ) -> Result<(TranscriptResult, Option<RuntimeDiagnostic>), VoiceError> {
         let started = Instant::now();
-        let dir = self
-            .models
-            .ensure_downloaded(ModelId::WhisperLargeV3TurboInt8)
-            .await?;
-        let lang_hint = request.language_hint.clone();
+        let (rec, diag) = self.get_or_load(request.language_hint.as_deref()).await?;
         let audio = samples_16k.to_vec();
-        self.models
-            .mark_loaded(ModelId::WhisperLargeV3TurboInt8, ResidencyTier::OnDemandTtl);
-        let (text, lang, diag) = tokio::task::spawn_blocking(move || {
-            let (rec, diag) = open_with_ep_fallback("whisper-large-v3-turbo", |ep| {
-                let api = SherpaOfflineApi::load_default()?;
-                SherpaOfflineRecognizer::open_whisper_turbo(
-                    api,
-                    &dir.join("turbo-encoder.int8.onnx"),
-                    &dir.join("turbo-decoder.int8.onnx"),
-                    &dir.join("turbo-tokens.txt"),
-                    lang_hint.as_deref(),
-                    ep,
-                )
-            })?;
-            let (text, lang) = rec.decode_16khz(&audio, &[])?;
-            Ok::<_, VoiceError>((text, lang, diag))
+        let silero_path = self.models.installed_primary_file(ModelId::SileroVadV6);
+        let (text, lang) = tokio::task::spawn_blocking(move || {
+            decode_recognizer_chunked(&rec, &audio, &[], silero_path.as_deref())
         })
         .await
         .map_err(|e| VoiceError::Inference(e.to_string()))??;
@@ -265,6 +301,34 @@ impl SttProvider for LocalWhisperTurboStt {
             .await?;
         Ok(res)
     }
+}
+
+fn decode_recognizer_chunked(
+    rec: &SherpaOfflineRecognizer,
+    samples_16k: &[f32],
+    hotwords: &[String],
+    silero_path: Option<&Path>,
+) -> Result<(String, Option<String>), VoiceError> {
+    if samples_16k.len() <= CHUNK_THRESHOLD_SAMPLES {
+        return rec.decode_16khz(samples_16k, hotwords);
+    }
+    let chunks = split_16khz_into_chunks(samples_16k, silero_path);
+    if chunks.is_empty() {
+        return Ok((String::new(), None));
+    }
+    let mut parts = Vec::with_capacity(chunks.len());
+    let mut detected_lang = None;
+    for chunk in chunks {
+        let (text, lang) = rec.decode_16khz(&chunk, hotwords)?;
+        if detected_lang.is_none() {
+            detected_lang = lang;
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    Ok((parts.join(" "), detected_lang))
 }
 
 pub struct CloudStt {

@@ -2,12 +2,17 @@
 //!
 //! Zero untyped `invoke` strings, zero unbacked Phase 3 Meetings types.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use core_audio::{AudioDeviceInfo, CaptureEngine, CaptureHandle};
+use core_audio::{
+    AudioDeviceInfo, CaptureEngine, CaptureHandle, RecoveryRecording, decode_to_16k_mono,
+    discard_recovery_file, export_pcm_to_wav, inspect_orphaned_dictation, read_pcm_f32_range,
+};
 use core_context::{
     AppRule, DictionaryEntry, HistoryItem, HistoryStats, LearnedCandidate, MeetingDetail,
-    MeetingMode, MeetingSummary, PhoneticMatcher, SnippetEntry, SpeakerProfile, StyleProfile,
+    MeetingMode, MeetingSpeaker, MeetingSummary, PhoneticMatcher, SnippetEntry, SpeakerProfile,
+    SpeakerSample, StyleProfile,
 };
 use core_platform::{
     GestureConfig, HudPosition, HudState, NativeHud, PasteConfig, PermissionOverview,
@@ -26,7 +31,10 @@ use tauri::State;
 use tauri_specta::{Builder, Event, collect_commands, collect_events};
 
 use crate::AppRuntime;
-use crate::imports::{FileImportOptions, FileImportProgressEvent, FileInspection, ImportManager};
+use crate::imports::{
+    FileImportOptions, FileImportProgressEvent, FileImportTelemetryEvent, FileInspection,
+    ImportManager,
+};
 use crate::meetings::{
     ActiveMeetingInfo, CallDetectedEvent, MeetingEngine, MeetingSegmentEvent, MeetingStateEvent,
     MeetingUpdatedEvent,
@@ -719,6 +727,41 @@ pub async fn rename_meeting_speaker(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn rename_meeting_speaker_v2(
+    runtime: State<'_, Arc<AppRuntime>>,
+    speaker_id: f64,
+    name: String,
+    remember_voice: bool,
+) -> Result<bool, String> {
+    runtime
+        .db
+        .rename_meeting_speaker_with_options(speaker_id as i64, &name, remember_voice, 3_000)
+        .map(|p| p.is_some())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn reassign_meeting_segment(
+    runtime: State<'_, Arc<AppRuntime>>,
+    meeting_id: f64,
+    segment_id: f64,
+    target_speaker_id: Option<f64>,
+    new_label: Option<String>,
+) -> Result<MeetingSpeaker, String> {
+    runtime
+        .db
+        .reassign_single_segment(
+            meeting_id as i64,
+            segment_id as i64,
+            target_speaker_id.map(|id| id as i64),
+            new_label.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn regenerate_meeting_notes(
     engine: State<'_, Arc<MeetingEngine>>,
     id: f64,
@@ -740,11 +783,171 @@ pub async fn meeting_markdown(
     Ok(MeetingEngine::meeting_markdown(&detail))
 }
 
+async fn save_voiceprint_samples(
+    runtime: &AppRuntime,
+    meetings: &MeetingEngine,
+    samples: Vec<f32>,
+    name: String,
+    is_self: bool,
+    profile_id: Option<i64>,
+) -> Result<Vec<SpeakerProfile>, String> {
+    if !meetings.meeting_pack_installed() {
+        return Err("Install the Meeting Notes Pack first (Settings > Voice & AI Models).".into());
+    }
+    let duration_ms = ((samples.len() as i64) * 1000) / 16_000;
+    if duration_ms < 3_000 {
+        return Err("Record or provide at least 3 seconds of speech for a voiceprint.".into());
+    }
+    let trimmed = if samples.len() > 16_000 * 30 {
+        samples[..16_000 * 30].to_vec()
+    } else {
+        samples
+    };
+    let models = meetings.meeting_models();
+    let emb = models
+        .embed(trimmed)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Not enough clear speech detected to extract a voiceprint.".to_owned())?;
+    models.unload().await;
+    if let Some(pid) = profile_id {
+        runtime
+            .db
+            .add_speaker_sample(pid, &emb, duration_ms)
+            .map_err(|e| e.to_string())?;
+    } else {
+        let label = if name.trim().is_empty() && is_self {
+            "You".to_owned()
+        } else {
+            name
+        };
+        runtime
+            .db
+            .enroll_speaker_profile(&label, is_self, &emb, duration_ms)
+            .map_err(|e| e.to_string())?;
+    }
+    runtime
+        .db
+        .list_speaker_profiles()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn finish_voice_sample_capture(
+    runtime: State<'_, Arc<AppRuntime>>,
+    meetings: State<'_, Arc<MeetingEngine>>,
+    mic_test: State<'_, Arc<MicTest>>,
+    name: String,
+    is_self: bool,
+    profile_id: Option<f64>,
+) -> Result<Vec<SpeakerProfile>, String> {
+    mic_test
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let handle = mic_test
+        .handle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .ok_or_else(|| "Voice recording is not active.".to_owned())?;
+    let samples = tokio::task::spawn_blocking(move || handle.stop())
+        .await
+        .map_err(|e| e.to_string())?;
+    save_voiceprint_samples(
+        runtime.inner(),
+        meetings.inner(),
+        samples,
+        name,
+        is_self,
+        profile_id.map(|id| id as i64),
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn enroll_voice_from_file(
+    runtime: State<'_, Arc<AppRuntime>>,
+    meetings: State<'_, Arc<MeetingEngine>>,
+    path: String,
+    name: String,
+    is_self: bool,
+    profile_id: Option<f64>,
+) -> Result<Vec<SpeakerProfile>, String> {
+    let scratch = runtime.data_root.join("voice-enroll-scratch");
+    let src = PathBuf::from(path);
+    let samples = tokio::task::spawn_blocking(move || -> Result<Vec<f32>, String> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut nop = |_: f32| {};
+        let pcm =
+            decode_to_16k_mono(&src, &scratch, &cancel, &mut nop).map_err(|e| e.to_string())?;
+        let data = read_pcm_f32_range(pcm.path(), 0, 16_000 * 30).map_err(|e| e.to_string())?;
+        Ok(data)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    save_voiceprint_samples(
+        runtime.inner(),
+        meetings.inner(),
+        samples,
+        name,
+        is_self,
+        profile_id.map(|id| id as i64),
+    )
+    .await
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn list_speaker_profiles(
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<Vec<SpeakerProfile>, String> {
+    runtime
+        .db
+        .list_speaker_profiles()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_speaker_samples(
+    runtime: State<'_, Arc<AppRuntime>>,
+    profile_id: f64,
+) -> Result<Vec<SpeakerSample>, String> {
+    runtime
+        .db
+        .list_speaker_samples(profile_id as i64)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn rename_speaker_profile(
+    runtime: State<'_, Arc<AppRuntime>>,
+    profile_id: f64,
+    name: String,
+) -> Result<Vec<SpeakerProfile>, String> {
+    runtime
+        .db
+        .rename_speaker_profile(profile_id as i64, &name)
+        .map_err(|e| e.to_string())?;
+    runtime
+        .db
+        .list_speaker_profiles()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_speaker_sample(
+    runtime: State<'_, Arc<AppRuntime>>,
+    sample_id: f64,
+) -> Result<Vec<SpeakerProfile>, String> {
+    runtime
+        .db
+        .delete_speaker_sample(sample_id as i64)
+        .map_err(|e| e.to_string())?;
     runtime
         .db
         .list_speaker_profiles()
@@ -820,6 +1023,69 @@ pub async fn get_file_import(
     Ok(imports.current())
 }
 
+/* Crash recovery (long dictations) */
+
+fn validated_recovery_path(runtime: &AppRuntime, raw_path: &str) -> Result<PathBuf, String> {
+    let recovery_dir = runtime.data_root.join("recovery");
+    let target = Path::new(raw_path);
+    let canon_dir = std::fs::canonicalize(&recovery_dir).unwrap_or(recovery_dir);
+    let canon_target =
+        std::fs::canonicalize(target).map_err(|e| format!("Could not find recovery file: {e}"))?;
+    if !canon_target.starts_with(&canon_dir)
+        || canon_target.extension().and_then(|e| e.to_str()) != Some("pcm")
+    {
+        return Err("Invalid recovery file path.".into());
+    }
+    Ok(canon_target)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_recovery_recording(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<Option<RecoveryRecording>, String> {
+    Ok(inspect_orphaned_dictation(
+        &runtime.data_root.join("recovery"),
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn transcribe_recovery_recording(
+    runtime: State<'_, Arc<AppRuntime>>,
+    orchestrator: State<'_, Arc<Orchestrator>>,
+    pcm_path: String,
+) -> Result<HistoryItem, String> {
+    let valid = validated_recovery_path(runtime.inner(), &pcm_path)?;
+    orchestrator.transcribe_recovery_file(&valid).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn export_recovery_wav(
+    runtime: State<'_, Arc<AppRuntime>>,
+    pcm_path: String,
+    wav_path: String,
+) -> Result<f64, String> {
+    let valid = validated_recovery_path(runtime.inner(), &pcm_path)?;
+    let dst = PathBuf::from(wav_path);
+    tokio::task::spawn_blocking(move || export_pcm_to_wav(&valid, &dst))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|bytes| bytes as f64)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn discard_recovery_recording(
+    runtime: State<'_, Arc<AppRuntime>>,
+    pcm_path: String,
+) -> Result<(), String> {
+    let valid = validated_recovery_path(runtime.inner(), &pcm_path)?;
+    discard_recovery_file(&valid).map_err(|e| e.to_string())
+}
+
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -845,6 +1111,11 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             crate::system::get_app_info,
             crate::system::restart_keyboard_hook,
             crate::system::open_data_folder,
+            crate::system::open_logs_folder,
+            crate::system::get_diagnostics_report,
+            crate::system::acknowledge_crash_report,
+            crate::system::export_diagnostics_zip,
+            crate::system::connect_claude_code,
             crate::system::clear_downloaded_models,
             crate::system::uninstall_moustache,
             crate::updater::check_for_update,
@@ -872,9 +1143,16 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             rename_meeting,
             delete_meeting,
             rename_meeting_speaker,
+            rename_meeting_speaker_v2,
+            reassign_meeting_segment,
             regenerate_meeting_notes,
             meeting_markdown,
+            finish_voice_sample_capture,
+            enroll_voice_from_file,
             list_speaker_profiles,
+            list_speaker_samples,
+            rename_speaker_profile,
+            delete_speaker_sample,
             delete_speaker_profile,
             get_detected_call,
             dismiss_call_prompt,
@@ -882,6 +1160,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             start_file_import,
             cancel_file_import,
             get_file_import,
+            get_recovery_recording,
+            transcribe_recovery_recording,
+            export_recovery_wav,
+            discard_recovery_recording,
         ])
         .events(collect_events![
             SettingsUpdatedEvent,
@@ -897,6 +1179,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             MeetingUpdatedEvent,
             CallDetectedEvent,
             FileImportProgressEvent,
+            FileImportTelemetryEvent,
         ])
 }
 

@@ -7,6 +7,7 @@
 //! stop flag is set. Samples are resampled to 16 kHz mono and pushed into the
 //! SPSC ring that the meeting worker drains.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -16,21 +17,25 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVE_FORMAT_PCM, WAVEFORMATEX,
+    IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
 };
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+use windows::Win32::System::Com::{
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc,
+    CoUninitialize,
+};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 
-use super::SilenceClock;
+use super::{SilenceClock, decode_pcm16_bytes_to_f32, fallback_on_process_loopback_error};
 use crate::{AudioError, RingProducer, StreamingResampler};
 
 const LOOPBACK_RATE: u32 = 48_000;
@@ -98,11 +103,25 @@ impl Drop for EventGuard {
     }
 }
 
+/// Frees a `PROPVARIANT` with `PropVariantClear` when dropped so any COM-heap
+/// `CoTaskMemAlloc` blob is released cleanly without heap corruption.
+struct ComPropVariant(PROPVARIANT);
+
+impl Drop for ComPropVariant {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is initialized and any `VT_BLOB` pointer was allocated via `CoTaskMemAlloc`.
+        unsafe {
+            let _ = PropVariantClear(&mut self.0);
+        }
+    }
+}
+
 fn loopback_thread(
     prod: RingProducer,
     stop: Arc<AtomicBool>,
     ready: Sender<Result<(), AudioError>>,
 ) {
+    tracing::info!("wasapi loopback: CoInitializeEx(COINIT_MULTITHREADED)");
     // SAFETY: COM init on this dedicated thread; undone by `ComGuard`.
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if let Err(err) = hr.ok() {
@@ -110,7 +129,15 @@ fn loopback_thread(
         return;
     }
     let _com = ComGuard;
-    run_capture(prod, &stop, &ready);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        run_capture(prod, &stop, &ready);
+    }));
+    if res.is_err() {
+        tracing::error!("wasapi loopback thread panicked; caught at thread boundary");
+        let _ = ready.send(Err(AudioError::StreamOpen(
+            "system audio capture encountered an unexpected error".into(),
+        )));
+    }
     // Every COM object of `run_capture` is dropped here, before `_com`.
 }
 
@@ -208,17 +235,23 @@ fn read_packets(
         let mut flags: u32 = 0;
         // SAFETY: out-pointers are valid locals; buffer released below.
         unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }?;
-        let samples = (frames as usize).saturating_mul(channels);
+        let Some(byte_len) = (frames as usize)
+            .checked_mul(channels)
+            .and_then(|s| s.checked_mul(std::mem::size_of::<i16>()))
+        else {
+            let _ = unsafe { capture.ReleaseBuffer(frames) };
+            return Ok(());
+        };
         let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
         if silent || data.is_null() {
             // Keep clock time: a silent packet still covers `frames` frames.
+            let samples = byte_len / std::mem::size_of::<i16>();
             interleaved.resize(interleaved.len().saturating_add(samples), 0.0);
         } else {
-            // SAFETY: WASAPI guarantees `frames * nBlockAlign` readable bytes of the
-            // requested 16-bit PCM format until `ReleaseBuffer`. The buffer is
-            // block-aligned (4 bytes), so the i16 view is aligned.
-            let pcm = unsafe { std::slice::from_raw_parts(data.cast::<i16>(), samples) };
-            interleaved.extend(pcm.iter().map(|&s| f32::from(s) / 32_768.0));
+            // SAFETY: WASAPI guarantees `frames * nBlockAlign` readable bytes until `ReleaseBuffer`.
+            // Decode via unaligned byte pairs so odd driver alignments can never cause UB.
+            let raw = unsafe { std::slice::from_raw_parts(data, byte_len) };
+            decode_pcm16_bytes_to_f32(raw, interleaved);
         }
         // SAFETY: releases exactly the frames obtained from `GetBuffer`.
         unsafe { capture.ReleaseBuffer(frames) }?;
@@ -244,9 +277,9 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
     }
 }
 
-fn open_client() -> Result<(IAudioClient, IAudioCaptureClient, EventGuard), AudioError> {
-    let client = activate_process_loopback_client()?;
-
+fn initialize_loopback_client(
+    client: &IAudioClient,
+) -> Result<(IAudioCaptureClient, EventGuard), AudioError> {
     let block_align = LOOPBACK_CHANNELS * BITS_PER_SAMPLE / 8;
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -257,13 +290,15 @@ fn open_client() -> Result<(IAudioClient, IAudioCaptureClient, EventGuard), Audi
         wBitsPerSample: BITS_PER_SAMPLE,
         cbSize: 0,
     };
-    // SAFETY: `format` outlives the call; process loopback requires an explicit format.
+    tracing::info!("wasapi loopback: IAudioClient::Initialize (48kHz stereo PCM16)");
+    // SAFETY: `format` outlives the call; process loopback must NOT call `GetMixFormat`.
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK
                 | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             BUFFER_DURATION_HNS,
             0,
             &format,
@@ -282,10 +317,45 @@ fn open_client() -> Result<(IAudioClient, IAudioCaptureClient, EventGuard), Audi
     // SAFETY: initialized client.
     let capture: IAudioCaptureClient =
         unsafe { client.GetService() }.map_err(|e| win_err("IAudioClient::GetService", &e))?;
-    Ok((client, capture, event))
+    Ok((capture, event))
+}
+
+fn open_client() -> Result<(IAudioClient, IAudioCaptureClient, EventGuard), AudioError> {
+    let (client, used_fallback) = fallback_on_process_loopback_error(
+        activate_process_loopback_client(),
+        activate_default_render_loopback_client,
+    )?;
+
+    match initialize_loopback_client(&client) {
+        Ok((capture, event)) => Ok((client, capture, event)),
+        Err(err) if !used_fallback => {
+            tracing::warn!(
+                error = %err,
+                "process loopback Initialize failed; retrying default render endpoint loopback"
+            );
+            let fallback_client = activate_default_render_loopback_client()?;
+            let (capture, event) = initialize_loopback_client(&fallback_client)?;
+            Ok((fallback_client, capture, event))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn activate_default_render_loopback_client() -> Result<IAudioClient, AudioError> {
+    tracing::info!("wasapi loopback: activating default render endpoint loopback fallback");
+    // SAFETY: COM MTA is initialized on this thread.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| win_err("CoCreateInstance(MMDeviceEnumerator)", &e))?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|e| win_err("GetDefaultAudioEndpoint(eRender)", &e))?;
+    // SAFETY: COM MTA is initialized on this thread; `Activate::<IAudioClient>` requests `IAudioClient` directly.
+    unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
+        .map_err(|e| win_err("IMMDevice::Activate(IAudioClient)", &e))
 }
 
 fn activate_process_loopback_client() -> Result<IAudioClient, AudioError> {
+    tracing::info!("wasapi loopback: activating VAD\\Process_Loopback");
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -295,18 +365,30 @@ fn activate_process_loopback_client() -> Result<IAudioClient, AudioError> {
             },
         },
     };
+    let blob_size = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+    // SAFETY: allocate `AUDIOCLIENT_ACTIVATION_PARAMS` with `CoTaskMemAlloc` so `PropVariantClear`
+    // (or COM marshaling) frees valid COM heap memory instead of a stack pointer (`0xc0000374`).
+    let blob_ptr = unsafe { CoTaskMemAlloc(blob_size) };
+    if blob_ptr.is_null() {
+        return Err(AudioError::StreamOpen(
+            "system audio capture: CoTaskMemAlloc failed".into(),
+        ));
+    }
+    unsafe {
+        std::ptr::write_bytes(blob_ptr, 0, blob_size);
+        std::ptr::write(blob_ptr.cast::<AUDIOCLIENT_ACTIVATION_PARAMS>(), params);
+    }
+
     let mut prop = PROPVARIANT::default();
-    // SAFETY: writes the VT_BLOB arm of a zeroed PROPVARIANT. The blob points at
-    // `params`, which outlives the activation call. No PropVariantClear: the blob
-    // memory belongs to this stack frame.
     unsafe {
         let inner = &mut *prop.Anonymous.Anonymous;
         inner.vt = VT_BLOB;
         inner.Anonymous.blob = BLOB {
-            cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-            pBlobData: (&raw const params).cast_mut().cast::<u8>(),
+            cbSize: blob_size as u32,
+            pBlobData: blob_ptr.cast::<u8>(),
         };
     }
+    let prop_guard = ComPropVariant(prop);
 
     let (done_tx, done_rx) = mpsc::channel();
     let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
@@ -314,12 +396,13 @@ fn activate_process_loopback_client() -> Result<IAudioClient, AudioError> {
     }
     .into();
 
-    // SAFETY: all pointers are valid for the duration of the call.
+    // SAFETY: `prop_guard` owns the COM-allocated `VT_BLOB` for the entire activation call.
+    tracing::debug!("wasapi loopback: calling ActivateAudioInterfaceAsync");
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&raw const prop),
+            Some(&raw const prop_guard.0),
             &handler,
         )
     }
@@ -337,6 +420,7 @@ fn activate_process_loopback_client() -> Result<IAudioClient, AudioError> {
     activate_hr
         .ok()
         .map_err(|e| win_err("process loopback activation", &e))?;
+    tracing::info!("wasapi loopback: ActivateAudioInterfaceAsync succeeded");
     activated
         .ok_or_else(|| AudioError::StreamOpen("system audio capture: no interface".into()))?
         .cast::<IAudioClient>()

@@ -11,6 +11,7 @@ use core_meetings::{
     FileImportRequest, ImportContext, ImportError, ImportProgress, ImportResult, LocalTranscriber,
     run_file_import,
 };
+use core_platform::{DiagnosticsReport, collect_diagnostics_report};
 use core_voice::{
     FileModelManager, LlmConfig, LlmPreset, LlmProvider, LocalLlmEngine, LocalLlmProvider,
     LocalParakeetStt, LocalWhisperTurboStt, MeetingModels, ModelId, ModelLifecycleManager,
@@ -239,5 +240,9 @@ impl Backend {
                 self.search_history(query, limit)?
             },
         })
+    }
+
+    pub fn diagnostics(&self, tail: usize) -> DiagnosticsReport {
+        collect_diagnostics_report(&self.data_dir, env!("CARGO_PKG_VERSION"), tail)
     }
 }

@@ -789,8 +789,9 @@ dependencies = [
 
 [[package]]
 name = "core-audio"
-version = "2.4.0"
+version = "2.4.2"
 dependencies = [
+ "chrono",
  "core-platform",
  "cpal",
  "objc2",
@@ -801,6 +802,7 @@ dependencies = [
  "ringbuf",
  "rubato",
  "serde",
+ "serde_json",
  "sonora",
  "specta",
  "symphonia",
@@ -813,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "core-context"
-version = "2.4.0"
+version = "2.4.2"
 dependencies = [
  "chrono",
  "core-platform",
@@ -882,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "core-meetings"
-version = "2.4.0"
+version = "2.4.2"
 dependencies = [
  "async-trait",
  "core-audio",
@@ -898,9 +900,10 @@ dependencies = [
 
 [[package]]
 name = "core-platform"
-version = "2.4.0"
+version = "2.4.2"
 dependencies = [
  "block2",
+ "chrono",
  "dispatch2",
  "libc",
  "objc2",
@@ -912,15 +915,18 @@ dependencies = [
  "objc2-quartz-core",
  "ringbuf",
  "serde",
+ "serde_json",
  "specta",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "windows 0.101.0",
+ "zip",
 ]
 
 [[package]]
 name = "core-voice"
-version = "2.4.0"
+version = "2.4.2"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",
@@ -2794,12 +2800,13 @@ dependencies = [
 
 [[package]]
 name = "moustache-cli"
-version = "2.4.0"
+version = "2.4.2"
 dependencies = [
  "clap",
  "core-audio",
  "core-context",
  "core-meetings",
+ "core-platform",
  "core-voice",
  "directories",
  "serde",
@@ -2810,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "moustache-desktop"
-version = "2.4.0"
+version = "2.4.2"
 dependencies = [
  "chrono",
  "core-audio",

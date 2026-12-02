@@ -18,21 +18,22 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::Variant::VT_BSTR;
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, UIA_ValueValuePropertyId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VK_CONTROL, VK_RETURN, VK_V,
+    SetFocus, VK_CONTROL, VK_RETURN, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    BringWindowToTop, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
 };
 use windows::core::PWSTR;
 
-use crate::{ActiveWindow, MOUSTACHE_TAG, PasteConfig, PasteError, PasteOutcome};
+use crate::{ActiveWindow, MOUSTACHE_TAG, PasteConfig, PasteError, PasteOutcome, PasteTarget};
 
 const CF_UNICODETEXT_FMT: u32 = 13;
 
@@ -62,6 +63,92 @@ pub fn frontmost_window() -> Option<ActiveWindow> {
         is_elevated,
         pid,
     })
+}
+
+/// Captures the active foreground `HWND`, thread ID, and GUI focus control handle at
+/// hotkey key-down, ignoring Moustache's own windows/HUD.
+pub fn frontmost_target() -> Option<PasteTarget> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == std::process::id() {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let focus_hwnd = if thread_id != 0 && unsafe { GetGUIThreadInfo(thread_id, &mut info) }.is_ok()
+    {
+        info.hwndFocus.0 as isize
+    } else {
+        0
+    };
+    Some(PasteTarget {
+        hwnd: hwnd.0 as isize,
+        focus_hwnd,
+        thread_id,
+        pid,
+    })
+}
+
+fn is_target_restorable(hwnd: HWND) -> bool {
+    !hwnd.0.is_null()
+        && unsafe { IsWindow(Some(hwnd)).as_bool() }
+        && unsafe { IsWindowVisible(hwnd).as_bool() }
+        && !unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// Restores focus to `target` using `SetForegroundWindow` (+ `AttachThreadInput`
+/// fallback) and polls `GetForegroundWindow()` every 10 ms up to 150 ms.
+fn restore_focus(target: &PasteTarget) -> bool {
+    if target.hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(target.hwnd as *mut core::ffi::c_void);
+    if !is_target_restorable(hwnd) {
+        return false;
+    }
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return true;
+    }
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    for _ in 0..5 {
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Fallback: attach thread input briefly so Windows grants foreground activation cleanly.
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    let target_tid = target.thread_id;
+    let attached = target_tid != 0
+        && target_tid != cur_tid
+        && unsafe { AttachThreadInput(cur_tid, target_tid, true).as_bool() };
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    let _ = unsafe { BringWindowToTop(hwnd) };
+    if target.focus_hwnd != 0 {
+        let focus = HWND(target.focus_hwnd as *mut core::ffi::c_void);
+        if unsafe { IsWindow(Some(focus)).as_bool() } {
+            let _ = unsafe { SetFocus(Some(focus)) };
+        }
+    }
+    if attached {
+        let _ = unsafe { AttachThreadInput(cur_tid, target_tid, false) };
+    }
+
+    for _ in 0..10 {
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let current = unsafe { GetForegroundWindow() };
+    current == hwnd
 }
 
 pub(super) fn window_title(hwnd: HWND) -> Option<String> {
@@ -290,7 +377,20 @@ pub fn send_enter() -> Result<(), PasteError> {
     Ok(())
 }
 
-pub fn insert_text(text: &str, config: PasteConfig) -> Result<PasteOutcome, PasteError> {
+pub fn insert_text(
+    text: &str,
+    captured_target: Option<&PasteTarget>,
+    config: PasteConfig,
+) -> Result<PasteOutcome, PasteError> {
+    if config.paste_into_original_app
+        && let Some(orig) = captured_target
+        && orig.hwnd != 0
+        && !restore_focus(orig)
+    {
+        copy_text(text)?;
+        return Ok(PasteOutcome::CopiedNoTarget);
+    }
+
     let target = frontmost_window();
     if target.as_ref().is_some_and(|w| w.is_elevated) {
         copy_text(text)?;
@@ -302,6 +402,8 @@ pub fn insert_text(text: &str, config: PasteConfig) -> Result<PasteOutcome, Past
         .then(read_clipboard_unicode)
         .flatten();
     let seq = write_clipboard_unicode(text)?;
+    // Short adaptive settle (30 ms) after clipboard write before synthetic Ctrl+V.
+    std::thread::sleep(Duration::from_millis(30));
 
     let inputs = [
         kbd_input(VK_CONTROL.0, false),
@@ -315,7 +417,7 @@ pub fn insert_text(text: &str, config: PasteConfig) -> Result<PasteOutcome, Past
     }
 
     if let Some(prev) = snapshot {
-        let delay = Duration::from_millis(u64::from(config.restore_delay_ms));
+        let delay = Duration::from_millis(u64::from(config.restore_delay_ms.clamp(250, 1000)));
         std::thread::spawn(move || {
             std::thread::sleep(delay);
             if unsafe { GetClipboardSequenceNumber() } == seq {

@@ -62,6 +62,7 @@ async fn transcribe(
         title: t.title.clone(),
         save: t.should_save(),
         summarize: t.should_summarize(),
+        num_speakers: t.speakers.filter(|n| *n > 0),
     };
     let cancel = AtomicBool::new(false);
     let mut last_line = String::new();
@@ -110,8 +111,22 @@ async fn transcribe(
         OutputFormat::Txt => format::to_txt(&result),
     };
     emit(t.out.as_deref(), &text).map_err(|e| (1, e))?;
-    if !quiet && let Some(id) = result.meeting_id {
-        eprintln!("Saved in Moustache as meeting {id}.");
+    if !quiet {
+        let tel = &result.telemetry;
+        eprintln!(
+            "Telemetry: decode={}ms diarize={}ms stt={}ms summarize={}ms | segments={} speakers={} engine={} threads={}",
+            tel.decode_ms,
+            tel.diarize_ms,
+            tel.stt_ms,
+            tel.summarize_ms,
+            tel.segment_count,
+            tel.speaker_count,
+            tel.engine_used,
+            tel.threads_used
+        );
+        if let Some(id) = result.meeting_id {
+            eprintln!("Saved in Moustache as meeting {id}.");
+        }
     }
     Ok(())
 }
@@ -121,6 +136,11 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
         1,
         "cannot find the Moustache data folder; use --data-dir".to_owned(),
     ))?;
+    let _ = core_platform::init_logging_and_crash_hooks(
+        &data_dir,
+        "moustache-cli",
+        env!("CARGO_PKG_VERSION"),
+    );
     let backend = Backend::open(data_dir).map_err(|e| (1, e))?;
     let quiet = cli.quiet;
     match &cli.command {
@@ -213,6 +233,35 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
                     s.meetings,
                     s.ai_notes
                 )
+            };
+            emit(None, &text).map_err(|e| (1, e))
+        }
+        Command::Diagnostics { tail, json } => {
+            let report = backend.diagnostics(*tail);
+            let text = if *json {
+                format::to_json(&report)
+            } else {
+                let mut out = format!(
+                    "Moustache CLI {}\nOS: {}\nLogs folder: {}\nCrash files: {}\n",
+                    report.app_version,
+                    report.os,
+                    report.logs_dir,
+                    if report.crash_files.is_empty() {
+                        "none".into()
+                    } else {
+                        report.crash_files.join(", ")
+                    }
+                );
+                if let Some(ref crash) = report.latest_crash_summary {
+                    out.push_str("\n--- Latest crash summary ---\n");
+                    out.push_str(crash);
+                    out.push('\n');
+                }
+                if !report.recent_log_lines.is_empty() {
+                    out.push_str("\n--- Recent logs ---\n");
+                    out.push_str(&report.recent_log_lines.join("\n"));
+                }
+                out
             };
             emit(None, &text).map_err(|e| (1, e))
         }
