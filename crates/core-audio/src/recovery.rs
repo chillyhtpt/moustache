@@ -624,4 +624,31 @@ mod tests {
             .count();
         assert_eq!(count, MAX_RECENT_ITEMS);
     }
+
+    #[test]
+    fn truncated_odd_byte_pcm_safely_trims_and_exports_valid_wav() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pcm = dir.path().join("active_dictation.pcm");
+        // Write 16,000 samples (32,000 bytes) + 1 trailing truncated odd byte = 32,001 bytes.
+        let mut raw = vec![0u8; (TARGET_SAMPLE_RATE as usize) * 2 + 1];
+        for (i, b) in raw.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let s = ((i % 100) as i16) * 100;
+            b.copy_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&pcm, &raw).expect("write odd pcm");
+
+        let mut seen = 0u64;
+        for_each_pcm_chunk(&pcm, 4096, |_, samples| {
+            seen += samples.len() as u64;
+            true
+        })
+        .expect("for_each_pcm_chunk handles odd byte");
+        assert_eq!(seen, u64::from(TARGET_SAMPLE_RATE));
+
+        let wav = dir.path().join("trimmed.wav");
+        let written = export_pcm_to_wav(&pcm, &wav).expect("export_pcm_to_wav trims odd byte");
+        assert_eq!(written, 44 + u64::from(TARGET_SAMPLE_RATE) * 2);
+        let found = inspect_orphaned_dictation(dir.path()).expect("inspects active_dictation.pcm");
+        assert_eq!(found.sample_count, u64::from(TARGET_SAMPLE_RATE));
+    }
 }

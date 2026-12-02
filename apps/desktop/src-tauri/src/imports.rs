@@ -27,6 +27,13 @@ const INSPECT_SECONDS: f64 = 600.0;
 #[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct FileImportProgressEvent(pub ImportProgress);
 
+#[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct FileImportTelemetryEvent {
+    pub job_id: String,
+    pub telemetry: core_meetings::ImportTelemetry,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FileInspection {
@@ -52,6 +59,9 @@ pub struct FileImportOptions {
     /// `None` = auto-detect.
     pub language: Option<String>,
     pub title: Option<String>,
+    /// Optional known speaker count (`> 0`) for diarization clustering.
+    #[serde(default)]
+    pub num_speakers: Option<i32>,
 }
 
 struct RunningJob {
@@ -225,6 +235,7 @@ impl ImportManager {
             title: opts.title.clone(),
             save: true,
             summarize,
+            num_speakers: opts.num_speakers.filter(|n| *n > 0),
         };
         let app = self.app.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let running = Arc::clone(&self.running);
@@ -245,9 +256,15 @@ impl ImportManager {
         if let (Ok(r), Some(app)) = (
             &result,
             self.app.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
-        ) && let Some(id) = r.meeting_id
-        {
-            let _ = MeetingUpdatedEvent(id).emit(app);
+        ) {
+            let _ = FileImportTelemetryEvent {
+                job_id,
+                telemetry: r.telemetry.clone(),
+            }
+            .emit(app);
+            if let Some(id) = r.meeting_id {
+                let _ = MeetingUpdatedEvent(id).emit(app);
+            }
         }
     }
 }

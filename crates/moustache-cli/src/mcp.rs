@@ -41,7 +41,8 @@ fn tools() -> Value {
                     "language": { "type": "string", "description": "auto, or a code such as en, nl, pt, de, zh.", "default": "auto" },
                     "title": { "type": "string" },
                     "save": { "type": "boolean", "default": true, "description": "Save in Moustache Meetings." },
-                    "summarize": { "type": "boolean", "default": false, "description": "Write AI meeting notes (slower)." }
+                    "summarize": { "type": "boolean", "default": false, "description": "Write AI meeting notes (slower)." },
+                    "speakers": { "type": "integer", "minimum": 1, "description": "Optional known number of speakers in meeting mode." }
                 },
                 "required": ["path"]
             }
@@ -85,6 +86,17 @@ fn tools() -> Value {
             "name": "get_status",
             "description": "Moustache status: version, data folder, installed models, dictionary size, enrolled speaker names, AI notes provider.",
             "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "get_diagnostics",
+            "description": "Sanitized diagnostic logs, latest crash/WER summary, and system/model health (never contains user transcripts or API keys).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tail": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 150 }
+                }
+            },
             "annotations": { "readOnlyHint": true }
         }
     ])
@@ -161,6 +173,11 @@ async fn call_tool(backend: &Backend, name: &str, args: &Value) -> Value {
                     .get("summarize")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                num_speakers: args
+                    .get("speakers")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|n| *n > 0),
             };
             let cancel = AtomicBool::new(false);
             match backend.transcribe(&req, &cancel, &mut |_| {}).await {
@@ -208,6 +225,13 @@ async fn call_tool(backend: &Backend, name: &str, args: &Value) -> Value {
             let s = backend.status().await;
             let v = serde_json::to_value(&s).unwrap_or(Value::Null);
             text_result(format::to_json(&s), structured(v))
+        }
+        "get_diagnostics" => {
+            let tail = arg_u32(args, "tail", 150, 1000) as usize;
+            let diag = backend.diagnostics(tail);
+            let status = backend.status().await;
+            let payload = json!({ "diagnostics": diag, "status": status });
+            text_result(format::to_json(&payload), Some(payload))
         }
         other => tool_error(format!("unknown tool: {other}")),
     }
@@ -311,6 +335,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_meetings","arguments":{"limit":5}}}),
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_meeting","arguments":{"id":999}}}),
             json!({"jsonrpc":"2.0","id":7,"method":"nope"}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"get_diagnostics","arguments":{"tail":50}}}),
         ]
         .iter()
         .map(|v| v.to_string())
@@ -326,8 +351,8 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).expect("every stdout line is JSON-RPC"))
             .collect();
-        // 7 requests + 1 parse error; the notification gets no reply.
-        assert_eq!(replies.len(), 8);
+        // 8 requests + 1 parse error; the notification gets no reply.
+        assert_eq!(replies.len(), 9);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(replies[0]["result"]["serverInfo"]["name"], "moustache");
         let names: Vec<&str> = replies[1]["result"]["tools"]
@@ -344,7 +369,8 @@ mod tests {
                 "search_transcripts",
                 "list_meetings",
                 "get_meeting",
-                "get_status"
+                "get_status",
+                "get_diagnostics"
             ]
         );
         assert_eq!(replies[2]["result"]["isError"], false);
@@ -356,7 +382,9 @@ mod tests {
         );
         assert_eq!(replies[5]["result"]["isError"], true);
         assert_eq!(replies[6]["error"]["code"], -32601);
-        assert_eq!(replies[7]["error"]["code"], -32700);
+        assert_eq!(replies[7]["result"]["isError"], false);
+        assert!(replies[7]["result"]["structuredContent"]["diagnostics"]["logsDir"].is_string());
+        assert_eq!(replies[8]["error"]["code"], -32700);
     }
 
     #[tokio::test(flavor = "multi_thread")]

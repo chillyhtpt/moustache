@@ -19,8 +19,21 @@ pub struct ActiveWindow {
     pub pid: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PasteTarget {
+    pub hwnd: isize,
+    pub focus_hwnd: isize,
+    pub thread_id: u32,
+    pub pid: u32,
+}
+
 pub trait FocusTracker: Send + Sync {
     fn frontmost(&self) -> Option<ActiveWindow>;
+
+    /// Captures the foreground window + GUI focus control handle for restoring before paste.
+    fn frontmost_target(&self) -> Option<PasteTarget> {
+        None
+    }
 
     /// Read text from the focused field, returning `None` cleanly on unsupported Electron/Chromium views.
     fn read_focused_text(&self, max_chars: usize) -> Option<String>;

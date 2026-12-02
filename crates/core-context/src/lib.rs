@@ -21,7 +21,8 @@ pub use filler::clean_fillers;
 pub use learn::{extract_respellings, is_learnable};
 pub use meetings::{
     ImportedMeeting, MeetingDetail, MeetingMode, MeetingSegment, MeetingSpeaker, MeetingStatus,
-    MeetingSummary, SpeakerProfile, blob_to_embedding, embedding_to_blob, format_transcript,
+    MeetingSummary, SpeakerProfile, SpeakerSample, blob_to_embedding, embedding_to_blob,
+    format_transcript,
 };
 pub use phonetic::{PhoneticMatcher, apply_dictionary_and_phonetic_passes, is_common_english_word};
 pub use snippets::{SnippetVars, expand_snippet};

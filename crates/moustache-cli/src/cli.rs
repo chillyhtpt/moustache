@@ -49,6 +49,13 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Recent sanitized logs, latest crash/WER summary, and diagnostics path.
+    Diagnostics {
+        #[arg(long, default_value_t = 200)]
+        tail: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a Model Context Protocol server on stdin/stdout.
     Mcp,
 }
@@ -64,6 +71,9 @@ pub struct TranscribeArgs {
     /// `auto` or a language code (en, nl, pt, de, zh, ...).
     #[arg(long, default_value = "auto")]
     pub lang: String,
+    /// Expected number of speakers in `meeting` mode (optional clustering hint).
+    #[arg(long)]
+    pub speakers: Option<i32>,
     #[arg(long, value_enum, default_value_t = OutputFormat::Md)]
     pub format: OutputFormat,
     /// Write the result to this file instead of stdout.

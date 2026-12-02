@@ -2,6 +2,7 @@ import { downloadDir, join } from "@tauri-apps/api/path";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useMemo, useState } from "react";
 import {
+  type DiagnosticsReport_Serialize,
   type HistoryItem_Serialize,
   type HistoryStats,
   type RecoveryRecording,
@@ -36,12 +37,18 @@ export function HomePage({
   const [query, setQuery] = useState("");
   const [recovery, setRecovery] = useState<RecoveryRecording | null>(null);
   const [recoverBusy, setRecoverBusy] = useState<"transcribe" | "export" | "discard" | null>(null);
+  const [diag, setDiag] = useState<DiagnosticsReport_Serialize | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
   const key = triggerLabel(settings.triggerKey);
 
   useEffect(() => {
     void commands.getHomeStats().then(setStats).catch(() => setStats(null));
     void commands.getRecoveryRecording().then(setRecovery).catch(() => setRecovery(null));
   }, [historyVersion]);
+
+  useEffect(() => {
+    void commands.getDiagnosticsReport(60).then(setDiag).catch(() => setDiag(null));
+  }, []);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -112,6 +119,60 @@ export function HomePage({
     }
   };
 
+  const handleCopyCrashReport = async () => {
+    if (!diag) return;
+    const summary = [
+      `Moustache ${diag.appVersion} (${diag.os})`,
+      `Crash file: ${diag.latestCrashFile ?? "unclean exit"}`,
+      diag.latestCrashSummary ?? "",
+      "",
+      ...diag.recentLogLines.slice(-25),
+    ]
+      .filter((l, i, arr) => i < 4 || l !== "" || arr[i - 1] !== "")
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(summary);
+      toast("Crash report copied to clipboard.");
+    } catch (e) {
+      toast(formatError(e));
+    }
+  };
+
+  const handleExportDiagnostics = async () => {
+    if (diagBusy) return;
+    setDiagBusy(true);
+    try {
+      let defaultPath = `moustache-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`;
+      try {
+        const downloads = await downloadDir();
+        defaultPath = await join(downloads, defaultPath);
+      } catch {
+        // Fallback to relative filename when Downloads lookup fails.
+      }
+      const dest = await save({
+        title: "Save diagnostic bundle",
+        defaultPath,
+        filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+      });
+      if (!dest) return;
+      await commands.exportDiagnosticsZip(dest);
+      toast("Diagnostic bundle saved.");
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const handleDismissCrash = async () => {
+    try {
+      await commands.acknowledgeCrashReport();
+    } catch {
+      // Clear locally even if acknowledgement marker fails.
+    }
+    setDiag(null);
+  };
+
   const handleDiscardRecovery = async () => {
     if (!recovery || recoverBusy) return;
     setRecoverBusy("discard");
@@ -138,6 +199,34 @@ export function HomePage({
           Hold {key} to talk. Double-tap for hands-free.
         </span>
       </div>
+
+      {diag?.hasUnacknowledgedCrash && (
+        <div className="banner error" style={{ gap: 12 }}>
+          <Icon name="help" />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <strong>Moustache closed unexpectedly last time.</strong>
+            <div className="small muted" style={{ wordBreak: "break-word" }}>
+              {diag.latestCrashSummary ?? "A crash log or minidump was saved automatically for troubleshooting."}
+            </div>
+          </div>
+          <div className="row" style={{ gap: 8, flexShrink: 0 }}>
+            <button type="button" className="btn btn-sm" onClick={() => void handleCopyCrashReport()}>
+              Copy Crash Report
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={diagBusy}
+              onClick={() => void handleExportDiagnostics()}
+            >
+              {diagBusy ? "Exporting…" : "Export Diagnostic Bundle"}
+            </button>
+            <button type="button" className="btn btn-sm btn-ghost" onClick={() => void handleDismissCrash()}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {recovery && (
         <div className="banner" style={{ borderColor: "var(--accent, #2563eb)", gap: 12 }}>
@@ -275,39 +364,46 @@ export function HomePage({
           groups[g].length === 0 ? null : (
             <section key={g}>
               <div className="feed-group">{g}</div>
-              {groups[g].map((it) => (
-                <article key={it.id} className="feed-item">
-                  <div className="feed-time">
-                    {g === "Earlier" ? formatShortDate(it.createdAt) : formatClock(it.createdAt)}
-                  </div>
-                  <div>
-                    <div className="feed-text">{it.finalText}</div>
-                    {(it.appName || it.llmProvider || it.polishNote) && (
-                      <div className="row" style={{ marginTop: 6, gap: 6 }}>
-                        {it.appName && <span className="pill">{it.appName.replace(/\.exe$/i, "")}</span>}
-                        {it.llmProvider && <span className="pill">AI polished</span>}
-                        {it.polishNote && (
-                          <span className="pill pill-warn" title={`${it.polishNote}. Moustache pasted the text as heard.`}>
-                            Not polished
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <div className="feed-actions">
-                    <CopyButton text={it.finalText} />
-                    <button
-                      type="button"
-                      className="icon-btn reveal"
-                      onClick={() => remove(it.id)}
-                      aria-label="Delete"
-                      title="Delete"
-                    >
-                      <Icon name="trash" size={16} />
-                    </button>
-                  </div>
-                </article>
-              ))}
+              {groups[g].map((it) => {
+                const timingTitle = `Audio: ${it.audioMs ?? 0} ms · STT: ${it.sttMs ?? 0} ms · AI: ${it.llmMs ?? 0} ms · Paste: ${it.pasteMs ?? 0} ms`;
+                return (
+                  <article key={it.id} className="feed-item" title={timingTitle}>
+                    <div className="feed-time" title={timingTitle}>
+                      {g === "Earlier" ? formatShortDate(it.createdAt) : formatClock(it.createdAt)}
+                    </div>
+                    <div>
+                      <div className="feed-text">{it.finalText}</div>
+                      {(it.appName || it.llmProvider || it.polishNote) && (
+                        <div className="row" style={{ marginTop: 6, gap: 6 }}>
+                          {it.appName && <span className="pill">{it.appName.replace(/\.exe$/i, "")}</span>}
+                          {it.llmProvider && (
+                            <span className="pill" title={timingTitle}>
+                              AI polished
+                            </span>
+                          )}
+                          {it.polishNote && (
+                            <span className="pill pill-warn" title={`${it.polishNote}. Moustache pasted the text as heard.`}>
+                              Not polished
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div className="feed-actions">
+                      <CopyButton text={it.finalText} />
+                      <button
+                        type="button"
+                        className="icon-btn reveal"
+                        onClick={() => remove(it.id)}
+                        aria-label="Delete"
+                        title="Delete"
+                      >
+                        <Icon name="trash" size={16} />
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
             </section>
           ),
         )

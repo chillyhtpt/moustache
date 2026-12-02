@@ -265,6 +265,22 @@ impl CaptureHandle for ActiveCaptureHandle {
 fn audio_worker_loop(
     cmd_rx: Receiver<WorkerCmd>,
     prod_slot: Arc<Mutex<Option<RingProducer>>>,
+    cons: RingConsumer,
+    active_flag: Arc<AtomicBool>,
+) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        audio_worker_inner(cmd_rx, prod_slot, cons, Arc::clone(&active_flag));
+    }))
+    .is_err()
+    {
+        active_flag.store(false, Ordering::Release);
+        tracing::error!("dictation audio worker panicked; caught at thread boundary");
+    }
+}
+
+fn audio_worker_inner(
+    cmd_rx: Receiver<WorkerCmd>,
+    prod_slot: Arc<Mutex<Option<RingProducer>>>,
     mut cons: RingConsumer,
     active_flag: Arc<AtomicBool>,
 ) {

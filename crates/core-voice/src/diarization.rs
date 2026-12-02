@@ -22,14 +22,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::lifecycle::FileModelManager;
 use crate::sherpa_ffi::{
-    cstr, default_library_name, open_library_isolated, resolve_runtime_library,
+    cstr, default_library_name, open_library_isolated, recommended_cpu_threads,
+    resolve_runtime_library, validate_model_file,
 };
 use crate::vbx::{VbxParams, vbx_refine};
 use crate::{ModelId, ResidencyTier, VoiceError};
 
 const SAMPLE_RATE: i32 = 16_000;
-const NUM_THREADS: i32 = 2;
 const PROVIDER: &str = "cpu";
+/// Merge same-speaker gaps shorter than 1.5 s so fragmented turns consolidate.
+pub const DIARIZATION_MERGE_GAP_S: f32 = 1.5;
+/// Absorb single-occurrence phantom speaker bursts shorter than 1.5 s.
+pub const PHANTOM_SPEAKER_MAX_S: f32 = 1.5;
 
 // ---------------------------------------------------------------------------
 // C ABI (sherpa-onnx v2.0.3 c-api.h)
@@ -168,6 +172,58 @@ fn provider_cstring() -> CString {
     CString::new(PROVIDER).unwrap_or_default()
 }
 
+struct OnlineStreamGuard {
+    ptr: *const SherpaOnnxOnlineStream,
+    destroy: FnDestroyOnlineStream,
+}
+
+impl Drop for OnlineStreamGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+struct EmbeddingGuard {
+    ptr: *const c_float,
+    destroy: FnExtractorDestroyEmbedding,
+}
+
+impl Drop for EmbeddingGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+struct DiarizationSegmentGuard {
+    ptr: *const SherpaOnnxOfflineSpeakerDiarizationSegment,
+    destroy: FnDestroySegment,
+}
+
+impl Drop for DiarizationSegmentGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+struct DiarizationResultGuard {
+    ptr: *const SherpaOnnxOfflineSpeakerDiarizationResult,
+    destroy: FnDestroyResult,
+}
+
+impl Drop for DiarizationResultGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Speaker embedding extractor (CAM++)
 // ---------------------------------------------------------------------------
@@ -212,6 +268,7 @@ impl SpeakerEmbeddingExtractor {
     }
 
     pub fn open_from(lib_path: &Path, model_path: &Path) -> Result<Self, VoiceError> {
+        validate_model_file(model_path, "3D-Speaker CAM++")?;
         let lib = open_library_isolated(lib_path)?;
         let create: FnCreateExtractor = sym(&lib, b"SherpaOnnxCreateSpeakerEmbeddingExtractor\0")?;
         let destroy: FnDestroyExtractor =
@@ -237,12 +294,18 @@ impl SpeakerEmbeddingExtractor {
 
         let model_c = cstr(model_path)?;
         let prov_c = provider_cstring();
+        let threads = recommended_cpu_threads().min(2);
         let cfg = SherpaOnnxSpeakerEmbeddingExtractorConfig {
             model: model_c.as_ptr(),
-            num_threads: NUM_THREADS,
+            num_threads: threads,
             debug: 0,
             provider: prov_c.as_ptr(),
         };
+        tracing::info!(
+            threads,
+            model = %model_path.display(),
+            "sherpa-onnx: creating CAM++ speaker embedding extractor"
+        );
         let handle = unsafe { create(&cfg) };
         if handle.is_null() {
             return Err(VoiceError::Inference(format!(
@@ -288,28 +351,30 @@ impl SpeakerEmbeddingExtractor {
             .map_err(|_| VoiceError::Inference("audio too long for one embedding".into()))?;
         let _guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let stream = (self.create_stream)(self.handle);
-            if stream.is_null() {
+            let stream = OnlineStreamGuard {
+                ptr: (self.create_stream)(self.handle),
+                destroy: self.destroy_stream,
+            };
+            if stream.ptr.is_null() {
                 return Err(VoiceError::Inference(
                     "SherpaOnnxSpeakerEmbeddingExtractorCreateStream returned NULL".into(),
                 ));
             }
-            (self.accept_waveform)(stream, SAMPLE_RATE, samples_16k.as_ptr(), n);
-            (self.input_finished)(stream);
-            if (self.is_ready)(self.handle, stream) == 0 {
-                (self.destroy_stream)(stream);
+            (self.accept_waveform)(stream.ptr, SAMPLE_RATE, samples_16k.as_ptr(), n);
+            (self.input_finished)(stream.ptr);
+            if (self.is_ready)(self.handle, stream.ptr) == 0 {
                 return Ok(None);
             }
-            let v = (self.compute)(self.handle, stream);
-            if v.is_null() {
-                (self.destroy_stream)(stream);
+            let emb = EmbeddingGuard {
+                ptr: (self.compute)(self.handle, stream.ptr),
+                destroy: self.destroy_embedding,
+            };
+            if emb.ptr.is_null() {
                 return Err(VoiceError::Inference(
                     "SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding returned NULL".into(),
                 ));
             }
-            let raw = std::slice::from_raw_parts(v, self.dim).to_vec();
-            (self.destroy_embedding)(v);
-            (self.destroy_stream)(stream);
+            let raw = std::slice::from_raw_parts(emb.ptr, self.dim).to_vec();
             l2_normalize(raw).map(Some)
         }
     }
@@ -380,7 +445,7 @@ fn clustering_config(
     cluster_threshold: f32,
 ) -> SherpaOnnxFastClusteringConfig {
     SherpaOnnxFastClusteringConfig {
-        num_clusters: num_speakers.filter(|n| *n > 0).unwrap_or(0),
+        num_clusters: num_speakers.filter(|n| *n > 0).unwrap_or(-1),
         threshold: cluster_threshold,
         compute_confidence: 0,
     }
@@ -412,6 +477,8 @@ impl OfflineDiarizer {
         num_speakers: Option<i32>,
         cluster_threshold: f32,
     ) -> Result<Self, VoiceError> {
+        validate_model_file(segmentation_model, "Pyannote Segmentation 3.0")?;
+        validate_model_file(embedding_model, "3D-Speaker CAM++")?;
         let lib = open_library_isolated(lib_path)?;
         let create: FnCreateDiarization =
             sym(&lib, b"SherpaOnnxCreateOfflineSpeakerDiarization\0")?;
@@ -439,27 +506,32 @@ impl OfflineDiarizer {
         let seg_c = cstr(segmentation_model)?;
         let emb_c = cstr(embedding_model)?;
         let prov_c = provider_cstring();
+        let threads = recommended_cpu_threads();
         let cfg = SherpaOnnxOfflineSpeakerDiarizationConfig {
             segmentation: SherpaOnnxOfflineSpeakerSegmentationModelConfig {
                 pyannote: SherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig {
                     model: seg_c.as_ptr(),
                     window_shift_ratio: 0.0, // upstream default 0.1
                 },
-                num_threads: NUM_THREADS,
+                num_threads: threads,
                 debug: 0,
                 provider: prov_c.as_ptr(),
             },
             embedding: SherpaOnnxSpeakerEmbeddingExtractorConfig {
                 model: emb_c.as_ptr(),
-                num_threads: NUM_THREADS,
+                num_threads: threads,
                 debug: 0,
                 provider: prov_c.as_ptr(),
             },
             clustering: clustering_config(num_speakers, cluster_threshold),
-            // Same values as the upstream v2.0.3 Python example.
-            min_duration_on: 0.3,
+            min_duration_on: 0.8,
             min_duration_off: 0.5,
         };
+        tracing::info!(
+            threads,
+            threshold = cluster_threshold,
+            "sherpa-onnx: creating OfflineDiarizer"
+        );
         let handle = unsafe { create(&cfg) };
         if handle.is_null() {
             return Err(VoiceError::Inference(
@@ -507,18 +579,24 @@ impl OfflineDiarizer {
             .map_err(|_| VoiceError::Inference("audio too long for diarization".into()))?;
         let _guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let result = (self.process_fn)(self.handle, samples_16k.as_ptr(), n);
-            if result.is_null() {
+            let result = DiarizationResultGuard {
+                ptr: (self.process_fn)(self.handle, samples_16k.as_ptr(), n),
+                destroy: self.destroy_result,
+            };
+            if result.ptr.is_null() {
                 return Err(VoiceError::Inference(
                     "SherpaOnnxOfflineSpeakerDiarizationProcess returned NULL".into(),
                 ));
             }
-            let count = (self.num_segments)(result);
+            let count = (self.num_segments)(result.ptr);
             let mut turns = Vec::new();
             if count > 0 {
-                let segs = (self.sort_by_start)(result);
-                if !segs.is_null() {
-                    turns = std::slice::from_raw_parts(segs, count as usize)
+                let segs = DiarizationSegmentGuard {
+                    ptr: (self.sort_by_start)(result.ptr),
+                    destroy: self.destroy_segment,
+                };
+                if !segs.ptr.is_null() {
+                    turns = std::slice::from_raw_parts(segs.ptr, count as usize)
                         .iter()
                         .map(|s| DiarizationTurn {
                             start_s: s.start,
@@ -526,10 +604,8 @@ impl OfflineDiarizer {
                             speaker: s.speaker,
                         })
                         .collect();
-                    (self.destroy_segment)(segs);
                 }
             }
-            (self.destroy_result)(result);
             Ok(turns)
         }
     }
@@ -794,13 +870,14 @@ impl MeetingModels {
         };
         tokio::task::spawn_blocking(move || {
             diarizer.set_clustering(options.num_speakers, options.cluster_threshold);
-            let turns = diarizer.process(&samples_16k)?;
-            match (extractor, options.vbx) {
+            let raw_turns = diarizer.process(&samples_16k)?;
+            let refined = match (extractor, options.vbx) {
                 (Some(ex), Some(params)) => {
-                    refine_turns_with_vbx(&ex, &samples_16k, &turns, &params)
+                    refine_turns_with_vbx(&ex, &samples_16k, &raw_turns, &params)?
                 }
-                _ => Ok(turns),
-            }
+                _ => raw_turns,
+            };
+            Ok(postprocess_diarization_turns(&refined))
         })
         .await
         .map_err(|e| VoiceError::Inference(e.to_string()))?
@@ -828,6 +905,84 @@ impl MeetingModels {
         self.models
             .mark_unloaded(ModelId::PyannoteSegmentation3Int8);
     }
+}
+
+/// Post-processes raw diarization turns to eliminate phantom micro-speakers and
+/// over-fragmentation while keeping global speaker IDs intact:
+/// 1. Drops invalid turns (`end_s <= start_s`) and sorts chronologically.
+/// 2. Reassigns isolated single-occurrence speakers whose total duration is
+///    `< PHANTOM_SPEAKER_MAX_S` (1.5 s) to their nearest adjacent speaker.
+/// 3. Merges adjacent same-speaker turns closer than `DIARIZATION_MERGE_GAP_S` (1.5 s).
+pub fn postprocess_diarization_turns(turns: &[DiarizationTurn]) -> Vec<DiarizationTurn> {
+    let mut clean: Vec<DiarizationTurn> = turns
+        .iter()
+        .filter(|t| t.end_s > t.start_s && t.start_s.is_finite() && t.end_s.is_finite())
+        .cloned()
+        .collect();
+    if clean.len() <= 1 {
+        return clean;
+    }
+    clean.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+
+    // Count occurrences and total duration per speaker across the entire recording.
+    let mut stats: std::collections::HashMap<i32, (usize, f32)> = std::collections::HashMap::new();
+    for t in &clean {
+        let entry = stats.entry(t.speaker).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += t.end_s - t.start_s;
+    }
+
+    // Absorb isolated short phantom speakers into their nearest chronological neighbor.
+    if stats.len() > 1 {
+        for i in 0..clean.len() {
+            let sp = clean[i].speaker;
+            if let Some(&(count, total_s)) = stats.get(&sp)
+                && count == 1
+                && total_s < PHANTOM_SPEAKER_MAX_S
+            {
+                let prev = (i > 0).then(|| &clean[i - 1]).filter(|p| {
+                    stats
+                        .get(&p.speaker)
+                        .is_some_and(|&(c, d)| c > 1 || d >= PHANTOM_SPEAKER_MAX_S)
+                });
+                let next = (i + 1 < clean.len()).then(|| &clean[i + 1]).filter(|n| {
+                    stats
+                        .get(&n.speaker)
+                        .is_some_and(|&(c, d)| c > 1 || d >= PHANTOM_SPEAKER_MAX_S)
+                });
+                let neighbor = match (prev, next) {
+                    (Some(p), Some(n)) => {
+                        let gap_prev = (clean[i].start_s - p.end_s).abs();
+                        let gap_next = (n.start_s - clean[i].end_s).abs();
+                        if gap_prev <= gap_next {
+                            Some(p.speaker)
+                        } else {
+                            Some(n.speaker)
+                        }
+                    }
+                    (Some(p), None) => Some(p.speaker),
+                    (None, Some(n)) => Some(n.speaker),
+                    (None, None) => None,
+                };
+                if let Some(target_sp) = neighbor {
+                    clean[i].speaker = target_sp;
+                }
+            }
+        }
+    }
+
+    let mut merged: Vec<DiarizationTurn> = Vec::with_capacity(clean.len());
+    for t in clean {
+        if let Some(last) = merged.last_mut()
+            && last.speaker == t.speaker
+            && (t.start_s - last.end_s) <= DIARIZATION_MERGE_GAP_S
+        {
+            last.end_s = last.end_s.max(t.end_s);
+        } else {
+            merged.push(t);
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -879,8 +1034,8 @@ mod tests {
     #[test]
     fn clustering_uses_threshold_unless_speaker_count_known() {
         let c = clustering_config(None, 0.5);
-        assert_eq!((c.num_clusters, c.threshold), (0, 0.5));
-        assert_eq!(clustering_config(Some(-1), 0.7).num_clusters, 0);
+        assert_eq!((c.num_clusters, c.threshold), (-1, 0.5));
+        assert_eq!(clustering_config(Some(-1), 0.7).num_clusters, -1);
         assert_eq!(clustering_config(Some(3), 0.7).num_clusters, 3);
     }
 
@@ -993,5 +1148,61 @@ mod tests {
         assert!(l2_normalize(vec![0.0, 0.0]).is_err());
         let v = l2_normalize(vec![3.0, 4.0]).expect("norm");
         assert!((v[0] - 0.6).abs() < 1e-6 && (v[1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn raii_guards_destroy_handles_even_on_early_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn fake_destroy(_: *const SherpaOnnxOnlineStream) {
+            DESTROYS.fetch_add(1, Ordering::Relaxed);
+        }
+        DESTROYS.store(0, Ordering::Relaxed);
+        {
+            let _g1 = OnlineStreamGuard {
+                ptr: std::ptr::NonNull::<SherpaOnnxOnlineStream>::dangling().as_ptr(),
+                destroy: fake_destroy,
+            };
+            let _g2 = OnlineStreamGuard {
+                ptr: std::ptr::null(),
+                destroy: fake_destroy,
+            };
+        }
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn postprocess_merges_close_turns_and_absorbs_short_phantom_speakers() {
+        let turns = vec![
+            DiarizationTurn {
+                start_s: 0.0,
+                end_s: 4.0,
+                speaker: 0,
+            },
+            // Isolated 0.9 s phantom speaker #99 -> absorbed into speaker 0
+            DiarizationTurn {
+                start_s: 4.4,
+                end_s: 5.3,
+                speaker: 99,
+            },
+            // Resumes speaker 0 after < 1.5 s total gap -> merged with previous
+            DiarizationTurn {
+                start_s: 5.8,
+                end_s: 10.0,
+                speaker: 0,
+            },
+            // Genuine second speaker (two turns + > 1.5 s)
+            DiarizationTurn {
+                start_s: 12.0,
+                end_s: 16.0,
+                speaker: 1,
+            },
+        ];
+        let cleaned = postprocess_diarization_turns(&turns);
+        assert_eq!(cleaned.len(), 2);
+        assert_eq!(cleaned[0].speaker, 0);
+        assert!((cleaned[0].start_s - 0.0).abs() < 1e-4);
+        assert!((cleaned[0].end_s - 10.0).abs() < 1e-4);
+        assert_eq!(cleaned[1].speaker, 1);
     }
 }

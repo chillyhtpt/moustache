@@ -203,11 +203,59 @@ impl SttProvider for LocalParakeetStt {
 
 pub struct LocalWhisperTurboStt {
     models: Arc<FileModelManager>,
+    cached: tokio::sync::Mutex<Option<(Option<String>, Arc<SherpaOfflineRecognizer>)>>,
 }
 
 impl LocalWhisperTurboStt {
     pub fn new(models: Arc<FileModelManager>) -> Self {
-        Self { models }
+        Self {
+            models,
+            cached: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn get_or_load(
+        &self,
+        lang_hint: Option<&str>,
+    ) -> Result<(Arc<SherpaOfflineRecognizer>, Option<RuntimeDiagnostic>), VoiceError> {
+        let normalized_hint = lang_hint.map(str::to_owned);
+        let mut guard = self.cached.lock().await;
+        if let Some((cached_lang, rec)) = guard.as_ref()
+            && *cached_lang == normalized_hint
+        {
+            self.models.touch(ModelId::WhisperLargeV3TurboInt8);
+            return Ok((Arc::clone(rec), None));
+        }
+        let dir = self
+            .models
+            .ensure_downloaded(ModelId::WhisperLargeV3TurboInt8)
+            .await?;
+        let hint_clone = normalized_hint.clone();
+        let (rec, diag) = tokio::task::spawn_blocking(move || {
+            open_with_ep_fallback("whisper-large-v3-turbo", |ep| {
+                let api = SherpaOfflineApi::load_default()?;
+                SherpaOfflineRecognizer::open_whisper_turbo(
+                    api,
+                    &dir.join("turbo-encoder.int8.onnx"),
+                    &dir.join("turbo-decoder.int8.onnx"),
+                    &dir.join("turbo-tokens.txt"),
+                    hint_clone.as_deref(),
+                    ep,
+                )
+            })
+        })
+        .await
+        .map_err(|e| VoiceError::Inference(e.to_string()))??;
+        let rec = Arc::new(rec);
+        self.models
+            .mark_loaded(ModelId::WhisperLargeV3TurboInt8, ResidencyTier::OnDemandTtl);
+        *guard = Some((normalized_hint, Arc::clone(&rec)));
+        Ok((rec, diag))
+    }
+
+    pub async fn unload(&self) {
+        self.cached.lock().await.take();
+        self.models.mark_unloaded(ModelId::WhisperLargeV3TurboInt8);
     }
 
     pub async fn transcribe_16khz_with_diagnostics(
@@ -216,30 +264,11 @@ impl LocalWhisperTurboStt {
         request: &SttRequest,
     ) -> Result<(TranscriptResult, Option<RuntimeDiagnostic>), VoiceError> {
         let started = Instant::now();
-        let dir = self
-            .models
-            .ensure_downloaded(ModelId::WhisperLargeV3TurboInt8)
-            .await?;
-        let lang_hint = request.language_hint.clone();
+        let (rec, diag) = self.get_or_load(request.language_hint.as_deref()).await?;
         let audio = samples_16k.to_vec();
         let silero_path = self.models.installed_primary_file(ModelId::SileroVadV6);
-        self.models
-            .mark_loaded(ModelId::WhisperLargeV3TurboInt8, ResidencyTier::OnDemandTtl);
-        let (text, lang, diag) = tokio::task::spawn_blocking(move || {
-            let (rec, diag) = open_with_ep_fallback("whisper-large-v3-turbo", |ep| {
-                let api = SherpaOfflineApi::load_default()?;
-                SherpaOfflineRecognizer::open_whisper_turbo(
-                    api,
-                    &dir.join("turbo-encoder.int8.onnx"),
-                    &dir.join("turbo-decoder.int8.onnx"),
-                    &dir.join("turbo-tokens.txt"),
-                    lang_hint.as_deref(),
-                    ep,
-                )
-            })?;
-            let (text, lang) =
-                decode_recognizer_chunked(&rec, &audio, &[], silero_path.as_deref())?;
-            Ok::<_, VoiceError>((text, lang, diag))
+        let (text, lang) = tokio::task::spawn_blocking(move || {
+            decode_recognizer_chunked(&rec, &audio, &[], silero_path.as_deref())
         })
         .await
         .map_err(|e| VoiceError::Inference(e.to_string()))??;

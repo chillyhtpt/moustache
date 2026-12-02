@@ -21,6 +21,7 @@
 //! [`MAX_LOOPBACK_LEAD_SAMPLES`], the oldest loopback samples are dropped.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -190,8 +191,14 @@ pub fn start_meeting_capture(
 }
 
 fn delivery_loop(queue: &FrameQueue, mut on_frame: Box<dyn FnMut(MeetingFrame) + Send + 'static>) {
-    while let Some(frame) = queue.pop_blocking() {
-        on_frame(frame);
+    if catch_unwind(AssertUnwindSafe(|| {
+        while let Some(frame) = queue.pop_blocking() {
+            on_frame(frame);
+        }
+    }))
+    .is_err()
+    {
+        tracing::error!("meeting delivery thread panicked; caught cleanly at thread boundary");
     }
 }
 
@@ -207,6 +214,19 @@ struct WorkerCtx {
 
 impl WorkerCtx {
     fn run(mut self, ready: mpsc::Sender<Result<(), AudioError>>) {
+        let ready_clone = ready.clone();
+        let res = catch_unwind(AssertUnwindSafe(move || {
+            self.run_inner(ready_clone);
+        }));
+        if res.is_err() {
+            tracing::error!("meeting audio worker panicked; caught cleanly at thread boundary");
+            let _ = ready.send(Err(AudioError::StreamOpen(
+                "meeting audio worker encountered an unexpected error".into(),
+            )));
+        }
+    }
+
+    fn run_inner(&mut self, ready: mpsc::Sender<Result<(), AudioError>>) {
         let (mic_prod, mut mic_cons) =
             PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
         let (stream, mut resampler) =
@@ -250,12 +270,24 @@ impl WorkerCtx {
                 }
             }
             while let Some(mut frame) = self.aligner.next_frame() {
-                if let Some(aec) = self.aec.as_mut()
-                    && let Err(err) = aec.process_10ms_frame(&frame.loopback, &mut frame.mic)
-                    && !aec_warned
-                {
-                    tracing::warn!("meeting AEC frame failed, passing mic through: {err}");
-                    aec_warned = true;
+                if let Some(aec) = self.aec.as_mut() {
+                    if frame.mic.len() == AEC_FRAME_SAMPLES
+                        && frame.loopback.len() == AEC_FRAME_SAMPLES
+                    {
+                        if let Err(err) = aec.process_10ms_frame(&frame.loopback, &mut frame.mic)
+                            && !aec_warned
+                        {
+                            tracing::warn!("meeting AEC frame failed, passing mic through: {err}");
+                            aec_warned = true;
+                        }
+                    } else if !aec_warned {
+                        tracing::warn!(
+                            mic_len = frame.mic.len(),
+                            lb_len = frame.loopback.len(),
+                            "unexpected meeting AEC frame length; passing mic through"
+                        );
+                        aec_warned = true;
+                    }
                 }
                 self.queue.push(frame);
             }

@@ -96,6 +96,8 @@ pub struct ImportedMeeting {
     pub duration_ms: i64,
     /// (label, enrolled profile id, voiceprint)
     pub speakers: Vec<(String, Option<i64>, Option<Vec<f32>>)>,
+    /// Match confidence per entry in `speakers` ("high" or "low").
+    pub speaker_confidences: Vec<String>,
     /// (index into `speakers`, start ms, end ms, text)
     pub segments: Vec<(usize, i64, i64, String)>,
     pub ai_notes: Option<String>,
@@ -110,6 +112,7 @@ pub struct MeetingSpeaker {
     #[specta(type = Option<f64>)]
     pub profile_id: Option<i64>,
     pub is_self: bool,
+    pub match_confidence: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -143,7 +146,24 @@ pub struct SpeakerProfile {
     pub id: i64,
     pub name: String,
     pub samples: u32,
+    pub is_self: bool,
+    #[specta(type = f64)]
+    pub updated_at: i64,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeakerSample {
+    #[specta(type = f64)]
+    pub id: i64,
+    #[specta(type = f64)]
+    pub duration_ms: i64,
+    #[specta(type = f64)]
+    pub created_at: i64,
+}
+
+/// Flattened voiceprint sample row `(profile_id, name, is_self, embedding)`.
+pub type VoiceprintSample = (i64, String, bool, Vec<f32>);
 
 /// Little-endian f32 voiceprint blob.
 pub fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
@@ -235,15 +255,21 @@ impl ContextDatabase {
         )?;
         let meeting_id = tx.last_insert_rowid();
         let mut ids = Vec::with_capacity(m.speakers.len());
-        for (label, profile, embedding) in &m.speakers {
+        for (idx, (label, profile, embedding)) in m.speakers.iter().enumerate() {
+            let confidence = m
+                .speaker_confidences
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or("high");
             tx.execute(
-                "INSERT INTO meeting_speakers (meeting_id, label, profile_id, is_self, embedding)
-                 VALUES (?1, ?2, ?3, 0, ?4)",
+                "INSERT INTO meeting_speakers (meeting_id, label, profile_id, is_self, embedding, match_confidence)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5)",
                 params![
                     meeting_id,
                     label,
                     profile,
-                    embedding.as_deref().map(embedding_to_blob)
+                    embedding.as_deref().map(embedding_to_blob),
+                    confidence,
                 ],
             )?;
             ids.push(tx.last_insert_rowid());
@@ -322,16 +348,31 @@ impl ContextDatabase {
         profile_id: Option<i64>,
         embedding: Option<&[f32]>,
     ) -> Result<i64, ContextError> {
+        self.add_meeting_speaker_with_confidence(
+            meeting_id, label, is_self, profile_id, embedding, "high",
+        )
+    }
+
+    pub fn add_meeting_speaker_with_confidence(
+        &self,
+        meeting_id: i64,
+        label: &str,
+        is_self: bool,
+        profile_id: Option<i64>,
+        embedding: Option<&[f32]>,
+        match_confidence: &str,
+    ) -> Result<i64, ContextError> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO meeting_speakers (meeting_id, label, profile_id, is_self, embedding)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO meeting_speakers (meeting_id, label, profile_id, is_self, embedding, match_confidence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 meeting_id,
                 label,
                 profile_id,
                 is_self,
-                embedding.map(embedding_to_blob)
+                embedding.map(embedding_to_blob),
+                match_confidence,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -460,7 +501,7 @@ impl ContextDatabase {
             return Ok(None);
         };
         let mut stmt = conn.prepare(
-            "SELECT id, label, profile_id, is_self FROM meeting_speakers WHERE meeting_id = ?1 ORDER BY is_self DESC, id",
+            "SELECT id, label, profile_id, is_self, match_confidence FROM meeting_speakers WHERE meeting_id = ?1 ORDER BY is_self DESC, id",
         )?;
         let speakers = stmt
             .query_map([id], |r| {
@@ -469,6 +510,7 @@ impl ContextDatabase {
                     label: r.get(1)?,
                     profile_id: r.get(2)?,
                     is_self: r.get(3)?,
+                    match_confidence: r.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -496,11 +538,12 @@ impl ContextDatabase {
         }))
     }
 
-    /// Enrolled voiceprints: `(profile id, name, embedding)`.
+    /// Enrolled voiceprint centroids: `(profile id, name, embedding)`.
     pub fn speaker_voiceprints(&self) -> Result<Vec<(i64, String, Vec<f32>)>, ContextError> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT id, name, embedding FROM speaker_profiles ORDER BY id")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, embedding FROM speaker_profiles ORDER BY is_self DESC, id",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -513,20 +556,200 @@ impl ContextDatabase {
         Ok(rows)
     }
 
+    /// Individual clean voice samples joined with profile info:
+    /// `(profile id, name, is_self, sample embedding)`.
+    pub fn speaker_voiceprint_samples(&self) -> Result<Vec<VoiceprintSample>, ContextError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, p.is_self, s.embedding
+             FROM speaker_samples s
+             JOIN speaker_profiles p ON p.id = s.profile_id
+             ORDER BY p.is_self DESC, p.id, s.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                    blob_to_embedding(&r.get::<_, Vec<u8>>(3)?),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn list_speaker_profiles(&self) -> Result<Vec<SpeakerProfile>, ContextError> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT id, name, samples FROM speaker_profiles ORDER BY name")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, samples, is_self, updated_at
+             FROM speaker_profiles ORDER BY is_self DESC, name COLLATE NOCASE",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(SpeakerProfile {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     samples: r.get(2)?,
+                    is_self: r.get(3)?,
+                    updated_at: r.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_speaker_samples(
+        &self,
+        profile_id: i64,
+    ) -> Result<Vec<SpeakerSample>, ContextError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, duration_ms, created_at FROM speaker_samples
+             WHERE profile_id = ?1 ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([profile_id], |r| {
+                Ok(SpeakerSample {
+                    id: r.get(0)?,
+                    duration_ms: r.get(1)?,
+                    created_at: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Creates or updates a voice profile (updating normalized centroid across `speaker_samples`).
+    pub fn enroll_speaker_profile(
+        &self,
+        name: &str,
+        is_self: bool,
+        embedding: &[f32],
+        duration_ms: i64,
+    ) -> Result<SpeakerProfile, ContextError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ContextError::Invalid("name is empty".into()));
+        }
+        if embedding.is_empty() {
+            return Err(ContextError::Invalid("embedding is empty".into()));
+        }
+        let mut norm_emb = embedding.to_vec();
+        l2_normalize(&mut norm_emb);
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let existing_id: Option<i64> = if is_self {
+            tx.query_row(
+                "SELECT id FROM speaker_profiles WHERE is_self = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT id FROM speaker_profiles WHERE name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+
+        let profile_id = match existing_id {
+            Some(id) => {
+                if is_self {
+                    tx.execute(
+                        "UPDATE speaker_profiles SET name = ?2, updated_at = unixepoch() WHERE id = ?1",
+                        params![id, name],
+                    )?;
+                }
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO speaker_profiles (name, embedding, samples, is_self, created_at, updated_at)
+                     VALUES (?1, ?2, 0, ?3, unixepoch(), unixepoch())",
+                    params![name, embedding_to_blob(&norm_emb), is_self],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+
+        tx.execute(
+            "INSERT INTO speaker_samples (profile_id, embedding, duration_ms, created_at)
+             VALUES (?1, ?2, ?3, unixepoch())",
+            params![profile_id, embedding_to_blob(&norm_emb), duration_ms],
+        )?;
+        recompute_profile_centroid(&tx, profile_id)?;
+        let profile = query_profile(&tx, profile_id)?;
+        tx.commit()?;
+        Ok(profile)
+    }
+
+    pub fn add_speaker_sample(
+        &self,
+        profile_id: i64,
+        embedding: &[f32],
+        duration_ms: i64,
+    ) -> Result<SpeakerProfile, ContextError> {
+        if embedding.is_empty() {
+            return Err(ContextError::Invalid("embedding is empty".into()));
+        }
+        let mut norm_emb = embedding.to_vec();
+        l2_normalize(&mut norm_emb);
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO speaker_samples (profile_id, embedding, duration_ms, created_at)
+             VALUES (?1, ?2, ?3, unixepoch())",
+            params![profile_id, embedding_to_blob(&norm_emb), duration_ms],
+        )?;
+        recompute_profile_centroid(&tx, profile_id)?;
+        let profile = query_profile(&tx, profile_id)?;
+        tx.commit()?;
+        Ok(profile)
+    }
+
+    pub fn rename_speaker_profile(&self, id: i64, name: &str) -> Result<(), ContextError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ContextError::Invalid("name is empty".into()));
+        }
+        self.conn().execute(
+            "UPDATE speaker_profiles SET name = ?2, updated_at = unixepoch() WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_speaker_sample(&self, sample_id: i64) -> Result<(), ContextError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let profile_id: Option<i64> = tx
+            .query_row(
+                "SELECT profile_id FROM speaker_samples WHERE id = ?1",
+                [sample_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(pid) = profile_id else {
+            return Ok(());
+        };
+        tx.execute("DELETE FROM speaker_samples WHERE id = ?1", [sample_id])?;
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM speaker_samples WHERE profile_id = ?1",
+            [pid],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            tx.execute("DELETE FROM speaker_profiles WHERE id = ?1", [pid])?;
+        } else {
+            recompute_profile_centroid(&tx, pid)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn delete_speaker_profile(&self, id: i64) -> Result<(), ContextError> {
@@ -535,13 +758,81 @@ impl ContextDatabase {
         Ok(())
     }
 
-    /// Renames a meeting speaker. With a voiceprint, the name is also enrolled:
-    /// the profile is created (or its voiceprint averaged with this one) so the
-    /// voice is recognised in later meetings. Returns the profile id, if any.
+    /// Reassigns ONLY one transcript segment without ever modifying any voiceprint.
+    pub fn reassign_single_segment(
+        &self,
+        meeting_id: i64,
+        segment_id: i64,
+        target_speaker_id: Option<i64>,
+        new_label: Option<&str>,
+    ) -> Result<MeetingSpeaker, ContextError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let sid = if let Some(existing_id) = target_speaker_id {
+            existing_id
+        } else {
+            let label = new_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ContextError::Invalid("target speaker or label required".into()))?;
+            let existing_by_name: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM meeting_speakers WHERE meeting_id = ?1 AND label = ?2 COLLATE NOCASE LIMIT 1",
+                    params![meeting_id, label],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match existing_by_name {
+                Some(id) => id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO meeting_speakers (meeting_id, label, profile_id, is_self, embedding, match_confidence)
+                         VALUES (?1, ?2, NULL, 0, NULL, 'high')",
+                        params![meeting_id, label],
+                    )?;
+                    tx.last_insert_rowid()
+                }
+            }
+        };
+
+        tx.execute(
+            "UPDATE meeting_segments SET speaker_id = ?1 WHERE id = ?2 AND meeting_id = ?3",
+            params![sid, segment_id, meeting_id],
+        )?;
+        let speaker = tx.query_row(
+            "SELECT id, label, profile_id, is_self, match_confidence FROM meeting_speakers WHERE id = ?1",
+            [sid],
+            |r| {
+                Ok(MeetingSpeaker {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    profile_id: r.get(2)?,
+                    is_self: r.get(3)?,
+                    match_confidence: r.get(4)?,
+                })
+            },
+        )?;
+        tx.commit()?;
+        Ok(speaker)
+    }
+
+    /// Renames a meeting speaker across the meeting. Only enrolls into `speaker_profiles`
+    /// when `remember_voice` is true AND that speaker has at least one clean turn
+    /// `>= min_clean_ms` (default 3000 ms).
     pub fn rename_meeting_speaker(
         &self,
         speaker_id: i64,
         name: &str,
+    ) -> Result<Option<i64>, ContextError> {
+        self.rename_meeting_speaker_with_options(speaker_id, name, true, 3_000)
+    }
+
+    pub fn rename_meeting_speaker_with_options(
+        &self,
+        speaker_id: i64,
+        name: &str,
+        remember_voice: bool,
+        min_clean_ms: i64,
     ) -> Result<Option<i64>, ContextError> {
         let name = name.trim();
         if name.is_empty() {
@@ -554,51 +845,60 @@ impl ContextDatabase {
             [speaker_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let has_clean_turn: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM meeting_segments
+                WHERE speaker_id = ?1 AND (end_ms - start_ms) >= ?2
+             )",
+            params![speaker_id, min_clean_ms],
+            |r| r.get(0),
+        )?;
+        let max_seg_ms: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(end_ms - start_ms), 0) FROM meeting_segments WHERE speaker_id = ?1",
+                [speaker_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
         let mut profile_id = None;
-        if !is_self && let Some(blob) = embedding.filter(|b| b.len() >= 4) {
-            let new = blob_to_embedding(&blob);
-            let existing: Option<(i64, Vec<u8>, u32)> = tx
+        if remember_voice
+            && has_clean_turn
+            && !is_self
+            && let Some(blob) = embedding.filter(|b| b.len() >= 4)
+        {
+            let mut new = blob_to_embedding(&blob);
+            l2_normalize(&mut new);
+            let existing: Option<i64> = tx
                 .query_row(
-                    "SELECT id, embedding, samples FROM speaker_profiles WHERE name = ?1",
+                    "SELECT id FROM speaker_profiles WHERE name = ?1",
                     [name],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| r.get(0),
                 )
                 .optional()?;
             let id = match existing {
-                Some((id, old_blob, samples)) => {
-                    let old = blob_to_embedding(&old_blob);
-                    let mut merged: Vec<f32> = if old.len() == new.len() {
-                        let w = samples.max(1) as f32;
-                        old.iter()
-                            .zip(&new)
-                            .map(|(o, n)| (o * w + n) / (w + 1.0))
-                            .collect()
-                    } else {
-                        new.clone()
-                    };
-                    l2_normalize(&mut merged);
-                    tx.execute(
-                        "UPDATE speaker_profiles SET embedding = ?2, samples = samples + 1, updated_at = unixepoch()
-                         WHERE id = ?1",
-                        params![id, embedding_to_blob(&merged)],
-                    )?;
-                    id
-                }
+                Some(id) => id,
                 None => {
-                    let mut v = new;
-                    l2_normalize(&mut v);
                     tx.execute(
-                        "INSERT INTO speaker_profiles (name, embedding, samples, created_at, updated_at)
-                         VALUES (?1, ?2, 1, unixepoch(), unixepoch())",
-                        params![name, embedding_to_blob(&v)],
+                        "INSERT INTO speaker_profiles (name, embedding, samples, is_self, created_at, updated_at)
+                         VALUES (?1, ?2, 0, 0, unixepoch(), unixepoch())",
+                        params![name, embedding_to_blob(&new)],
                     )?;
                     tx.last_insert_rowid()
                 }
             };
+            tx.execute(
+                "INSERT INTO speaker_samples (profile_id, embedding, duration_ms, created_at)
+                 VALUES (?1, ?2, ?3, unixepoch())",
+                params![id, embedding_to_blob(&new), max_seg_ms],
+            )?;
+            recompute_profile_centroid(&tx, id)?;
             profile_id = Some(id);
         }
         tx.execute(
-            "UPDATE meeting_speakers SET label = ?2, profile_id = COALESCE(?3, profile_id) WHERE id = ?1",
+            "UPDATE meeting_speakers
+             SET label = ?2, profile_id = COALESCE(?3, profile_id), match_confidence = 'high'
+             WHERE id = ?1",
             params![speaker_id, name, profile_id],
         )?;
         tx.commit()?;
@@ -612,6 +912,59 @@ impl ContextDatabase {
         };
         Ok(format_transcript(&detail))
     }
+}
+
+fn query_profile(conn: &rusqlite::Connection, id: i64) -> Result<SpeakerProfile, ContextError> {
+    Ok(conn.query_row(
+        "SELECT id, name, samples, is_self, updated_at FROM speaker_profiles WHERE id = ?1",
+        [id],
+        |r| {
+            Ok(SpeakerProfile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                samples: r.get(2)?,
+                is_self: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        },
+    )?)
+}
+
+fn recompute_profile_centroid(
+    conn: &rusqlite::Connection,
+    profile_id: i64,
+) -> Result<(), ContextError> {
+    let mut stmt = conn.prepare("SELECT embedding FROM speaker_samples WHERE profile_id = ?1")?;
+    let rows = stmt
+        .query_map([profile_id], |r| {
+            Ok(blob_to_embedding(&r.get::<_, Vec<u8>>(0)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let dim = rows[0].len();
+    let mut sum = vec![0.0f32; dim];
+    let mut valid_count = 0u32;
+    for emb in &rows {
+        if emb.len() == dim {
+            for (acc, &val) in sum.iter_mut().zip(emb) {
+                *acc += val;
+            }
+            valid_count += 1;
+        }
+    }
+    if valid_count > 0 {
+        for acc in &mut sum {
+            *acc /= valid_count as f32;
+        }
+        l2_normalize(&mut sum);
+    }
+    conn.execute(
+        "UPDATE speaker_profiles SET embedding = ?2, samples = ?3, updated_at = unixepoch() WHERE id = ?1",
+        params![profile_id, embedding_to_blob(&sum), valid_count],
+    )?;
+    Ok(())
 }
 
 /// Formats a transcript as "[hh:mm:ss] Speaker: text" lines.
@@ -662,7 +1015,7 @@ mod tests {
             id,
             Some(s1),
             2_100,
-            5_000,
+            5_200,
             "The sorter at Schiphol is ready.",
         )
         .expect("seg");
@@ -737,6 +1090,7 @@ mod tests {
                     ("Anna".into(), None, Some(vec![1.0, 0.0])),
                     ("Speaker 2".into(), None, None),
                 ],
+                speaker_confidences: vec!["high".into(), "low".into()],
                 segments: vec![
                     (0, 0, 4_000, "The baggage sorter needs a new merge.".into()),
                     (1, 4_000, 9_000, "Agreed, plan it for March.".into()),
@@ -752,7 +1106,65 @@ mod tests {
         let d = db.meeting_detail(id).expect("detail").expect("some");
         assert_eq!(d.meeting.status, MeetingStatus::Ready);
         assert_eq!(d.speakers.len(), 2);
+        assert_eq!(d.speakers[1].match_confidence, "low");
         assert_eq!(d.ai_notes.as_deref(), Some("- Sorter merge in March"));
         assert!(format_transcript(&d).contains("Anna: The baggage sorter"));
+    }
+
+    #[test]
+    fn single_turn_reassignment_and_short_segment_guards_preserve_voiceprints() {
+        let db = ContextDatabase::open_in_memory().expect("db");
+        let anna = db
+            .enroll_speaker_profile("Anna", false, &[1.0, 0.0, 0.0], 4_000)
+            .expect("enroll Anna");
+        assert_eq!(anna.samples, 1);
+
+        let meeting_id = db
+            .create_meeting("Review", MeetingMode::InPerson, None)
+            .expect("create");
+        let s1 = db
+            .add_meeting_speaker(meeting_id, "Speaker 1", false, None, Some(&[0.0, 1.0, 0.0]))
+            .expect("s1");
+        let s2 = db
+            .add_meeting_speaker(meeting_id, "Speaker 2", false, None, Some(&[0.0, 0.0, 1.0]))
+            .expect("s2");
+        let seg_short = db
+            .insert_meeting_segment(meeting_id, Some(s1), 0, 1_500, "Yeah")
+            .expect("short seg");
+
+        // 1. Short (< 3 s) turn never enrolls into speaker_profiles even with remember=true.
+        let enrolled_short = db
+            .rename_meeting_speaker_with_options(s1, "Bram", true, 3_000)
+            .expect("rename short");
+        assert!(enrolled_short.is_none());
+        assert_eq!(db.list_speaker_profiles().expect("list").len(), 1);
+
+        // 2. "Change just this turn" reassigns the segment without touching voiceprints.
+        let before_prints = db.speaker_voiceprint_samples().expect("samples");
+        let updated_sp = db
+            .reassign_single_segment(meeting_id, seg_short.id, Some(s2), None)
+            .expect("reassign turn");
+        assert_eq!(updated_sp.id, s2);
+        let detail = db
+            .meeting_detail(meeting_id)
+            .expect("detail")
+            .expect("some");
+        assert_eq!(detail.segments[0].speaker_id, Some(s2));
+        let after_prints = db.speaker_voiceprint_samples().expect("samples after");
+        assert_eq!(before_prints, after_prints);
+
+        // 3. Opt-in self enrollment ("You") + sample removal updates cleanly.
+        let you = db
+            .enroll_speaker_profile("You", true, &[0.6, 0.8, 0.0], 15_000)
+            .expect("enroll self");
+        assert!(you.is_self);
+        let updated = db
+            .add_speaker_sample(you.id, &[0.8, 0.6, 0.0], 5_000)
+            .expect("add sample");
+        assert_eq!(updated.samples, 2);
+        let samples = db.list_speaker_samples(you.id).expect("samples");
+        assert_eq!(samples.len(), 2);
+        db.delete_speaker_sample(samples[0].id).expect("del sample");
+        assert_eq!(db.list_speaker_samples(you.id).expect("remaining").len(), 1);
     }
 }

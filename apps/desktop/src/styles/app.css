@@ -940,11 +940,109 @@ details.advanced .advanced-body {
   display: inline-block;
 }
 .call-prompt {
-  height: 100vh;
-  padding: 14px 16px;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  background: #1d1a17;
+  color: #f5f1e8;
+  border: 1px solid #2d2823;
+  border-radius: 12px;
   box-sizing: border-box;
+  user-select: none;
+}
+.call-prompt-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.call-prompt-copy {
+  flex: 1;
+  min-width: 0;
+}
+.call-prompt-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f5f1e8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.call-prompt-sub {
+  font-size: 12px;
+  color: #a99f94;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+.call-prompt-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #a99f94;
+  cursor: pointer;
+}
+.call-prompt-close:hover {
+  background: #2d2823;
+  color: #f5f1e8;
+}
+.call-prompt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.call-prompt-btn {
+  border-radius: 8px;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.call-prompt-btn.ghost {
+  background: #2d2823;
+  color: #f5f1e8;
+}
+.call-prompt-btn.ghost:hover {
+  background: #3a342d;
+}
+.call-prompt-btn.primary {
+  background: #e89a48;
+  color: #161310;
+}
+.call-prompt-btn.primary:hover {
+  filter: brightness(1.06);
+}
+.speaker-pill.low {
+  border-color: rgba(232, 154, 72, 0.55);
+}
+.turn-speaker-btn {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.turn-speaker-btn:hover {
+  text-decoration: underline;
 }
 @media (max-width: 1000px) {
   .meeting-live {

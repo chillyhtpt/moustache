@@ -1,14 +1,19 @@
+import { downloadDir, join } from "@tauri-apps/api/path";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 import {
+  type DiagnosticsReport_Serialize,
   type HudEdge,
   type LlmConfig_Serialize,
   type LlmPreset,
   type ModelId,
   type PolishTestResult,
+  type SpeakerProfile,
+  type SpeakerSample,
   commands,
   events,
 } from "../bindings";
-import { formatBytes, formatError } from "../lib/format";
+import { formatBytes, formatClock, formatError, formatShortDate } from "../lib/format";
 import {
   CORE_VOICE_PACK,
   EXTRA_LANGUAGES_PACK,
@@ -21,17 +26,20 @@ import {
   triggerLabel,
 } from "../lib/packs";
 import { useApp } from "../lib/state";
+import { MEDIA_EXTENSIONS } from "./ImportRecording";
+import { VoiceEnrollModal } from "./VoiceEnrollModal";
 import { CopyButton, DownloadLine, Icon, MacPermissionsCard, MicMeter, Modal, ProgressBar, Toggle } from "./ui";
 
-export type SettingsSection = "general" | "microphone" | "models" | "polish" | "integrations" | "updates";
+export type SettingsSection = "general" | "microphone" | "voices" | "models" | "polish" | "integrations" | "updates";
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "general", label: "General & Shortcuts" },
   { id: "microphone", label: "Microphone" },
+  { id: "voices", label: "Voices" },
   { id: "models", label: "Voice & AI Models" },
   { id: "polish", label: "AI Polish" },
   { id: "integrations", label: "Integrations (CLI & MCP)" },
-  { id: "updates", label: "Updates & Uninstall" },
+  { id: "updates", label: "Updates & Diagnostics" },
 ];
 
 export function SettingsPage({
@@ -67,6 +75,7 @@ export function SettingsPage({
         <div>
           {section === "general" && <GeneralSection />}
           {section === "microphone" && <MicrophoneSection />}
+          {section === "voices" && <VoicesSection onOpenModels={() => onSection("models")} />}
           {section === "models" && <ModelsSection onOpenPolish={() => onSection("polish")} />}
           {section === "polish" && <PolishSection />}
           {section === "integrations" && <IntegrationsSection />}
@@ -91,7 +100,7 @@ function SettingRow({ title, sub, children }: { title: string; sub?: string; chi
 
 /* Integrations (CLI & MCP) */
 
-const MCP_COMMAND = "claude mcp add moustache -- moustache-cli mcp";
+const MCP_COMMAND = "claude mcp add --scope user moustache -- moustache-cli mcp";
 const TRANSCRIBE_EXAMPLE = 'moustache-cli transcribe "C:\\Recordings\\team call.m4a" --format md --out notes.md';
 
 function CommandLine({ text }: { text: string }) {
@@ -104,11 +113,31 @@ function CommandLine({ text }: { text: string }) {
 }
 
 function IntegrationsSection() {
-  const { info } = useApp();
-  const mcpCmd = info?.cliPath && !info.isWindows ? `claude mcp add moustache -- "${info.cliPath}" mcp` : MCP_COMMAND;
+  const { info, toast } = useApp();
+  const [connecting, setConnecting] = useState(false);
+  const [connectNote, setConnectNote] = useState<string | null>(null);
+  const mcpCmd =
+    info?.cliPath && !info.isWindows
+      ? `claude mcp add --scope user moustache -- "${info.cliPath}" mcp`
+      : MCP_COMMAND;
   const exampleCmd = info?.isWindows
     ? TRANSCRIBE_EXAMPLE
     : 'moustache-cli transcribe ~/Recordings/team-call.m4a --format md --out notes.md';
+
+  const handleConnect = async () => {
+    setConnecting(true);
+    setConnectNote(null);
+    try {
+      const msg = await commands.connectClaudeCode();
+      setConnectNote(msg);
+      toast("Connected Moustache to Claude Code.");
+    } catch (e) {
+      setConnectNote(formatError(e));
+    } finally {
+      setConnecting(false);
+    }
+  };
+
   return (
     <div className="stack">
       <div className="card">
@@ -126,12 +155,22 @@ function IntegrationsSection() {
         </div>
       </div>
       <div className="card">
-        <h3 className="card-title">Claude Code (MCP)</h3>
-        <p className="card-sub">Run this once in a terminal. Claude Code can then transcribe and search your recordings.</p>
-        <CommandLine text={mcpCmd} />
+        <div className="row-between">
+          <div>
+            <h3 className="card-title">Claude Code (MCP)</h3>
+            <p className="card-sub">Connect once for all projects (`--scope user`) or copy the command below.</p>
+          </div>
+          <button type="button" className="btn btn-primary btn-sm" disabled={connecting} onClick={() => void handleConnect()}>
+            {connecting ? "Connecting…" : "Connect to Claude Code"}
+          </button>
+        </div>
+        {connectNote && <p className="hint" style={{ marginTop: 8 }}>{connectNote}</p>}
+        <div style={{ marginTop: 10 }}>
+          <CommandLine text={mcpCmd} />
+        </div>
         <p className="hint">
-          Tools: inspect_audio, transcribe_file, search_transcripts, list_meetings, get_meeting, get_status. Other MCP
-          clients start the same command: moustache-cli mcp.
+          Tools: inspect_audio, transcribe_file, search_transcripts, list_meetings, get_meeting, get_status,
+          get_diagnostics. Other MCP clients start the same command: moustache-cli mcp.
         </p>
       </div>
       <div className="card">
@@ -171,6 +210,18 @@ function GeneralSection() {
 
   return (
     <div className="stack">
+      {info?.wisprFlowDetected && (
+        <div className="banner">
+          <Icon name="help" />
+          <div style={{ flex: 1 }}>
+            <strong>Wispr Flow is also installed on this PC.</strong>
+            <div className="small muted">
+              Both apps can compete for the Caps Lock key if active at the same time. Quit Wispr Flow or choose a different
+              trigger key in Settings if Caps Lock behaves unexpectedly.
+            </div>
+          </div>
+        </div>
+      )}
       <div className="card">
         <h3 className="card-title">Your dictation key</h3>
         <p className="card-sub">One key does everything.</p>
@@ -224,6 +275,16 @@ function GeneralSection() {
             on={settings.alwaysShowBar}
             onChange={(v) => saveSettings({ alwaysShowBar: v })}
             label="Always show compact floating bar"
+          />
+        </SettingRow>
+        <SettingRow
+          title="Always paste into the app where I started talking"
+          sub="Restores focus to the window that was active at key-down before pasting."
+        >
+          <Toggle
+            on={p.pasteIntoOriginalApp}
+            onChange={(v) => saveSettings({ paste: { ...p, pasteIntoOriginalApp: v } })}
+            label="Always paste into original app"
           />
         </SettingRow>
         <SettingRow
@@ -379,6 +440,380 @@ function NumberSetting({
         <span className="muted small">{unit}</span>
       </div>
     </SettingRow>
+  );
+}
+
+/* Voices (Voice Enrollment & Profiles) */
+
+function VoicesSection({ onOpenModels }: { onOpenModels: () => void }) {
+  const { toast } = useApp();
+  const [packReady, setPackReady] = useState(true);
+  const [profiles, setProfiles] = useState<SpeakerProfile[]>([]);
+  const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [samples, setSamples] = useState<SpeakerSample[]>([]);
+  const [enrollModal, setEnrollModal] = useState<{
+    title: string;
+    initialName: string;
+    isSelf: boolean;
+    profileId: number | null;
+  } | null>(null);
+  const [fileModal, setFileModal] = useState<{
+    path: string;
+    name: string;
+    isSelf: boolean;
+    profileId: number | null;
+  } | null>(null);
+  const [renamingId, setRenamingId] = useState<number | null>(null);
+  const [renameText, setRenameText] = useState("");
+  const [fileBusy, setFileBusy] = useState(false);
+
+  const reload = async () => {
+    try {
+      const [ready, list] = await Promise.all([
+        commands.meetingPackInstalled(),
+        commands.listSpeakerProfiles(),
+      ]);
+      setPackReady(ready);
+      setProfiles(list);
+    } catch (e) {
+      toast(formatError(e));
+    }
+  };
+
+  useEffect(() => {
+    void reload();
+  }, []);
+
+  const toggleSamples = async (profileId: number) => {
+    if (expandedId === profileId) {
+      setExpandedId(null);
+      setSamples([]);
+      return;
+    }
+    setExpandedId(profileId);
+    try {
+      setSamples(await commands.listSpeakerSamples(profileId));
+    } catch (e) {
+      toast(formatError(e));
+    }
+  };
+
+  const pickAudioForVoice = async (profileId: number | null, existingName = "", isSelf = false) => {
+    const selected = await open({
+      multiple: false,
+      title: "Select speech sample (at least 3 seconds)",
+      filters: [{ name: "Audio / Video", extensions: MEDIA_EXTENSIONS }],
+    });
+    if (!selected || typeof selected !== "string") return;
+    const base = selected.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, "") ?? "Speaker";
+    setFileModal({
+      path: selected,
+      name: existingName || base,
+      isSelf,
+      profileId,
+    });
+  };
+
+  const submitFileVoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fileModal || fileBusy) return;
+    setFileBusy(true);
+    try {
+      const updated = await commands.enrollVoiceFromFile(
+        fileModal.path,
+        fileModal.name.trim() || "Speaker",
+        fileModal.isSelf,
+        fileModal.profileId,
+      );
+      setProfiles(updated);
+      if (expandedId !== null && fileModal.profileId === expandedId) {
+        setSamples(await commands.listSpeakerSamples(expandedId));
+      }
+      toast("Voiceprint saved.");
+      setFileModal(null);
+    } catch (err) {
+      toast(formatError(err));
+    } finally {
+      setFileBusy(false);
+    }
+  };
+
+  const hasSelf = profiles.some((p) => p.isSelf);
+
+  return (
+    <div className="stack">
+      {!packReady && (
+        <div className="banner error">
+          <Icon name="download" />
+          <div style={{ flex: 1 }}>
+            <strong>Meeting Notes Pack required for voiceprints.</strong>
+            <div className="small muted">Download it in Voice &amp; AI Models to enroll and match speakers.</div>
+          </div>
+          <button type="button" className="btn btn-primary btn-sm" onClick={onOpenModels}>
+            Open Models
+          </button>
+        </div>
+      )}
+
+      <div className="card">
+        <div className="row-between" style={{ alignItems: "flex-start" }}>
+          <div>
+            <h3 className="card-title">Voice Profiles</h3>
+            <p className="card-sub">
+              Teach Moustache your own voice or teammates&apos; voices so meetings and imported recordings label everyone accurately.
+            </p>
+          </div>
+        </div>
+        <div className="row" style={{ gap: 8, marginTop: 14, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!packReady}
+            onClick={() =>
+              setEnrollModal({
+                title: hasSelf ? "Add another sample for You" : "Enroll my voice",
+                initialName: "You",
+                isSelf: true,
+                profileId: profiles.find((p) => p.isSelf)?.id ?? null,
+              })
+            }
+          >
+            <Icon name="mic" size={16} />
+            {hasSelf ? "Add sample for my voice" : "Enroll My Voice (15s)"}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!packReady}
+            onClick={() =>
+              setEnrollModal({
+                title: "Add speaker via microphone",
+                initialName: "",
+                isSelf: false,
+                profileId: null,
+              })
+            }
+          >
+            <Icon name="plus" size={16} />
+            Add Voice (Mic 15s)
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!packReady}
+            onClick={() => void pickAudioForVoice(null, "", false)}
+          >
+            <Icon name="upload" size={16} />
+            Add Voice from File…
+          </button>
+        </div>
+      </div>
+
+      {profiles.length === 0 ? (
+        <div className="empty">No voice profiles yet. Record a 15-second clip or name a speaker in any meeting transcript.</div>
+      ) : (
+        <div className="stack">
+          {profiles.map((p) => (
+            <div key={p.id} className="card">
+              <div className="row-between" style={{ gap: 10 }}>
+                <div style={{ minWidth: 0 }}>
+                  {renamingId === p.id ? (
+                    <form
+                      className="row"
+                      style={{ gap: 6 }}
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!renameText.trim() || p.id === null) return;
+                        try {
+                          setProfiles(await commands.renameSpeakerProfile(p.id, renameText.trim()));
+                          setRenamingId(null);
+                        } catch (err) {
+                          toast(formatError(err));
+                        }
+                      }}
+                    >
+                      <input
+                        className="input"
+                        style={{ width: 180 }}
+                        value={renameText}
+                        autoFocus
+                        onChange={(e) => setRenameText(e.target.value)}
+                      />
+                      <button type="submit" className="btn btn-sm btn-primary">
+                        Save
+                      </button>
+                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => setRenamingId(null)}>
+                        Cancel
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="row" style={{ gap: 8 }}>
+                      <strong style={{ fontSize: 15 }}>{p.name}</strong>
+                      {p.isSelf && <span className="pill pill-accent">You</span>}
+                      <span className="pill">
+                        {p.samples} sample{p.samples === 1 ? "" : "s"}
+                      </span>
+                    </div>
+                  )}
+                  <div className="small muted" style={{ marginTop: 4 }}>
+                    Updated {formatShortDate(p.updatedAt)} {formatClock(p.updatedAt)}
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={p.id === null}
+                    onClick={() => p.id !== null && void toggleSamples(p.id)}
+                  >
+                    {expandedId === p.id ? "Hide samples" : "Samples"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!packReady || p.id === null}
+                    onClick={() =>
+                      setEnrollModal({
+                        title: `Add mic sample for ${p.name}`,
+                        initialName: p.name,
+                        isSelf: p.isSelf,
+                        profileId: p.id,
+                      })
+                    }
+                  >
+                    + Mic
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!packReady || p.id === null}
+                    onClick={() => void pickAudioForVoice(p.id, p.name, p.isSelf)}
+                  >
+                    + File
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => {
+                      setRenamingId(p.id);
+                      setRenameText(p.name);
+                    }}
+                  >
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={async () => {
+                      if (!window.confirm(`Remove voice profile for ${p.name}?`)) return;
+                      try {
+                        setProfiles(await commands.deleteSpeakerProfile(p.id));
+                        if (expandedId === p.id) setExpandedId(null);
+                      } catch (err) {
+                        toast(formatError(err));
+                      }
+                    }}
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+
+              {expandedId === p.id && (
+                <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }} className="stack">
+                  {samples.length === 0 ? (
+                    <div className="small muted">No individual samples stored.</div>
+                  ) : (
+                    samples.map((s) => (
+                      <div key={s.id} className="row-between small">
+                        <span>
+                          Clip · {((s.durationMs ?? 0) / 1000).toFixed(1)}s · {formatShortDate(s.createdAt)}{" "}
+                          {formatClock(s.createdAt)}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={async () => {
+                            try {
+                              const next = await commands.deleteSpeakerSample(s.id);
+                              setProfiles(next);
+                              if (p.id !== null) {
+                                setSamples(await commands.listSpeakerSamples(p.id));
+                              }
+                            } catch (err) {
+                              toast(formatError(err));
+                            }
+                          }}
+                        >
+                          Remove sample
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {enrollModal && (
+        <VoiceEnrollModal
+          title={enrollModal.title}
+          initialName={enrollModal.initialName}
+          isSelf={enrollModal.isSelf}
+          profileId={enrollModal.profileId}
+          onClose={() => setEnrollModal(null)}
+          onSaved={async (updated) => {
+            setProfiles(updated);
+            if (expandedId !== null) {
+              setSamples(await commands.listSpeakerSamples(expandedId));
+            }
+          }}
+        />
+      )}
+
+      {fileModal && (
+        <Modal title="Enroll voice from audio file" onClose={() => !fileBusy && setFileModal(null)}>
+          <form className="stack" onSubmit={(e) => void submitFileVoice(e)}>
+            <div className="small muted" style={{ wordBreak: "break-all" }}>
+              {fileModal.path}
+            </div>
+            {fileModal.profileId === null && (
+              <>
+                <div>
+                  <label className="label" htmlFor="voice-file-name">
+                    Speaker name
+                  </label>
+                  <input
+                    id="voice-file-name"
+                    className="input"
+                    value={fileModal.name}
+                    onChange={(e) => setFileModal({ ...fileModal, name: e.target.value })}
+                  />
+                </div>
+                <label className="row" style={{ gap: 8, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={fileModal.isSelf}
+                    onChange={(e) => setFileModal({ ...fileModal, isSelf: e.target.checked })}
+                  />
+                  <span className="small">This is my voice (&quot;You&quot;)</span>
+                </label>
+              </>
+            )}
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn btn-ghost" disabled={fileBusy} onClick={() => setFileModal(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={fileBusy || !fileModal.name.trim()}>
+                {fileBusy ? "Processing…" : "Save Voiceprint"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </div>
   );
 }
 
@@ -929,7 +1364,7 @@ function OllamaCard({
   );
 }
 
-/* Updates & Uninstall */
+/* Updates, Diagnostics & Uninstall */
 
 function UpdatesSection() {
   const { settings, saveSettings, info, update, setUpdate, refreshModels, toast } = useApp();
@@ -938,8 +1373,11 @@ function UpdatesSection() {
   const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number | null } | null>(null);
   const [confirm, setConfirm] = useState<"models" | "uninstall" | null>(null);
+  const [diag, setDiag] = useState<DiagnosticsReport_Serialize | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
 
   useEffect(() => {
+    void commands.getDiagnosticsReport(80).then(setDiag).catch(() => setDiag(null));
     const sub = events.updateProgressEvent.listen((ev) => {
       if (ev.payload.finished) return;
       setProgress({ done: ev.payload.downloadedBytes ?? 0, total: ev.payload.totalBytes ?? null });
@@ -948,6 +1386,43 @@ function UpdatesSection() {
       void sub.then((u) => u());
     };
   }, []);
+
+  const copyDiagnostics = async () => {
+    try {
+      const report = await commands.getDiagnosticsReport(100);
+      setDiag(report);
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      toast("Sanitized diagnostics copied to clipboard.");
+    } catch (e) {
+      toast(formatError(e));
+    }
+  };
+
+  const exportDiagnostics = async () => {
+    if (exportingDiag) return;
+    setExportingDiag(true);
+    try {
+      let defaultPath = `moustache-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`;
+      try {
+        const downloads = await downloadDir();
+        defaultPath = await join(downloads, defaultPath);
+      } catch {
+        // Fallback when Downloads lookup fails.
+      }
+      const dest = await save({
+        title: "Save diagnostic bundle",
+        defaultPath,
+        filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+      });
+      if (!dest) return;
+      await commands.exportDiagnosticsZip(dest);
+      toast("Diagnostic bundle saved.");
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setExportingDiag(false);
+    }
+  };
 
   const check = async () => {
     setChecking(true);
@@ -1025,6 +1500,37 @@ function UpdatesSection() {
       </div>
 
       <div className="card">
+        <SettingRow
+          title="Diagnostics & crash logs"
+          sub={
+            diag
+              ? `${diag.logsDir} · ${diag.crashFiles.length} saved crash file(s)`
+              : "No transcripts or keys are ever included in diagnostics."
+          }
+        >
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => commands.openLogsFolder().catch((e) => toast(formatError(e)))}
+            >
+              <Icon name="folder" size={14} />
+              Open Logs Folder
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => void copyDiagnostics()}>
+              Copy Diagnostics
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={exportingDiag}
+              onClick={() => void exportDiagnostics()}
+            >
+              {exportingDiag ? "Exporting…" : "Export Diagnostic Bundle (.zip)"}
+            </button>
+          </div>
+        </SettingRow>
+        <div className="divider" />
         <SettingRow title="Data folder" sub={info?.dataDir ?? ""}>
           <button type="button" className="btn btn-sm" onClick={() => commands.openDataFolder().catch((e) => toast(formatError(e)))}>
             <Icon name="folder" size={14} />

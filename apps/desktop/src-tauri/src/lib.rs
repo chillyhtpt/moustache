@@ -187,6 +187,11 @@ pub fn run() {
             if let Some(legacy) = legacy_data_dir() {
                 migrate_legacy_storage(&legacy, &layout);
             }
+            core_platform::init_logging_and_crash_hooks(
+                &layout.root,
+                "moustache-desktop",
+                env!("CARGO_PKG_VERSION"),
+            );
             read_startup_trigger_key(&layout.db)
         })
         .unwrap_or_default();
@@ -286,6 +291,7 @@ pub fn run() {
             && let Some(runtime) = handle.try_state::<Arc<AppRuntime>>()
         {
             runtime.local_llm.shutdown_blocking();
+            core_platform::mark_clean_exit(&runtime.data_root);
         }
     });
 }

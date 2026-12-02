@@ -59,12 +59,79 @@ fn final_input(user_notes: &str, material: &str) -> String {
     format!("User's notes:\n{notes}\n\nTranscript:\n{material}")
 }
 
-/// Generates hybrid notes. Returns the Markdown text.
-pub async fn generate_notes(
+/// Outcome of hybrid meeting notes generation, including loop detection metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesGenerationResult {
+    pub markdown: String,
+    pub loop_detected: bool,
+}
+
+fn normalize_note_line(line: &str) -> String {
+    let trimmed = line.trim();
+    let stripped = trimmed
+        .trim_start_matches(['-', '*', '•', ' '])
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')
+        .trim();
+    stripped
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Deduplicates repeated action items/bullets and truncates runaway local-LLM
+/// repetition loops (`>= 3` near-identical lines). Returns `(cleaned, loop_detected)`.
+pub fn sanitize_and_dedupe_notes(raw: &str) -> (String, bool) {
+    let mut out = Vec::new();
+    let mut seen_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut loop_detected = false;
+    let mut prev_norm = String::new();
+    let mut consecutive_repeat = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim().is_empty() {
+            if !out.last().is_some_and(|l: &String| l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        // Headings (e.g. "### Decisions") can repeat only if not identical to previous.
+        let is_heading = trimmed.trim_start().starts_with('#');
+        let norm = normalize_note_line(trimmed);
+        if !norm.is_empty() && !is_heading {
+            if norm == prev_norm {
+                consecutive_repeat += 1;
+            } else {
+                prev_norm = norm.clone();
+                consecutive_repeat = 1;
+            }
+            let count = seen_counts.entry(norm).or_insert(0);
+            *count += 1;
+            if *count >= 3 || consecutive_repeat >= 3 {
+                loop_detected = true;
+            }
+            if *count > 1 {
+                // Keep first occurrence only; drop repeated bullets/action items.
+                continue;
+            }
+        }
+        out.push(trimmed.to_owned());
+    }
+
+    (out.join("\n").trim().to_owned(), loop_detected)
+}
+
+/// Generates hybrid notes with repetition-loop metadata.
+pub async fn generate_notes_with_metadata(
     provider: &dyn LlmProvider,
     user_notes: &str,
     transcript: &str,
-) -> Result<String, String> {
+) -> Result<NotesGenerationResult, String> {
     if transcript.trim().is_empty() {
         return Err("The meeting has no transcript yet.".into());
     }
@@ -101,11 +168,28 @@ pub async fn generate_notes(
         .await
         .map_err(|_| "AI notes timed out".to_owned())?
         .map_err(|e| e.to_string())?;
-    let text = strip_think(&resp.text);
-    if text.trim().is_empty() {
+    let raw_text = strip_think(&resp.text);
+    let (cleaned, loop_detected) = sanitize_and_dedupe_notes(&raw_text);
+    if cleaned.trim().is_empty() {
         return Err("The AI returned empty notes.".into());
     }
-    Ok(text)
+    Ok(NotesGenerationResult {
+        markdown: cleaned,
+        loop_detected,
+    })
+}
+
+/// Generates hybrid notes. Returns the cleaned Markdown text.
+pub async fn generate_notes(
+    provider: &dyn LlmProvider,
+    user_notes: &str,
+    transcript: &str,
+) -> Result<String, String> {
+    Ok(
+        generate_notes_with_metadata(provider, user_notes, transcript)
+            .await?
+            .markdown,
+    )
 }
 
 fn strip_think(text: &str) -> String {
@@ -139,5 +223,19 @@ mod tests {
         assert!(s.starts_with("User's notes:\n- budget"));
         assert!(final_input("  ", "x").contains("(none)"));
         assert_eq!(strip_think("<think>x</think> Notes"), "Notes");
+    }
+
+    #[test]
+    fn collapses_49x_repeated_action_item_loop() {
+        let mut raw = String::from("### Summary\n- Discussed button UX.\n\n### Action items\n");
+        for _ in 0..49 {
+            raw.push_str("- Remove the Attention button\n");
+        }
+        raw.push_str("- Schedule follow-up next week\n");
+
+        let (cleaned, loop_detected) = sanitize_and_dedupe_notes(&raw);
+        assert!(loop_detected);
+        assert_eq!(cleaned.matches("Remove the Attention button").count(), 1);
+        assert!(cleaned.contains("Schedule follow-up next week"));
     }
 }

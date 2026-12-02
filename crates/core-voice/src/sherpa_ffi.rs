@@ -552,6 +552,7 @@ impl SherpaSileroVad {
         threshold: f32,
         provider: &str,
     ) -> Result<Self, VoiceError> {
+        validate_model_file(model_path, "Silero VAD")?;
         let lib = open_library_isolated(lib_path)?;
         let model_c = cstr(model_path)?;
         let prov_c = CString::new(provider).map_err(|e| VoiceError::Inference(e.to_string()))?;
@@ -605,6 +606,7 @@ impl SherpaSileroVad {
                     "SherpaOnnxCreateVoiceActivityDetector returned NULL".into(),
                 ));
             }
+            tracing::debug!(model = %model_path.display(), "sherpa-onnx Silero VAD initialized");
             Ok(Self {
                 handle,
                 destroy: *destroy,
@@ -628,19 +630,36 @@ impl SherpaSileroVad {
         }
     }
 
+    /// Discards finished segments queued internally by Silero VAD without resetting
+    /// the live detection buffer or allocating Rust vectors.
+    pub fn pop_completed_segments(&mut self) {
+        unsafe {
+            while (self.empty)(self.handle) == 0 {
+                let _seg = VadSegmentGuard {
+                    ptr: (self.front)(self.handle),
+                    destroy: self.destroy_segment,
+                };
+                (self.pop)(self.handle);
+            }
+        }
+    }
+
     pub fn collect_speech_segments(&mut self) -> Vec<f32> {
         unsafe { (self.flush)(self.handle) };
         let mut out = Vec::new();
         unsafe {
             while (self.empty)(self.handle) == 0 {
-                let seg = (self.front)(self.handle);
-                if !seg.is_null() {
-                    let s = &*seg;
+                let seg = VadSegmentGuard {
+                    ptr: (self.front)(self.handle),
+                    destroy: self.destroy_segment,
+                };
+                if !seg.ptr.is_null() {
+                    let s = &*seg.ptr;
                     if !s.samples.is_null() && s.n > 0 {
                         out.extend_from_slice(std::slice::from_raw_parts(s.samples, s.n as usize));
                     }
-                    (self.destroy_segment)(seg);
                 }
+                drop(seg);
                 (self.pop)(self.handle);
             }
         }
@@ -650,6 +669,66 @@ impl SherpaSileroVad {
     pub fn reset(&mut self) {
         unsafe { (self.reset)(self.handle) };
     }
+}
+
+struct VadSegmentGuard {
+    ptr: *const SherpaOnnxSpeechSegment,
+    destroy: FnDestroySegment,
+}
+
+impl Drop for VadSegmentGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+struct OfflineStreamGuard {
+    ptr: *const SherpaOnnxOfflineStream,
+    destroy: FnDestroyStream,
+}
+
+impl Drop for OfflineStreamGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+struct OfflineResultGuard {
+    ptr: *const SherpaOnnxOfflineRecognizerResult,
+    destroy: FnDestroyResult,
+}
+
+impl Drop for OfflineResultGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.destroy)(self.ptr) };
+        }
+    }
+}
+
+/// Caps ONNX Runtime threads to physical cores (max 4) so CPU inference avoids
+/// hyperthread contention and excessive per-thread arena memory.
+pub fn recommended_cpu_threads() -> i32 {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 4) as i32)
+        .unwrap_or(2)
+}
+
+/// Validates a native model artifact exists and is non-empty before crossing C-FFI.
+pub(crate) fn validate_model_file(path: &Path, label: &str) -> Result<(), VoiceError> {
+    let meta = std::fs::metadata(path)
+        .map_err(|_| VoiceError::ModelMissing(format!("{label} missing at {}", path.display())))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(VoiceError::Inference(format!(
+            "{label} model file is empty or unreadable: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 pub struct SherpaOfflineRecognizer {
@@ -677,6 +756,10 @@ impl SherpaOfflineRecognizer {
         tokens: &Path,
         provider: &str,
     ) -> Result<Self, VoiceError> {
+        validate_model_file(encoder, "Parakeet encoder")?;
+        validate_model_file(decoder, "Parakeet decoder")?;
+        validate_model_file(joiner, "Parakeet joiner")?;
+        validate_model_file(tokens, "Parakeet tokens")?;
         let enc = cstr(encoder)?;
         let dec = cstr(decoder)?;
         let join = cstr(joiner)?;
@@ -684,6 +767,7 @@ impl SherpaOfflineRecognizer {
         let prov = CString::new(provider).map_err(|e| VoiceError::Inference(e.to_string()))?;
         let model_type = CString::new("nemo_transducer").expect("valid cstr");
         let decoding = CString::new("modified_beam_search").expect("valid cstr");
+        let threads = recommended_cpu_threads();
 
         let mut cfg: SherpaOnnxOfflineRecognizerConfig = unsafe { std::mem::zeroed() };
         cfg.feat_config.sample_rate = 16_000;
@@ -692,13 +776,18 @@ impl SherpaOfflineRecognizer {
         cfg.model_config.transducer.decoder = dec.as_ptr();
         cfg.model_config.transducer.joiner = join.as_ptr();
         cfg.model_config.tokens = tok.as_ptr();
-        cfg.model_config.num_threads = 4;
+        cfg.model_config.num_threads = threads;
         cfg.model_config.provider = prov.as_ptr();
         cfg.model_config.model_type = model_type.as_ptr();
         cfg.decoding_method = decoding.as_ptr();
         cfg.max_active_paths = 4;
         cfg.hotwords_score = 1.5;
 
+        tracing::info!(
+            provider,
+            threads,
+            "sherpa-onnx: creating Parakeet TDT v3 recognizer"
+        );
         let handle = unsafe { (api.create_recognizer)(&cfg) };
         if handle.is_null() {
             return Err(VoiceError::Inference(
@@ -716,6 +805,9 @@ impl SherpaOfflineRecognizer {
         language_hint: Option<&str>,
         provider: &str,
     ) -> Result<Self, VoiceError> {
+        validate_model_file(encoder, "Whisper encoder")?;
+        validate_model_file(decoder, "Whisper decoder")?;
+        validate_model_file(tokens, "Whisper tokens")?;
         let enc = cstr(encoder)?;
         let dec = cstr(decoder)?;
         let tok = cstr(tokens)?;
@@ -723,6 +815,7 @@ impl SherpaOfflineRecognizer {
         let task = CString::new("transcribe").expect("valid cstr");
         let prov = CString::new(provider).map_err(|e| VoiceError::Inference(e.to_string()))?;
         let decoding = CString::new("greedy_search").expect("valid cstr");
+        let threads = recommended_cpu_threads();
 
         let mut cfg: SherpaOnnxOfflineRecognizerConfig = unsafe { std::mem::zeroed() };
         cfg.feat_config.sample_rate = 16_000;
@@ -732,10 +825,16 @@ impl SherpaOfflineRecognizer {
         cfg.model_config.whisper.language = lang.as_ptr();
         cfg.model_config.whisper.task = task.as_ptr();
         cfg.model_config.tokens = tok.as_ptr();
-        cfg.model_config.num_threads = 4;
+        cfg.model_config.num_threads = threads;
         cfg.model_config.provider = prov.as_ptr();
         cfg.decoding_method = decoding.as_ptr();
 
+        tracing::info!(
+            provider,
+            threads,
+            lang = language_hint.unwrap_or("auto"),
+            "sherpa-onnx: creating Whisper Large v3 Turbo recognizer"
+        );
         let handle = unsafe { (api.create_recognizer)(&cfg) };
         if handle.is_null() {
             return Err(VoiceError::Inference(
@@ -750,46 +849,46 @@ impl SherpaOfflineRecognizer {
         samples_16k: &[f32],
         hotwords: &[String],
     ) -> Result<(String, Option<String>), VoiceError> {
-        let stream = if hotwords.is_empty() {
+        let stream_ptr = if hotwords.is_empty() {
             unsafe { (self.api.create_stream)(self.handle) }
         } else {
             let joined = hotwords.join("\n");
             let hw = CString::new(joined).map_err(|e| VoiceError::Inference(e.to_string()))?;
             unsafe { (self.api.create_stream_with_hotwords)(self.handle, hw.as_ptr()) }
         };
-        if stream.is_null() {
+        if stream_ptr.is_null() {
             return Err(VoiceError::Inference(
                 "failed to allocate sherpa offline stream".into(),
             ));
         }
+        let stream = OfflineStreamGuard {
+            ptr: stream_ptr,
+            destroy: self.api.destroy_stream,
+        };
+        let n = i32::try_from(samples_16k.len())
+            .map_err(|_| VoiceError::Inference("audio chunk exceeds i32 length".into()))?;
         unsafe {
-            (self.api.accept_waveform)(
-                stream,
-                16_000,
-                samples_16k.as_ptr(),
-                samples_16k.len() as i32,
-            );
-            (self.api.decode_stream)(self.handle, stream);
-            let res_ptr = (self.api.get_result)(stream);
-            let (text, lang) = if res_ptr.is_null() {
-                (String::new(), None)
-            } else {
-                let res = &*res_ptr;
-                let text = if res.text.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(res.text).to_string_lossy().trim().to_owned()
-                };
-                let lang = if res.lang.is_null() {
-                    None
-                } else {
-                    let s = CStr::from_ptr(res.lang).to_string_lossy().trim().to_owned();
-                    (!s.is_empty()).then_some(s)
-                };
-                (self.api.destroy_result)(res_ptr);
-                (text, lang)
+            (self.api.accept_waveform)(stream.ptr, 16_000, samples_16k.as_ptr(), n);
+            (self.api.decode_stream)(self.handle, stream.ptr);
+            let res_guard = OfflineResultGuard {
+                ptr: (self.api.get_result)(stream.ptr),
+                destroy: self.api.destroy_result,
             };
-            (self.api.destroy_stream)(stream);
+            if res_guard.ptr.is_null() {
+                return Ok((String::new(), None));
+            }
+            let res = &*res_guard.ptr;
+            let text = if res.text.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(res.text).to_string_lossy().trim().to_owned()
+            };
+            let lang = if res.lang.is_null() {
+                None
+            } else {
+                let s = CStr::from_ptr(res.lang).to_string_lossy().trim().to_owned();
+                (!s.is_empty()).then_some(s)
+            };
             Ok((text, lang))
         }
     }

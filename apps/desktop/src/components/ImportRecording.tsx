@@ -5,6 +5,7 @@ import {
   type FileInspection_Serialize,
   type ImportMode,
   type ImportProgress_Serialize,
+  type ImportTelemetry,
   type SttModelChoice,
   commands,
   events,
@@ -99,6 +100,7 @@ export function ImportModal({
   const [model, setModel] = useState<SttModelChoice>("auto");
   const [language, setLanguage] = useState<string | null>(null);
   const [title, setTitle] = useState("");
+  const [numSpeakersText, setNumSpeakersText] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -110,11 +112,23 @@ export function ImportModal({
     });
   }, [path]);
 
+  const parsedSpeakers = (() => {
+    const n = Number.parseInt(numSpeakersText.trim(), 10);
+    return Number.isFinite(n) && n > 0 && n <= 20 ? n : null;
+  })();
+
   const needsExtra = (language && ["zh", "ja", "ko", "ar", "hi", "tr"].includes(language)) || model === "whisper";
   const start = async () => {
     setBusy(true);
     try {
-      await commands.startFileImport({ path, mode, model, language, title: title.trim() || null });
+      await commands.startFileImport({
+        path,
+        mode,
+        model,
+        language,
+        title: title.trim() || null,
+        numSpeakers: mode === "meeting" ? parsedSpeakers : null,
+      });
       onStarted();
       onClose();
     } catch (e) {
@@ -215,7 +229,25 @@ export function ImportModal({
             </div>
           </div>
           <details className="advanced">
-            <summary>Speech model</summary>
+            <summary>Speech model &amp; speaker clustering</summary>
+            {mode === "meeting" && (
+              <div style={{ marginTop: 8 }}>
+                <label className="label" htmlFor="imp-speakers">
+                  Expected speakers (optional)
+                </label>
+                <input
+                  id="imp-speakers"
+                  type="number"
+                  min={1}
+                  max={20}
+                  className="input"
+                  placeholder="Auto-detect"
+                  value={numSpeakersText}
+                  onChange={(e) => setNumSpeakersText(e.target.value)}
+                />
+                <p className="hint">Leave blank for automatic clustering, or enter the exact count (e.g. 2 or 3).</p>
+              </div>
+            )}
             <div className="segmented" style={{ marginTop: 8 }}>
               {(["auto", "parakeet", "whisper"] as SttModelChoice[]).map((m) => (
                 <button key={m} type="button" className={model === m ? "on" : ""} onClick={() => setModel(m)}>
@@ -251,7 +283,13 @@ export function ImportModal({
 }
 
 /** Progress card for the running import, shown above the meeting list. */
-export function ImportProgressCard({ onOpenMeeting }: { onOpenMeeting: (id: number) => void }) {
+export function ImportProgressCard({
+  onOpenMeeting,
+  onTelemetry,
+}: {
+  onOpenMeeting: (id: number) => void;
+  onTelemetry?: (t: ImportTelemetry) => void;
+}) {
   const { toast } = useApp();
   const [job, setJob] = useState<ImportProgress_Serialize | null>(null);
 
@@ -272,10 +310,14 @@ export function ImportProgressCard({ onOpenMeeting }: { onOpenMeeting: (id: numb
         setJob(p);
       }
     });
+    const unTel = events.fileImportTelemetryEvent.listen((ev) => {
+      onTelemetry?.(ev.payload.telemetry);
+    });
     return () => {
       void un.then((f) => f());
+      void unTel.then((f) => f());
     };
-  }, [onOpenMeeting, toast]);
+  }, [onOpenMeeting, onTelemetry, toast]);
 
   if (!job) return null;
   const eta = job.etaSeconds && job.etaSeconds > 5 ? ` - about ${minutes(job.etaSeconds)} left` : "";

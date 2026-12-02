@@ -1,0 +1,888 @@
+//! Synchronous-flush rolling logs, panic/minidump crash hooks, Windows Event Log
+//! (WER 1000/1001) harvesting, privacy redaction, and diagnostic bundle export.
+
+use std::fmt::Write as FmtWrite;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
+use zip::CompressionMethod;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+pub const MAX_LOG_FILES: usize = 7;
+pub const MAX_LOG_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
+const SESSION_LOCK_FILE: &str = "session.lock";
+const ACK_MARKER_FILE: &str = ".acknowledged_crash";
+
+static LOG_WRITER: OnceLock<Mutex<RollingFileWriter>> = OnceLock::new();
+static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
+static APP_META: OnceLock<(String, String)> = OnceLock::new();
+static STARTUP_UNCLEAN: OnceLock<bool> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct SessionLock {
+    pid: u32,
+    started_at_unix: i64,
+    version: String,
+    clean_exit: bool,
+}
+
+/// Sanitized diagnostics report shared by Settings UI, `moustache-cli diagnostics`,
+/// and the `get_diagnostics` MCP tool. Zero transcripts, keys, or clipboard data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsReport {
+    pub app_version: String,
+    pub os: String,
+    pub logs_dir: String,
+    pub previous_unclean_exit: bool,
+    pub has_unacknowledged_crash: bool,
+    pub latest_crash_summary: Option<String>,
+    pub latest_crash_file: Option<String>,
+    pub crash_files: Vec<String>,
+    pub recent_log_lines: Vec<String>,
+}
+
+struct RollingFileWriter {
+    logs_dir: PathBuf,
+    current_day: String,
+    file: Option<File>,
+}
+
+impl RollingFileWriter {
+    fn new(logs_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&logs_dir);
+        Self {
+            logs_dir,
+            current_day: String::new(),
+            file: None,
+        }
+    }
+
+    fn write_line_flushed(&mut self, line: &str) {
+        let day = Utc::now().format("%Y-%m-%d").to_string();
+        if self.file.is_none() || self.current_day != day {
+            self.file = None;
+            let path = self.logs_dir.join(format!("moustache-{day}.log"));
+            self.file = OpenOptions::new().create(true).append(true).open(path).ok();
+            self.current_day = day;
+            prune_old_logs(&self.logs_dir);
+        }
+        if let Some(ref mut f) = self.file {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.write_all(b"\n");
+            let _ = f.flush();
+        }
+    }
+}
+
+fn prune_old_logs(logs_dir: &Path) {
+    let Ok(entries) = fs::read_dir(logs_dir) else {
+        return;
+    };
+    let mut logs: Vec<(i64, u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !path.is_file() || !name.starts_with("moustache-") || !name.ends_with(".log") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        logs.push((mtime, meta.len(), path));
+    }
+    logs.sort_by_key(|item| std::cmp::Reverse(item.0));
+    let mut kept_bytes = 0u64;
+    for (idx, (_, size, path)) in logs.into_iter().enumerate() {
+        if idx >= MAX_LOG_FILES
+            || (idx > 0 && kept_bytes.saturating_add(size) > MAX_LOG_TOTAL_BYTES)
+        {
+            let _ = fs::remove_file(path);
+        } else {
+            kept_bytes = kept_bytes.saturating_add(size);
+        }
+    }
+}
+
+/// Strips API keys, bearer secrets, and sensitive field payloads from any text
+/// destined for logs, crash dumps summaries, or diagnostic bundles.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, line) in input.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let lower = line.to_ascii_lowercase();
+        let has_sensitive_field = [
+            "raw_text",
+            "final_text",
+            "user_text",
+            "transcript",
+            "clipboard",
+            "api_key",
+            "llmapikey",
+            "llama_api_key",
+            "authorization:",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        if has_sensitive_field {
+            out.push_str("[REDACTED_SENSITIVE_LINE]");
+            continue;
+        }
+        out.push_str(&mask_tokens(line));
+    }
+    out
+}
+
+fn mask_tokens(line: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    for word in line.split_whitespace() {
+        if let Some(masked) = mask_secret_prefix(word) {
+            tokens.push(masked);
+        } else {
+            tokens.push(word.to_owned());
+        }
+    }
+    if line.is_empty() {
+        String::new()
+    } else if tokens.is_empty() {
+        line.to_owned()
+    } else {
+        tokens.join(" ")
+    }
+}
+
+fn mask_secret_prefix(word: &str) -> Option<String> {
+    let trimmed = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+    for prefix in ["sk-or-", "sk-", "or-", "dg_", "bearer "] {
+        if trimmed.to_ascii_lowercase().starts_with(prefix) && trimmed.len() >= 10 {
+            return Some(format!("{prefix}***REDACTED***"));
+        }
+    }
+    if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some("[REDACTED_HEX_TOKEN]".to_owned());
+    }
+    None
+}
+
+struct FieldVisitor {
+    message: String,
+    fields: Vec<String>,
+}
+
+impl Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        let name = field.name();
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "raw_text" | "final_text" | "text" | "transcript" | "clipboard" | "api_key" | "token"
+        ) {
+            self.fields.push(format!("{name}=[REDACTED]"));
+            return;
+        }
+        let val = format!("{value:?}");
+        if name == "message" {
+            self.message = redact_sensitive_text(val.trim_matches('"'));
+        } else {
+            self.fields
+                .push(format!("{name}={}", redact_sensitive_text(&val)));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let name = field.name();
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "raw_text" | "final_text" | "text" | "transcript" | "clipboard" | "api_key" | "token"
+        ) {
+            self.fields.push(format!("{name}=[REDACTED]"));
+            return;
+        }
+        if name == "message" {
+            self.message = redact_sensitive_text(value);
+        } else {
+            self.fields
+                .push(format!("{name}=\"{}\"", redact_sensitive_text(value)));
+        }
+    }
+}
+
+struct SynchronousLogSubscriber {
+    next_span: AtomicU64,
+}
+
+impl Subscriber for SynchronousLogSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::DEBUG
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        let id = self.next_span.fetch_add(1, Ordering::Relaxed) + 1;
+        Id::from_u64(id)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let meta = event.metadata();
+        let mut visitor = FieldVisitor {
+            message: String::new(),
+            fields: Vec::new(),
+        };
+        event.record(&mut visitor);
+
+        let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+        let thread = std::thread::current();
+        let tname = thread.name().unwrap_or("unnamed");
+        let mut line = String::with_capacity(160);
+        let _ = write!(
+            line,
+            "{ts} [{lvl}] [{tname}] {target}: {msg}",
+            lvl = meta.level(),
+            target = meta.target(),
+            msg = visitor.message,
+        );
+        if !visitor.fields.is_empty() {
+            line.push(' ');
+            line.push_str(&visitor.fields.join(" "));
+        }
+        if let Some(writer) = LOG_WRITER.get()
+            && let Ok(mut guard) = writer.lock()
+        {
+            guard.write_line_flushed(&line);
+        }
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+/// Initializes synchronous rolling file logging, panic hook, Win32 SEH minidump filter,
+/// session-lock crash detection, and WER Event ID 1000/1001 harvesting.
+pub fn init_logging_and_crash_hooks(data_root: &Path, app_name: &str, app_version: &str) -> bool {
+    let logs_dir = data_root.join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let _ = CRASH_DIR.set(logs_dir.clone());
+    let _ = APP_META.set((app_name.to_owned(), app_version.to_owned()));
+    let _ = LOG_WRITER.set(Mutex::new(RollingFileWriter::new(logs_dir.clone())));
+
+    let _ = tracing::subscriber::set_global_default(SynchronousLogSubscriber {
+        next_span: AtomicU64::new(0),
+    });
+
+    let track_session = app_name == "moustache-desktop";
+    let prev_lock: Option<SessionLock> = if track_session {
+        fs::read_to_string(logs_dir.join(SESSION_LOCK_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    } else {
+        None
+    };
+    let unclean = track_session && prev_lock.as_ref().is_some_and(|l| !l.clean_exit);
+    let _ = STARTUP_UNCLEAN.set(unclean);
+
+    if track_session {
+        let now = Utc::now().timestamp();
+        let new_lock = SessionLock {
+            pid: std::process::id(),
+            started_at_unix: now,
+            version: app_version.to_owned(),
+            clean_exit: false,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&new_lock) {
+            let _ = fs::write(logs_dir.join(SESSION_LOCK_FILE), json);
+        }
+        if unclean && let Some(prev) = prev_lock {
+            harvest_wer_events_for_crash(&logs_dir, prev.started_at_unix);
+        }
+    }
+
+    install_panic_hook();
+    #[cfg(windows)]
+    install_windows_seh_filter();
+
+    tracing::info!(
+        app = app_name,
+        version = app_version,
+        os = std::env::consts::OS,
+        previous_unclean_exit = unclean,
+        "logging initialized"
+    );
+    unclean
+}
+
+/// Marks the active session as cleanly exited so the next startup does not trigger crash recovery.
+pub fn mark_clean_exit(data_root: &Path) {
+    let lock_path = data_root.join("logs").join(SESSION_LOCK_FILE);
+    if let Ok(raw) = fs::read_to_string(&lock_path)
+        && let Ok(mut lock) = serde_json::from_str::<SessionLock>(&raw)
+    {
+        lock.clean_exit = true;
+        if let Ok(json) = serde_json::to_string_pretty(&lock) {
+            let _ = fs::write(&lock_path, json);
+        }
+    }
+}
+
+fn install_panic_hook() {
+    static HOOK_SET: OnceLock<()> = OnceLock::new();
+    HOOK_SET.get_or_init(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let (app, ver) = APP_META
+                .get()
+                .cloned()
+                .unwrap_or_else(|| ("moustache".into(), "unknown".into()));
+            let thread = std::thread::current();
+            let tname = thread.name().unwrap_or("unnamed");
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".into());
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let bt = std::backtrace::Backtrace::force_capture();
+            let report = format!(
+                "Moustache Crash Report (Rust Panic)\n\
+                 Timestamp: {ts}\n\
+                 App: {app} v{ver}\n\
+                 OS: {os} ({arch})\n\
+                 Thread: {tname}\n\
+                 Location: {loc}\n\
+                 Message: {msg}\n\n\
+                 Backtrace:\n{bt}\n",
+                ts = Utc::now().to_rfc3339(),
+                os = std::env::consts::OS,
+                arch = std::env::consts::ARCH,
+                msg = redact_sensitive_text(&payload),
+            );
+            if let Some(dir) = CRASH_DIR.get() {
+                let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+                let _ = fs::write(dir.join(format!("crash_{stamp}.txt")), &report);
+            }
+            tracing::error!(thread = tname, location = loc, "fatal panic recorded");
+            prev(info);
+        }));
+    });
+}
+
+#[cfg(windows)]
+fn install_windows_seh_filter() {
+    use windows::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+    };
+
+    unsafe extern "system" fn seh_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        if let Some(dir) = CRASH_DIR.get() {
+            let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+            let (code, addr) = if !info.is_null() {
+                let ep = unsafe { &*info };
+                if !ep.ExceptionRecord.is_null() {
+                    let rec = unsafe { &*ep.ExceptionRecord };
+                    (rec.ExceptionCode.0 as u32, rec.ExceptionAddress as usize)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            let (app, ver) = APP_META
+                .get()
+                .cloned()
+                .unwrap_or_else(|| ("moustache".into(), "unknown".into()));
+            let txt = format!(
+                "Moustache Crash Report (Win32 SEH)\n\
+                 Timestamp: {ts}\n\
+                 App: {app} v{ver}\n\
+                 ExceptionCode: 0x{code:08x}\n\
+                 ExceptionAddress: 0x{addr:016x}\n",
+                ts = Utc::now().to_rfc3339(),
+            );
+            let _ = fs::write(dir.join(format!("crash_{stamp}.txt")), txt);
+            let dmp_path = dir.join(format!("crash_{stamp}.dmp"));
+            write_windows_minidump(&dmp_path, info);
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH -> allow WER / OS handler to proceed
+    }
+
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(seh_filter));
+    }
+}
+
+#[cfg(windows)]
+fn write_windows_minidump(
+    dmp_path: &Path,
+    exc: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    };
+    use windows::core::{PCSTR, PCWSTR};
+
+    #[repr(C)]
+    struct MinidumpExceptionInformation {
+        thread_id: u32,
+        exception_pointers: *const EXCEPTION_POINTERS,
+        client_pointers: i32,
+    }
+    type FnMiniDumpWriteDump = unsafe extern "system" fn(
+        hprocess: HANDLE,
+        processid: u32,
+        hfile: HANDLE,
+        dumptype: u32,
+        exceptionparam: *const MinidumpExceptionInformation,
+        userstreamparam: *const core::ffi::c_void,
+        callbackparam: *const core::ffi::c_void,
+    ) -> i32;
+
+    let Ok(file) = File::create(dmp_path) else {
+        return;
+    };
+    let lib_wide: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
+    let hmod = unsafe { LoadLibraryW(PCWSTR(lib_wide.as_ptr())) };
+    let Ok(hmod) = hmod else {
+        return;
+    };
+    let Some(proc) = (unsafe { GetProcAddress(hmod, PCSTR(c"MiniDumpWriteDump".as_ptr().cast())) })
+    else {
+        return;
+    };
+    let write_dump: FnMiniDumpWriteDump = unsafe { std::mem::transmute(proc) };
+    let mut mei = MinidumpExceptionInformation {
+        thread_id: unsafe { GetCurrentThreadId() },
+        exception_pointers: exc,
+        client_pointers: 0,
+    };
+    let mei_ptr = if exc.is_null() {
+        std::ptr::null()
+    } else {
+        &raw const mei
+    };
+    unsafe {
+        let _ = write_dump(
+            GetCurrentProcess(),
+            GetCurrentProcessId(),
+            HANDLE(file.as_raw_handle()),
+            0, // MiniDumpNormal
+            mei_ptr,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+}
+
+/// Parsed summary of Windows Application Event Log entries (`Event ID 1000 / 1001`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WerCrashEntry {
+    pub event_id: u32,
+    pub timestamp: String,
+    pub faulting_app: Option<String>,
+    pub faulting_module: Option<String>,
+    pub exception_code: Option<String>,
+    pub fault_offset: Option<String>,
+    pub raw_redacted: String,
+}
+
+/// Parses sanitized Windows Event Log (`Event ID 1000 / 1001`) text blocks matching
+/// Moustache binaries cleanly on any OS (unit tested cleanly on Linux too).
+pub fn parse_wer_event_output(raw: &str) -> Vec<WerCrashEntry> {
+    let mut out = Vec::new();
+    let mut blocks = raw.split("---EVENT---").filter(|b| !b.trim().is_empty());
+    for block in &mut blocks {
+        let lower = block.to_ascii_lowercase();
+        if !lower.contains("moustache-desktop.exe") && !lower.contains("moustache-cli.exe") {
+            continue;
+        }
+        let mut event_id = 0u32;
+        let mut timestamp = String::new();
+        let mut faulting_app = None;
+        let mut faulting_module = None;
+        let mut exception_code = None;
+        let mut fault_offset = None;
+
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Id:") {
+                event_id = rest.trim().parse().unwrap_or(0);
+            } else if let Some(rest) = trimmed.strip_prefix("TimeCreated:") {
+                timestamp = rest.trim().to_owned();
+            } else if trimmed.starts_with("Faulting application name:") {
+                faulting_app = Some(
+                    trimmed
+                        .trim_start_matches("Faulting application name:")
+                        .trim()
+                        .to_owned(),
+                );
+            } else if trimmed.starts_with("Faulting module name:") {
+                faulting_module = Some(
+                    trimmed
+                        .trim_start_matches("Faulting module name:")
+                        .trim()
+                        .to_owned(),
+                );
+            } else if trimmed.starts_with("Exception code:") {
+                exception_code = Some(
+                    trimmed
+                        .trim_start_matches("Exception code:")
+                        .trim()
+                        .to_owned(),
+                );
+            } else if trimmed.starts_with("Fault offset:") {
+                fault_offset = Some(
+                    trimmed
+                        .trim_start_matches("Fault offset:")
+                        .trim()
+                        .to_owned(),
+                );
+            }
+        }
+        if matches!(event_id, 1000 | 1001) || exception_code.is_some() {
+            out.push(WerCrashEntry {
+                event_id,
+                timestamp,
+                faulting_app,
+                faulting_module,
+                exception_code,
+                fault_offset,
+                raw_redacted: redact_sensitive_text(block.trim()),
+            });
+        }
+    }
+    out
+}
+
+fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) {
+    #[cfg(windows)]
+    {
+        let lookback_unix = since_unix.saturating_sub(300);
+        let cmd = format!(
+            "$since = [DateTimeOffset]::FromUnixTimeSeconds({lookback_unix}).LocalDateTime; \
+             Get-WinEvent -FilterHashtable @{{LogName='Application'; Id=1000,1001; StartTime=$since}} -MaxEvents 12 -ErrorAction SilentlyContinue | \
+             ForEach-Object {{ Write-Output '---EVENT---'; Write-Output ('Id: ' + $_.Id); Write-Output ('TimeCreated: ' + $_.TimeCreated.ToString('o')); Write-Output $_.Message }}"
+        );
+        if let Ok(output) = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &cmd,
+            ])
+            .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let entries = parse_wer_events_output_checked(&text);
+            if !entries.is_empty() {
+                let mut report = format!(
+                    "Moustache Windows Event Log Crash Harvest (Event ID 1000/1001)\nHarvested: {}\n\n",
+                    Utc::now().to_rfc3339()
+                );
+                for entry in entries {
+                    let _ = writeln!(report, "[Event ID {}] {}", entry.event_id, entry.timestamp);
+                    report.push_str(&entry.raw_redacted);
+                    report.push_str("\n\n");
+                }
+                let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+                let _ = fs::write(logs_dir.join(format!("crash_wer_{stamp}.txt")), report);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (logs_dir, since_unix);
+    }
+}
+
+#[cfg(windows)]
+fn parse_wer_events_output_checked(raw: &str) -> Vec<WerCrashEntry> {
+    parse_wer_event_output(raw)
+}
+
+/// Collects sanitized recent logs and crash summaries. Never includes user transcripts or keys.
+pub fn collect_diagnostics_report(
+    data_root: &Path,
+    app_version: &str,
+    tail_lines: usize,
+) -> DiagnosticsReport {
+    let logs_dir = data_root.join("logs");
+    let previous_unclean_exit = STARTUP_UNCLEAN.get().copied().unwrap_or(false);
+
+    let mut crash_files: Vec<(i64, String, PathBuf)> = Vec::new();
+    let mut log_files: Vec<(i64, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&logs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if name.starts_with("crash_") && (name.ends_with(".txt") || name.ends_with(".dmp")) {
+                crash_files.push((mtime, name, path));
+            } else if name.starts_with("moustache-") && name.ends_with(".log") {
+                log_files.push((mtime, path));
+            }
+        }
+    }
+
+    crash_files.sort_by_key(|c| std::cmp::Reverse(c.0));
+    log_files.sort_by_key(|l| std::cmp::Reverse(l.0));
+
+    let latest_txt = crash_files.iter().find(|(_, n, _)| n.ends_with(".txt"));
+    let latest_crash_file = latest_txt.map(|(_, n, _)| n.clone());
+    let latest_crash_summary = latest_txt
+        .and_then(|(_, _, p)| fs::read_to_string(p).ok())
+        .map(|s| redact_sensitive_text(&s));
+
+    let acked = fs::read_to_string(logs_dir.join(ACK_MARKER_FILE)).ok();
+    let has_unacknowledged_crash = match (&latest_crash_file, previous_unclean_exit) {
+        (Some(name), true) => acked.as_deref().map(str::trim) != Some(name.as_str()),
+        (None, true) => acked.as_deref().map(str::trim) != Some("unclean_exit"),
+        _ => false,
+    };
+
+    let mut recent_log_lines = Vec::new();
+    if let Some((_, latest_log)) = log_files.first()
+        && let Ok(content) = fs::read_to_string(latest_log)
+    {
+        let all: Vec<String> = content.lines().map(redact_sensitive_text).collect();
+        let start = all.len().saturating_sub(tail_lines.max(1));
+        recent_log_lines = all[start..].to_vec();
+    }
+
+    DiagnosticsReport {
+        app_version: app_version.to_owned(),
+        os: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+        logs_dir: logs_dir.display().to_string(),
+        previous_unclean_exit,
+        has_unacknowledged_crash,
+        latest_crash_summary,
+        latest_crash_file,
+        crash_files: crash_files.into_iter().map(|(_, n, _)| n).collect(),
+        recent_log_lines,
+    }
+}
+
+/// Marks the latest startup crash banner as dismissed by the user.
+pub fn acknowledge_crash_banner(data_root: &Path, report: &DiagnosticsReport) {
+    let logs_dir = data_root.join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let marker = report
+        .latest_crash_file
+        .as_deref()
+        .unwrap_or("unclean_exit");
+    let _ = fs::write(logs_dir.join(ACK_MARKER_FILE), marker);
+}
+
+/// Exports a sanitized diagnostic ZIP bundle (`logs/*.log`, crash/WER reports, `status.json`).
+/// Never includes SQLite databases, transcripts, `.pcm` recordings, or API keys.
+pub fn export_diagnostic_bundle(
+    data_root: &Path,
+    dest_zip: &Path,
+    status_json: &serde_json::Value,
+) -> Result<u64, std::io::Error> {
+    let logs_dir = data_root.join("logs");
+    if let Some(parent) = dest_zip.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(dest_zip)?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    let status_pretty =
+        serde_json::to_string_pretty(status_json).unwrap_or_else(|_| status_json.to_string());
+    zip.start_file("status.json", opts)?;
+    zip.write_all(redact_sensitive_text(&status_pretty).as_bytes())?;
+
+    if let Ok(entries) = fs::read_dir(&logs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.ends_with(".log") || (name.starts_with("crash_") && name.ends_with(".txt")) {
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    zip.start_file(format!("logs/{name}"), opts)?;
+                    zip.write_all(redact_sensitive_text(&raw).as_bytes())?;
+                }
+            } else if name.starts_with("crash_")
+                && name.ends_with(".dmp")
+                && let Ok(meta) = entry.metadata()
+                && meta.len() <= 16 * 1024 * 1024
+                && let Ok(bytes) = fs::read(&path)
+            {
+                zip.start_file(format!("logs/{name}"), opts)?;
+                zip.write_all(&bytes)?;
+            }
+        }
+    }
+
+    zip.finish()?;
+    Ok(fs::metadata(dest_zip)?.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use zip::ZipArchive;
+
+    use super::*;
+
+    #[test]
+    fn redacts_transcripts_clipboard_and_api_keys() {
+        let input = "\
+2026-12-02 INFO [worker] stt done audio_ms=1200\n\
+2026-12-02 INFO raw_text=\"secret dictated words\"\n\
+2026-12-02 DEBUG clipboard='private password'\n\
+2026-12-02 WARN key sk-or-v1-1234567890abcdef failed\n";
+        let redacted = redact_sensitive_text(input);
+        assert!(redacted.contains("audio_ms=1200"));
+        assert!(!redacted.contains("secret dictated words"));
+        assert!(!redacted.contains("private password"));
+        assert!(!redacted.contains("1234567890abcdef"));
+        assert!(redacted.contains("[REDACTED_SENSITIVE_LINE]"));
+        assert!(redacted.contains("sk-or-***REDACTED***"));
+    }
+
+    #[test]
+    fn parses_wer_event_id_1000_and_1001() {
+        let sample = "\
+---EVENT---
+Id: 1000
+TimeCreated: 2026-12-02T09:31:58.000Z
+Faulting application name: moustache-desktop.exe, version: 2.4.0.0
+Faulting module name: ntdll.dll, version: 10.0.26100.1
+Exception code: 0xc0000374
+Fault offset: 0x0000000000118095
+---EVENT---
+Id: 1000
+TimeCreated: 2026-12-02T09:00:00.000Z
+Faulting application name: unrelated.exe, version: 1.0.0.0
+Exception code: 0xc0000005
+---EVENT---
+Id: 1001
+TimeCreated: 2026-12-02T08:49:04.000Z
+Problem signature:
+P1: moustache-cli.exe
+Response: Not available
+";
+        let entries = parse_wer_event_output(sample);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event_id, 1000);
+        assert!(
+            entries[0]
+                .faulting_module
+                .as_deref()
+                .unwrap_or("")
+                .contains("ntdll.dll")
+        );
+        assert_eq!(entries[0].exception_code.as_deref(), Some("0xc0000374"));
+        assert_eq!(entries[1].event_id, 1001);
+    }
+
+    #[test]
+    fn diagnostic_bundle_zip_includes_redacted_logs_and_excludes_db_or_pcm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path().join("logs");
+        let data = dir.path().join("data");
+        let rec = dir.path().join("recovery");
+        fs::create_dir_all(&logs).expect("logs");
+        fs::create_dir_all(&data).expect("data");
+        fs::create_dir_all(&rec).expect("rec");
+
+        fs::write(data.join("moustache.db"), b"TOP_SECRET_SQLITE_DB").expect("db");
+        fs::write(rec.join("active_dictation.pcm"), b"RAW_AUDIO_BYTES").expect("pcm");
+        fs::write(
+            logs.join("moustache-2026-12-02.log"),
+            "INFO started\nINFO final_text=\"must never leak\"\n",
+        )
+        .expect("log");
+        fs::write(
+            logs.join("crash_20261202T093158Z.txt"),
+            "ExceptionCode: 0xc0000374\napi_key=sk-1234567890abcd\n",
+        )
+        .expect("crash");
+
+        let zip_path = dir.path().join("bundle.zip");
+        let bytes = export_diagnostic_bundle(
+            dir.path(),
+            &zip_path,
+            &serde_json::json!({"version": "2.4.2", "clipboard": "do not include"}),
+        )
+        .expect("export bundle");
+        assert!(bytes > 0);
+
+        let mut archive = ZipArchive::new(File::open(&zip_path).expect("open zip")).expect("zip");
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| {
+                archive
+                    .by_index(i)
+                    .expect("entry")
+                    .name()
+                    .expect("utf8 name")
+                    .into_owned()
+            })
+            .collect();
+        assert!(names.contains(&"status.json".to_owned()));
+        assert!(names.contains(&"logs/moustache-2026-12-02.log".to_owned()));
+        assert!(names.contains(&"logs/crash_20261202T093158Z.txt".to_owned()));
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.ends_with(".db") || n.ends_with(".pcm"))
+        );
+
+        let mut log_content = String::new();
+        archive
+            .by_name("logs/moustache-2026-12-02.log")
+            .expect("log entry")
+            .read_to_string(&mut log_content)
+            .expect("read log");
+        assert!(!log_content.contains("must never leak"));
+    }
+}

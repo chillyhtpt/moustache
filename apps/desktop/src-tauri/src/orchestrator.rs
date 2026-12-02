@@ -23,7 +23,7 @@ use core_context::{
 use core_platform::{
     ActiveWindow, CapsLockCommand, CapsLockInput, CapsLockPhase, CapsLockStateMachine,
     FocusTracker, HookEvent, HookOptions, HudClickAction, HudState, KeyboardHook, NativeHud,
-    PasteEngine, PasteOutcome, RecordingKind, WaveformMeter,
+    PasteEngine, PasteOutcome, PasteTarget, RecordingKind, WaveformMeter,
 };
 use core_voice::{
     CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress, CloudStt, LOCAL_MODEL_LOAD_TIMEOUT,
@@ -48,6 +48,7 @@ pub struct Orchestrator {
     machine: Mutex<CapsLockStateMachine>,
     active_capture: Mutex<Option<Box<dyn CaptureHandle>>>,
     captured_window: Mutex<Option<ActiveWindow>>,
+    captured_target: Mutex<Option<PasteTarget>>,
     capture_started: Mutex<Option<Instant>>,
     last_kind: Mutex<RecordingKind>,
     smart_turn_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -67,6 +68,7 @@ impl Orchestrator {
             machine: Mutex::new(CapsLockStateMachine::new(initial_gestures)),
             active_capture: Mutex::new(None),
             captured_window: Mutex::new(None),
+            captured_target: Mutex::new(None),
             capture_started: Mutex::new(None),
             last_kind: Mutex::new(RecordingKind::PushToTalk),
             smart_turn_cancel: Mutex::new(None),
@@ -200,6 +202,10 @@ impl Orchestrator {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = self.runtime.platform.frontmost();
                 *self
+                    .captured_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = self.runtime.platform.frontmost_target();
+                *self
                     .capture_started
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -298,6 +304,14 @@ impl Orchestrator {
                 pass_through_caps_lock,
             } => {
                 self.cancel_smart_turn_monitor();
+                *self
+                    .captured_window
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .captured_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 if let Some(handle) = self
                     .active_capture
                     .lock()
@@ -336,6 +350,11 @@ impl Orchestrator {
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .unwrap_or_default();
+                let captured_target = self
+                    .captured_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 let audio_ms = self
                     .capture_started
                     .lock()
@@ -346,7 +365,8 @@ impl Orchestrator {
 
                 let this = Arc::clone(self);
                 tauri::async_runtime::spawn(async move {
-                    this.finish_pipeline(handle, window, kind, audio_ms).await;
+                    this.finish_pipeline(handle, window, captured_target, kind, audio_ms)
+                        .await;
                 });
             }
         }
@@ -356,6 +376,7 @@ impl Orchestrator {
         self: &Arc<Self>,
         handle: Option<Box<dyn CaptureHandle>>,
         window: ActiveWindow,
+        captured_target: Option<PasteTarget>,
         kind: RecordingKind,
         audio_ms: i64,
     ) {
@@ -483,6 +504,7 @@ impl Orchestrator {
             audio_ms,
             stt_ms: transcript.latency_ms as i64,
             llm_ms: 0,
+            paste_ms: 0,
         };
 
         let cleanup_target = if snippet_expanded.is_none() {
@@ -511,21 +533,31 @@ impl Orchestrator {
             let _ = archive_to_recent_ring(&self.runtime.data_root.join("recovery"), p);
         }
 
-        if let Some(saved) = saved_item {
-            self.emit_history_item(saved);
-        }
-
+        let paste_started = Instant::now();
         let paste_res = {
             let platform = &self.runtime.platform;
             let text_clone = final_text.clone();
             let paste_cfg = settings.paste;
-            platform.insert_text(&text_clone, paste_cfg)
+            platform.insert_text_with_target(&text_clone, captured_target.as_ref(), paste_cfg)
         };
+        let paste_ms = paste_started.elapsed().as_millis() as i64;
+
+        if let Some(mut saved) = saved_item {
+            let _ = self.runtime.db.update_history_paste_ms(saved.id, paste_ms);
+            saved.paste_ms = paste_ms;
+            self.emit_history_item(saved);
+        }
 
         match paste_res {
             Ok(PasteOutcome::CopiedElevatedTarget) => {
                 self.set_hud(HudState::Notice {
                     message: "Elevated window: text copied (Ctrl+V manually)".into(),
+                    is_error: false,
+                });
+            }
+            Ok(PasteOutcome::CopiedNoTarget) => {
+                self.set_hud(HudState::Notice {
+                    message: "Copied — press Ctrl+V".into(),
                     is_error: false,
                 });
             }
@@ -648,6 +680,7 @@ impl Orchestrator {
             audio_ms,
             stt_ms: transcript.latency_ms as i64,
             llm_ms: 0,
+            paste_ms: 0,
         };
         let win = ActiveWindow {
             app_name,
@@ -1269,6 +1302,7 @@ mod tests {
             audio_ms: 10_000,
             stt_ms: 400,
             llm_ms: 0,
+            paste_ms: 0,
         }
     }
 

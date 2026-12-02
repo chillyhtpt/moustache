@@ -28,6 +28,14 @@ pub struct HistoryItem {
     pub llm_provider: Option<String>,
     /// Set when AI Polish was expected but the raw text was used (for example a timeout).
     pub polish_note: Option<String>,
+    #[specta(type = f64)]
+    pub audio_ms: i64,
+    #[specta(type = f64)]
+    pub stt_ms: i64,
+    #[specta(type = f64)]
+    pub llm_ms: i64,
+    #[specta(type = f64)]
+    pub paste_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -60,6 +68,7 @@ pub struct HistoryInsert {
     pub audio_ms: i64,
     pub stt_ms: i64,
     pub llm_ms: i64,
+    pub paste_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -102,6 +111,9 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         M::up(include_str!("../migrations/003_polish_note.sql")),
         M::up(include_str!("../migrations/004_meetings.sql")),
         M::up(include_str!("../migrations/005_imported_recordings.sql")),
+        M::up(include_str!(
+            "../migrations/006_voiceprints_and_latency.sql"
+        )),
     ])
 });
 
@@ -507,8 +519,8 @@ impl ContextDatabase {
             "INSERT INTO history (
                 created_at, mode, app_name, bundle_or_exe, browser_domain,
                 applied_rule_id, raw_text, final_text, language, stt_provider,
-                llm_provider, audio_ms, stt_ms, llm_ms, polish_note
-             ) VALUES (unixepoch(), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                llm_provider, audio_ms, stt_ms, llm_ms, polish_note, paste_ms
+             ) VALUES (unixepoch(), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 item.mode,
                 item.app_name,
@@ -524,11 +536,12 @@ impl ContextDatabase {
                 item.stt_ms,
                 item.llm_ms,
                 item.polish_note,
+                item.paste_ms,
             ],
         )?;
         let row_id = conn.last_insert_rowid();
         let inserted = conn.query_row(
-            "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note
+            "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note, audio_ms, stt_ms, llm_ms, paste_ms
              FROM history WHERE id = ?1",
             [row_id],
             row_to_history,
@@ -554,12 +567,21 @@ impl ContextDatabase {
             params![final_text, llm_provider, llm_ms, polish_note, id],
         )?;
         let updated = conn.query_row(
-            "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note
+            "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note, audio_ms, stt_ms, llm_ms, paste_ms
              FROM history WHERE id = ?1",
             [id],
             row_to_history,
         )?;
         Ok(updated)
+    }
+
+    /// Updates `paste_ms` on an already-persisted history row after insertion finishes.
+    pub fn update_history_paste_ms(&self, id: i64, paste_ms: i64) -> Result<(), ContextError> {
+        self.conn().execute(
+            "UPDATE history SET paste_ms = ?1 WHERE id = ?2",
+            params![paste_ms, id],
+        )?;
+        Ok(())
     }
 
     pub fn delete_history(&self, id: i64) -> Result<(), ContextError> {
@@ -608,7 +630,7 @@ impl ContextDatabase {
         let limit = i64::from(limit.clamp(1, 200));
         if trimmed.is_empty() {
             let mut stmt = conn.prepare(
-                "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note
+                "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note, audio_ms, stt_ms, llm_ms, paste_ms
                  FROM history ORDER BY created_at DESC, id DESC LIMIT ?1",
             )?;
             let rows = stmt
@@ -617,7 +639,7 @@ impl ContextDatabase {
             return Ok(rows);
         }
         let mut stmt = conn.prepare(
-            "SELECT h.id, h.created_at, h.mode, h.app_name, h.final_text, h.raw_text, h.language, h.stt_provider, h.llm_provider, h.polish_note
+            "SELECT h.id, h.created_at, h.mode, h.app_name, h.final_text, h.raw_text, h.language, h.stt_provider, h.llm_provider, h.polish_note, h.audio_ms, h.stt_ms, h.llm_ms, h.paste_ms
              FROM history h
              JOIN history_fts f ON f.rowid = h.id
              WHERE history_fts MATCH ?1
@@ -672,6 +694,10 @@ fn row_to_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
         stt_provider: row.get(7)?,
         llm_provider: row.get(8)?,
         polish_note: row.get(9)?,
+        audio_ms: row.get(10)?,
+        stt_ms: row.get(11)?,
+        llm_ms: row.get(12)?,
+        paste_ms: row.get(13)?,
     })
 }
 
@@ -711,6 +737,7 @@ mod tests {
             audio_ms: 1400,
             stt_ms: 95,
             llm_ms: 210,
+            paste_ms: 0,
         })
         .expect("insert history");
 
@@ -873,6 +900,7 @@ mod tests {
                 audio_ms: 4200,
                 stt_ms: 350,
                 llm_ms: 0,
+                paste_ms: 0,
                 polish_note: None,
             })
             .expect("insert raw");

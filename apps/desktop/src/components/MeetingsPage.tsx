@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type ActiveMeetingInfo_Serialize,
+  type ImportTelemetry,
   type MeetingDetail_Serialize,
   type MeetingMode,
   type MeetingSegment_Serialize,
@@ -13,7 +14,8 @@ import { type DayGroup, dayGroup, formatClock, formatError, formatShortDate } fr
 import { useApp } from "../lib/state";
 import type { SettingsSection } from "./SettingsPage";
 import { ImportProgressCard } from "./ImportRecording";
-import { CopyButton, Icon } from "./ui";
+import { VoiceEnrollModal } from "./VoiceEnrollModal";
+import { CopyButton, Icon, Modal } from "./ui";
 
 function stamp(ms: number | null): string {
   const s = Math.max(0, Math.floor((ms ?? 0) / 1000));
@@ -62,10 +64,17 @@ export function MeetingsPage({
   const [openId, setOpenId] = useState<number | null>(null);
   const [choosing, setChoosing] = useState(false);
   const [packReady, setPackReady] = useState(true);
+  const [enrollingSelf, setEnrollingSelf] = useState(false);
+  const [hasSelfVoice, setHasSelfVoice] = useState(false);
+  const [lastTelemetry, setLastTelemetry] = useState<ImportTelemetry | null>(null);
 
   useEffect(() => {
     void commands.getActiveMeeting().then(setActive);
     void commands.meetingPackInstalled().then(setPackReady);
+    void commands
+      .listSpeakerProfiles()
+      .then((list) => setHasSelfVoice(list.some((p) => p.isSelf)))
+      .catch(() => setHasSelfVoice(false));
     const un = events.meetingStateEvent.listen((ev) => setActive(ev.payload));
     return () => {
       void un.then((f) => f());
@@ -92,7 +101,20 @@ export function MeetingsPage({
   };
 
   if (active) return <LiveMeeting info={active} onStop={stop} />;
-  if (openId !== null) return <MeetingDetail id={openId} onBack={() => setOpenId(null)} />;
+  if (openId !== null) {
+    return (
+      <MeetingDetail
+        id={openId}
+        telemetry={lastTelemetry}
+        onDismissTelemetry={() => setLastTelemetry(null)}
+        onOpenSettings={onOpenSettings}
+        onBack={() => {
+          setLastTelemetry(null);
+          setOpenId(null);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="page">
@@ -102,6 +124,12 @@ export function MeetingsPage({
           <p className="page-sub">Notes and a transcript of your calls and meetings. No bot joins the call.</p>
         </div>
         <div className="row" style={{ gap: 8 }}>
+          {packReady && (
+            <button type="button" className="btn" onClick={() => setEnrollingSelf(true)}>
+              <Icon name="mic" size={16} />
+              {hasSelfVoice ? "Add voice sample" : "Enroll my voice"}
+            </button>
+          )}
           <button type="button" className="btn" onClick={onImport}>
             <Icon name="upload" size={16} />
             Import recording
@@ -112,7 +140,7 @@ export function MeetingsPage({
           </button>
         </div>
       </div>
-      <ImportProgressCard onOpenMeeting={setOpenId} />
+      <ImportProgressCard onOpenMeeting={setOpenId} onTelemetry={setLastTelemetry} />
 
       {choosing && (
         <div className="grid-2" style={{ marginBottom: 20 }}>
@@ -158,7 +186,37 @@ export function MeetingsPage({
         </div>
       )}
 
+      {packReady && !hasSelfVoice && (
+        <div className="banner">
+          <Icon name="mic" />
+          <div style={{ flex: 1 }}>
+            <strong>Recognize your voice automatically in shared-mic &amp; imported meetings.</strong>
+            <div className="small muted">
+              Record a 15-second voice sample once, or manage voices in Settings.
+            </div>
+          </div>
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn btn-sm" onClick={() => onOpenSettings("voices")}>
+              Manage Voices
+            </button>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => setEnrollingSelf(true)}>
+              Enroll my voice
+            </button>
+          </div>
+        </div>
+      )}
+
       <MeetingList onOpen={setOpenId} />
+
+      {enrollingSelf && (
+        <VoiceEnrollModal
+          title="Enroll my voice"
+          initialName="You"
+          isSelf
+          onClose={() => setEnrollingSelf(false)}
+          onSaved={(list) => setHasSelfVoice(list.some((p) => p.isSelf))}
+        />
+      )}
     </div>
   );
 }
@@ -351,8 +409,20 @@ function LiveMeeting({ info, onStop }: { info: ActiveMeetingInfo_Serialize; onSt
   );
 }
 
-function MeetingDetail({ id, onBack }: { id: number; onBack: () => void }) {
-  const { toast } = useApp();
+function MeetingDetail({
+  id,
+  telemetry,
+  onDismissTelemetry,
+  onOpenSettings,
+  onBack,
+}: {
+  id: number;
+  telemetry: ImportTelemetry | null;
+  onDismissTelemetry: () => void;
+  onOpenSettings: (s: SettingsSection) => void;
+  onBack: () => void;
+}) {
+  const { settings, toast } = useApp();
   const [detail, setDetail] = useState<MeetingDetail_Serialize | null>(null);
   const [tab, setTab] = useState<"notes" | "transcript">("notes");
   const [title, setTitle] = useState("");
@@ -413,11 +483,35 @@ function MeetingDetail({ id, onBack }: { id: number; onBack: () => void }) {
     .map((s) => `[${stamp(s.startMs)}] ${speakerOf(s.speakerId)?.label ?? "Unknown"}: ${s.text}`)
     .join("\n");
 
+  const wordCount = useMemo(
+    () =>
+      detail.segments.reduce(
+        (acc, seg) => acc + seg.text.trim().split(/\s+/).filter(Boolean).length,
+        0,
+      ),
+    [detail.segments],
+  );
+  const showFastTierHint =
+    wordCount > 500 && settings.llm.preset === "local" && settings.llm.localTier === "fast";
+
   return (
     <div className="page">
       <button type="button" className="btn btn-ghost btn-sm" onClick={onBack} style={{ marginBottom: 12 }}>
         &larr; All meetings
       </button>
+      {telemetry && (
+        <div className="banner" style={{ marginBottom: 12 }}>
+          <Icon name="check" />
+          <div style={{ flex: 1 }} className="small">
+            <strong>Import finished:</strong> Decode {Math.round((telemetry.decodeMs ?? 0) / 1000)}s · Diarize{" "}
+            {Math.round((telemetry.diarizeMs ?? 0) / 1000)}s · STT {Math.round((telemetry.sttMs ?? 0) / 1000)}s ·{" "}
+            {telemetry.speakerCount} speakers · {telemetry.threadsUsed} CPU threads ({telemetry.engineUsed})
+          </div>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onDismissTelemetry}>
+            Dismiss
+          </button>
+        </div>
+      )}
       <div className="page-head row-between" style={{ alignItems: "flex-start" }}>
         <div style={{ flex: 1, minWidth: 0 }}>
           <input
@@ -464,6 +558,20 @@ function MeetingDetail({ id, onBack }: { id: number; onBack: () => void }) {
 
       {tab === "notes" ? (
         <div className="stack">
+          {showFastTierHint && (
+            <div className="banner">
+              <Icon name="spark" />
+              <div style={{ flex: 1 }}>
+                <strong>Long transcript ({wordCount} words) on the Fast (0.8B) local model.</strong>
+                <div className="small muted">
+                  For deeper summaries and zero repetition on long meetings, switch Local AI to Balanced (1.7B) or Standard (4B).
+                </div>
+              </div>
+              <button type="button" className="btn btn-sm" onClick={() => onOpenSettings("polish")}>
+                AI Settings
+              </button>
+            </div>
+          )}
           <div className="card">
             <div className="row-between">
               <h3 className="card-title">Meeting notes</h3>
@@ -505,19 +613,71 @@ function MeetingDetail({ id, onBack }: { id: number; onBack: () => void }) {
   );
 }
 
+type SpeakerEditTarget = {
+  speaker: MeetingSpeaker_Serialize;
+  segment: MeetingSegment_Serialize | null;
+};
+
+function defaultDisplayName(label: string): string {
+  return label.startsWith("Speaker ") || label === "Others" ? "" : label;
+}
+
 function Transcript({ detail, onChanged }: { detail: MeetingDetail_Serialize; onChanged: () => void }) {
   const { toast } = useApp();
-  const [editing, setEditing] = useState<number | null>(null);
+  const [target, setTarget] = useState<SpeakerEditTarget | null>(null);
+  const [scope, setScope] = useState<"turn" | "all">("all");
   const [name, setName] = useState("");
+  const [rememberVoice, setRememberVoice] = useState(true);
+  const [assignSpeakerId, setAssignSpeakerId] = useState<string>("");
+  const [saving, setSaving] = useState(false);
 
-  const rename = async (sp: MeetingSpeaker_Serialize) => {
+  const openEditor = (speaker: MeetingSpeaker_Serialize, segment: MeetingSegment_Serialize | null) => {
+    setTarget({ speaker, segment });
+    setScope(segment ? "turn" : "all");
+    setName(defaultDisplayName(speaker.label));
+    setAssignSpeakerId("");
+    setRememberVoice(!speaker.isSelf && speaker.matchConfidence !== "low");
+  };
+
+  const saveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!target || saving) return;
+    setSaving(true);
     try {
-      const enrolled = await commands.renameMeetingSpeaker(sp.id, name);
-      setEditing(null);
-      toast(enrolled ? `Saved. Moustache will recognise ${name.trim()} in later meetings.` : "Saved.");
+      if (scope === "turn" && target.segment) {
+        const pickedId =
+          assignSpeakerId && assignSpeakerId !== "__new__" ? Number(assignSpeakerId) : null;
+        const newLabel = pickedId === null ? name.trim() : null;
+        if (pickedId === null && !newLabel) {
+          toast("Select an existing speaker or type a name.");
+          setSaving(false);
+          return;
+        }
+        await commands.reassignMeetingSegment(detail.meeting.id, target.segment.id, pickedId, newLabel);
+        toast("Updated this turn.");
+      } else {
+        if (!name.trim()) {
+          toast("Enter a speaker name.");
+          setSaving(false);
+          return;
+        }
+        const enrolled = await commands.renameMeetingSpeakerV2(
+          target.speaker.id,
+          name.trim(),
+          rememberVoice,
+        );
+        toast(
+          enrolled
+            ? `Saved. Moustache will remember ${name.trim()}'s voice in future meetings.`
+            : "Speaker renamed.",
+        );
+      }
+      setTarget(null);
       onChanged();
-    } catch (e) {
-      toast(formatError(e));
+    } catch (err) {
+      toast(formatError(err));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -528,63 +688,159 @@ function Transcript({ detail, onChanged }: { detail: MeetingDetail_Serialize; on
       <div className="card">
         <div className="label">Speakers</div>
         <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-          {detail.speakers.map((sp) =>
-            editing === sp.id ? (
-              <form
-                key={sp.id}
-                className="row"
-                style={{ gap: 6 }}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (name.trim()) void rename(sp);
-                }}
-              >
-                <input
-                  className="input"
-                  style={{ width: 160 }}
-                  value={name}
-                  autoFocus
-                  onChange={(e) => setName(e.target.value)}
-                  aria-label="Speaker name"
-                />
-                <button type="submit" className="btn btn-sm btn-primary" disabled={!name.trim()}>
-                  Save
-                </button>
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setEditing(null)}>
-                  Cancel
-                </button>
-              </form>
-            ) : (
-              <button
-                key={sp.id}
-                type="button"
-                className="pill speaker-pill"
-                title={sp.isSelf ? "This is you" : "Click to name this voice"}
-                onClick={() => {
-                  setEditing(sp.id);
-                  setName(sp.label.startsWith("Speaker ") || sp.label === "Others" ? "" : sp.label);
-                }}
-              >
-                {sp.label}
-                {!sp.isSelf && <Icon name="pencil" size={12} />}
-              </button>
-            ),
-          )}
+          {detail.speakers.map((sp) => (
+            <button
+              key={sp.id}
+              type="button"
+              className={`pill speaker-pill ${sp.matchConfidence === "low" ? "low" : ""}`}
+              title={
+                sp.matchConfidence === "low"
+                  ? "Low confidence match — click to confirm or rename"
+                  : sp.isSelf
+                    ? "This is you"
+                    : "Click to name or edit this speaker"
+              }
+              onClick={() => openEditor(sp, null)}
+            >
+              {sp.label}
+              {sp.matchConfidence === "low" && (
+                <span className="small" style={{ color: "#E89A48", marginLeft: 4 }}>
+                  ?
+                </span>
+              )}
+              <Icon name="pencil" size={12} />
+            </button>
+          ))}
         </div>
-        <p className="hint">Name a voice once. Moustache recognises it in your next meetings.</p>
+        <p className="hint">Click any speaker badge or turn label to fix one turn or rename everyone cleanly.</p>
       </div>
       <div className="card transcript">
         {detail.segments.map((seg) => {
           const sp = detail.speakers.find((s) => s.id === seg.speakerId);
           return (
             <div key={seg.id} className={`line ${sp?.isSelf ? "self" : ""}`}>
-              <span className="who">{sp?.label ?? "Unknown"}</span>
+              <button
+                type="button"
+                className="who turn-speaker-btn"
+                title="Click to fix just this turn or rename speaker"
+                onClick={() => sp && openEditor(sp, seg)}
+              >
+                {sp?.label ?? "Unknown"}
+                {sp?.matchConfidence === "low" && (
+                  <span style={{ color: "#E89A48" }} title="Uncertain speaker match">
+                    ?
+                  </span>
+                )}
+              </button>
               <span className="when">{stamp(seg.startMs)}</span>
               <div>{seg.text}</div>
             </div>
           );
         })}
       </div>
+
+      {target && (
+        <Modal
+          title={target.segment ? "Fix speaker for this turn or meeting" : `Rename ${target.speaker.label}`}
+          onClose={() => setTarget(null)}
+        >
+          <form className="stack" onSubmit={(e) => void saveEdit(e)}>
+            {target.segment && (
+              <div className="segmented">
+                <button type="button" className={scope === "turn" ? "on" : ""} onClick={() => setScope("turn")}>
+                  Change just this turn
+                </button>
+                <button type="button" className={scope === "all" ? "on" : ""} onClick={() => setScope("all")}>
+                  Rename all of {target.speaker.label}
+                </button>
+              </div>
+            )}
+
+            {scope === "turn" && target.segment ? (
+              <>
+                <div>
+                  <label className="label" htmlFor="turn-speaker-select">
+                    Move this turn to
+                  </label>
+                  <select
+                    id="turn-speaker-select"
+                    className="select"
+                    value={assignSpeakerId}
+                    onChange={(e) => setAssignSpeakerId(e.target.value)}
+                  >
+                    <option value="">Choose an option…</option>
+                    {detail.speakers
+                      .filter((s) => s.id !== target.speaker.id)
+                      .map((s) => (
+                        <option key={s.id} value={String(s.id)}>
+                          {s.label}
+                        </option>
+                      ))}
+                    <option value="__new__">Someone new…</option>
+                  </select>
+                </div>
+                {(assignSpeakerId === "__new__" || assignSpeakerId === "") && (
+                  <div>
+                    <label className="label" htmlFor="turn-new-speaker">
+                      Or type a new speaker name
+                    </label>
+                    <input
+                      id="turn-new-speaker"
+                      className="input"
+                      value={name}
+                      onChange={(e) => {
+                        setName(e.target.value);
+                        if (assignSpeakerId === "") setAssignSpeakerId("__new__");
+                      }}
+                      placeholder="Speaker name"
+                    />
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div>
+                  <label className="label" htmlFor="rename-speaker-input">
+                    Speaker name
+                  </label>
+                  <input
+                    id="rename-speaker-input"
+                    className="input"
+                    autoFocus
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="e.g. Alex"
+                  />
+                </div>
+                {!target.speaker.isSelf && (
+                  <label className="row" style={{ gap: 8, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={rememberVoice}
+                      onChange={(e) => setRememberVoice(e.target.checked)}
+                    />
+                    <span className="small">
+                      Remember this voice for future meetings
+                      {target.speaker.matchConfidence === "low"
+                        ? " (unchecked because this cluster was uncertain)"
+                        : ""}
+                    </span>
+                  </label>
+                )}
+              </>
+            )}
+
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn btn-ghost" onClick={() => setTarget(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={saving}>
+                {saving ? "Saving…" : "Save"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }
@@ -600,22 +856,34 @@ export function CallPrompt() {
   }, []);
   return (
     <div className="call-prompt">
-      <div className="row" style={{ gap: 10 }}>
-        <div className="brand-mark" style={{ width: 30, height: 30, borderRadius: 8 }}>
-          <img src="/moustache-mark.svg" alt="" style={{ width: 22, height: 22 }} />
+      <div className="call-prompt-top">
+        <div className="brand-mark" style={{ width: 28, height: 28, borderRadius: 8, flex: "none" }}>
+          <img src="/moustache-mark.svg" alt="" style={{ width: 20, height: 20 }} />
         </div>
-        <div style={{ fontWeight: 600 }}>Call detected{app ? ` in ${app}` : ""}</div>
+        <div className="call-prompt-copy">
+          <div className="call-prompt-title">Call detected{app ? ` · ${app}` : ""}</div>
+          <div className="call-prompt-sub">{error ?? "Start private notes · no bot joins"}</div>
+        </div>
+        <button
+          type="button"
+          className="call-prompt-close"
+          aria-label="Close"
+          onClick={() => void commands.dismissCallPrompt()}
+        >
+          ×
+        </button>
       </div>
-      <div className="small muted" style={{ margin: "6px 0 12px" }}>
-        {error ?? "Start taking notes? No bot joins the call."}
-      </div>
-      <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-        <button type="button" className="btn btn-sm btn-ghost" onClick={() => void commands.dismissCallPrompt()}>
+      <div className="call-prompt-actions">
+        <button
+          type="button"
+          className="call-prompt-btn ghost"
+          onClick={() => void commands.dismissCallPrompt()}
+        >
           Not now
         </button>
         <button
           type="button"
-          className="btn btn-sm btn-primary"
+          className="call-prompt-btn primary"
           onClick={async () => {
             try {
               await commands.startMeeting("online_call", app);
@@ -624,7 +892,7 @@ export function CallPrompt() {
             }
           }}
         >
-          Take notes
+          Start Notes
         </button>
       </div>
     </div>
