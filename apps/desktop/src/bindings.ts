@@ -71,6 +71,10 @@ export const commands = {
 	startFileImport: (options: FileImportOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<string>("start_file_import", { options }, _options),
 	cancelFileImport: (jobId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_file_import", { jobId }, options),
 	getFileImport: (options?: InvokeOptions) => __TAURI_INVOKE<ImportProgress_Serialize | null>("get_file_import", undefined, options),
+	getRecoveryRecording: (options?: InvokeOptions) => __TAURI_INVOKE<RecoveryRecording | null>("get_recovery_recording", undefined, options),
+	transcribeRecoveryRecording: (pcmPath: string, options?: InvokeOptions) => __TAURI_INVOKE<HistoryItem_Serialize>("transcribe_recovery_recording", { pcmPath }, options),
+	exportRecoveryWav: (pcmPath: string, wavPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_recovery_wav", { pcmPath, wavPath }, options),
+	discardRecoveryRecording: (pcmPath: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("discard_recovery_recording", { pcmPath }, options),
 };
 
 /** Events */
@@ -702,6 +706,18 @@ export type PolishTestResult = {
 	output: string,
 	latencyMs: number | null,
 	provider: string,
+};
+
+/**  Summary of an unfinalized dictation recording discovered on disk after a crash. */
+export type RecoveryRecording = {
+	pcmPath: string,
+	startedAtUnix: number | null,
+	durationMs: number | null,
+	sampleCount: number | null,
+	language: string,
+	appName: string,
+	mode: string,
+	sizeBytes: number | null,
 };
 
 export type ResidencyTier = 

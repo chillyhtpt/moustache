@@ -1,8 +1,16 @@
+import { downloadDir, join } from "@tauri-apps/api/path";
+import { save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useMemo, useState } from "react";
-import { type HistoryItem_Serialize, type HistoryStats, commands } from "../bindings";
+import {
+  type HistoryItem_Serialize,
+  type HistoryStats,
+  type RecoveryRecording,
+  commands,
+} from "../bindings";
 import {
   type DayGroup,
   dayGroup,
+  formatBytes,
   formatClock,
   formatDuration,
   formatError,
@@ -26,10 +34,13 @@ export function HomePage({
   const [stats, setStats] = useState<HistoryStats | null>(null);
   const [items, setItems] = useState<HistoryItem_Serialize[]>([]);
   const [query, setQuery] = useState("");
+  const [recovery, setRecovery] = useState<RecoveryRecording | null>(null);
+  const [recoverBusy, setRecoverBusy] = useState<"transcribe" | "export" | "discard" | null>(null);
   const key = triggerLabel(settings.triggerKey);
 
   useEffect(() => {
     void commands.getHomeStats().then(setStats).catch(() => setStats(null));
+    void commands.getRecoveryRecording().then(setRecovery).catch(() => setRecovery(null));
   }, [historyVersion]);
 
   useEffect(() => {
@@ -57,6 +68,64 @@ export function HomePage({
     }
   };
 
+  const handleTranscribeRecovery = async () => {
+    if (!recovery || recoverBusy) return;
+    setRecoverBusy("transcribe");
+    try {
+      await commands.transcribeRecoveryRecording(recovery.pcmPath);
+      setRecovery(null);
+      bumpHistory();
+      toast("Recovered recording transcribed and saved to History.");
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setRecoverBusy(null);
+    }
+  };
+
+  const handleExportRecovery = async () => {
+    if (!recovery || recoverBusy) return;
+    setRecoverBusy("export");
+    try {
+      let defaultPath = "moustache-recovery.wav";
+      try {
+        const downloads = await downloadDir();
+        defaultPath = await join(
+          downloads,
+          `moustache-recovery-${new Date().toISOString().slice(0, 10)}.wav`,
+        );
+      } catch {
+        // Fallback to bare filename when Downloads directory lookup is unavailable.
+      }
+      const wavPath = await save({
+        title: "Save recovered recording as WAV",
+        defaultPath,
+        filters: [{ name: "WAV Audio", extensions: ["wav"] }],
+      });
+      if (!wavPath) return;
+      await commands.exportRecoveryWav(recovery.pcmPath, wavPath);
+      toast("Recovered audio exported as WAV.");
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setRecoverBusy(null);
+    }
+  };
+
+  const handleDiscardRecovery = async () => {
+    if (!recovery || recoverBusy) return;
+    setRecoverBusy("discard");
+    try {
+      await commands.discardRecoveryRecording(recovery.pcmPath);
+      setRecovery(null);
+      toast("Discarded unsaved recovery audio.");
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setRecoverBusy(null);
+    }
+  };
+
   return (
     <div className="page">
       <div className="page-head row-between" style={{ alignItems: "flex-end" }}>
@@ -69,6 +138,47 @@ export function HomePage({
           Hold {key} to talk. Double-tap for hands-free.
         </span>
       </div>
+
+      {recovery && (
+        <div className="banner" style={{ borderColor: "var(--accent, #2563eb)", gap: 12 }}>
+          <Icon name="mic" />
+          <div style={{ flex: 1 }}>
+            <strong>
+              Moustache recovered an unsaved {formatDuration((recovery.durationMs ?? 0) / 1000)} recording from your last session.
+            </strong>
+            <div className="small muted">
+              {recovery.appName ? `App: ${recovery.appName.replace(/\.exe$/i, "")} · ` : ""}
+              {formatBytes(recovery.sizeBytes)} audio saved on disk.
+            </div>
+          </div>
+          <div className="row" style={{ gap: 8, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={recoverBusy !== null}
+              onClick={() => void handleTranscribeRecovery()}
+            >
+              {recoverBusy === "transcribe" ? "Transcribing…" : "Transcribe & Save"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={recoverBusy !== null}
+              onClick={() => void handleExportRecovery()}
+            >
+              {recoverBusy === "export" ? "Saving…" : "Save Audio (.wav)"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={recoverBusy !== null}
+              onClick={() => void handleDiscardRecovery()}
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
 
       {update && (
         <div className="banner">

@@ -5,6 +5,7 @@
   "windows": ["main", "call-prompt"],
   "permissions": [
     "core:default",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "dialog:allow-save"
   ]
 }

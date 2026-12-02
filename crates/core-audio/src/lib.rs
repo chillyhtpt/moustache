@@ -15,6 +15,7 @@ mod file_decode_mf;
 pub mod loopback;
 #[cfg(feature = "phase3-meetings")]
 pub mod meeting;
+pub mod recovery;
 pub mod resampler;
 pub mod ring;
 
@@ -31,6 +32,14 @@ pub use loopback::AecProcessor;
 pub use meeting::{
     MeetingCaptureConfig, MeetingCaptureHandle, MeetingCaptureMode, MeetingFrame,
     start_meeting_capture,
+};
+pub use recovery::{
+    ACTIVE_META_FILENAME, ACTIVE_PCM_FILENAME, CaptureStopOutput, DictationMeta,
+    MAX_RECENT_AGE_SECS, MAX_RECENT_ITEMS, PcmSpillWriter, RECENT_DIR_NAME, RecoveryRecording,
+    SPILL_FLUSH_SAMPLES, SPILL_RAM_TAIL_SAMPLES, SpillConfig, archive_to_recent_ring,
+    discard_recovery_file, encode_wav_header_16k, export_pcm_to_wav, for_each_pcm_chunk,
+    inspect_orphaned_dictation, meta_path_for, pcm_sample_count, read_all_pcm_f32,
+    read_pcm_f32_range,
 };
 pub use resampler::StreamingResampler;
 pub use ring::{PreallocatedAudioRing, RingConsumer, RingProducer};

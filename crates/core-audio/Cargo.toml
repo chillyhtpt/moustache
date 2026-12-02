@@ -24,6 +24,7 @@ media-foundation = ["dep:windows"]
 workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 core-platform = { workspace = true }
 cpal = { workspace = true }
 ringbuf = { workspace = true }
@@ -31,6 +32,7 @@ rubato = { workspace = true }
 sonora = { workspace = true, optional = true }
 symphonia = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 specta = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

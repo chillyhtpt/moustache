@@ -3,6 +3,7 @@
 //! STT providers (Parakeet TDT v3 / Whisper Turbo / BYOK cloud), and
 //! AI Polish providers (Built-In Local AI via `llama.cpp`, OpenRouter, Ollama).
 
+pub mod chunked;
 pub mod diarization;
 pub mod lifecycle;
 pub mod llm;
@@ -13,6 +14,13 @@ pub mod speaker;
 pub mod stt;
 pub mod vad;
 pub mod vbx;
+
+pub use chunked::{
+    CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress, DICTATION_SAMPLE_RATE, DictationChunker,
+    FrameVad, MAX_DECODE_CHUNK_SAMPLES, SAFE_POLISH_MAX_WORDS, SafePolishOutcome,
+    polish_text_safely, split_16khz_into_chunks, split_text_for_polish, transcribe_16khz_chunked,
+    transcribe_pcm16_reader_chunked,
+};
 
 pub use diarization::{
     DEFAULT_CLUSTER_THRESHOLD, DiarizationTurn, DiarizeOptions, MeetingModels, OfflineDiarizer,

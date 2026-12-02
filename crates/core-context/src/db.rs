@@ -536,6 +536,32 @@ impl ContextDatabase {
         Ok(inserted)
     }
 
+    /// Updates an already-persisted raw transcript row with post-polish results
+    /// (or a polish note explaining why raw text was kept).
+    pub fn update_history_polish(
+        &self,
+        id: i64,
+        final_text: &str,
+        llm_provider: Option<&str>,
+        llm_ms: i64,
+        polish_note: Option<&str>,
+    ) -> Result<HistoryItem, ContextError> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE history
+             SET final_text = ?1, llm_provider = ?2, llm_ms = ?3, polish_note = ?4
+             WHERE id = ?5",
+            params![final_text, llm_provider, llm_ms, polish_note, id],
+        )?;
+        let updated = conn.query_row(
+            "SELECT id, created_at, mode, app_name, final_text, raw_text, language, stt_provider, llm_provider, polish_note
+             FROM history WHERE id = ?1",
+            [id],
+            row_to_history,
+        )?;
+        Ok(updated)
+    }
+
     pub fn delete_history(&self, id: i64) -> Result<(), ContextError> {
         self.conn()
             .execute("DELETE FROM history WHERE id = ?1", [id])?;
@@ -825,5 +851,50 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM snippets", [], |r| r.get(0))
             .expect("count");
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn raw_history_insert_and_update_polish_syncs_fts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = ContextDatabase::open(&dir.path().join("ctx.sqlite")).expect("open");
+
+        let raw = db
+            .insert_history(&HistoryInsert {
+                mode: "hands_free".into(),
+                app_name: "Notion".into(),
+                bundle_or_exe: "notion.exe".into(),
+                browser_domain: None,
+                applied_rule_id: None,
+                raw_text: "um hello team we need to deploy".into(),
+                final_text: "um hello team we need to deploy".into(),
+                language: Some("en".into()),
+                stt_provider: "parakeet-tdt-v3".into(),
+                llm_provider: None,
+                audio_ms: 4200,
+                stt_ms: 350,
+                llm_ms: 0,
+                polish_note: None,
+            })
+            .expect("insert raw");
+        assert_eq!(raw.final_text, "um hello team we need to deploy");
+        assert_eq!(raw.llm_provider, None);
+
+        let updated = db
+            .update_history_polish(
+                raw.id,
+                "Hello team, we need to deploy.",
+                Some("local-ai"),
+                410,
+                None,
+            )
+            .expect("update polish");
+        assert_eq!(updated.id, raw.id);
+        assert_eq!(updated.raw_text, "um hello team we need to deploy");
+        assert_eq!(updated.final_text, "Hello team, we need to deploy.");
+        assert_eq!(updated.llm_provider.as_deref(), Some("local-ai"));
+
+        let hits = db.search_history("deploy", 10).expect("fts search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].final_text, "Hello team, we need to deploy.");
     }
 }

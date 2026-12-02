@@ -2,9 +2,13 @@
 //!
 //! Zero untyped `invoke` strings, zero unbacked Phase 3 Meetings types.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use core_audio::{AudioDeviceInfo, CaptureEngine, CaptureHandle};
+use core_audio::{
+    AudioDeviceInfo, CaptureEngine, CaptureHandle, RecoveryRecording, discard_recovery_file,
+    export_pcm_to_wav, inspect_orphaned_dictation,
+};
 use core_context::{
     AppRule, DictionaryEntry, HistoryItem, HistoryStats, LearnedCandidate, MeetingDetail,
     MeetingMode, MeetingSummary, PhoneticMatcher, SnippetEntry, SpeakerProfile, StyleProfile,
@@ -820,6 +824,69 @@ pub async fn get_file_import(
     Ok(imports.current())
 }
 
+/* Crash recovery (long dictations) */
+
+fn validated_recovery_path(runtime: &AppRuntime, raw_path: &str) -> Result<PathBuf, String> {
+    let recovery_dir = runtime.data_root.join("recovery");
+    let target = Path::new(raw_path);
+    let canon_dir = std::fs::canonicalize(&recovery_dir).unwrap_or(recovery_dir);
+    let canon_target =
+        std::fs::canonicalize(target).map_err(|e| format!("Could not find recovery file: {e}"))?;
+    if !canon_target.starts_with(&canon_dir)
+        || canon_target.extension().and_then(|e| e.to_str()) != Some("pcm")
+    {
+        return Err("Invalid recovery file path.".into());
+    }
+    Ok(canon_target)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_recovery_recording(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<Option<RecoveryRecording>, String> {
+    Ok(inspect_orphaned_dictation(
+        &runtime.data_root.join("recovery"),
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn transcribe_recovery_recording(
+    runtime: State<'_, Arc<AppRuntime>>,
+    orchestrator: State<'_, Arc<Orchestrator>>,
+    pcm_path: String,
+) -> Result<HistoryItem, String> {
+    let valid = validated_recovery_path(runtime.inner(), &pcm_path)?;
+    orchestrator.transcribe_recovery_file(&valid).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn export_recovery_wav(
+    runtime: State<'_, Arc<AppRuntime>>,
+    pcm_path: String,
+    wav_path: String,
+) -> Result<f64, String> {
+    let valid = validated_recovery_path(runtime.inner(), &pcm_path)?;
+    let dst = PathBuf::from(wav_path);
+    tokio::task::spawn_blocking(move || export_pcm_to_wav(&valid, &dst))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|bytes| bytes as f64)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn discard_recovery_recording(
+    runtime: State<'_, Arc<AppRuntime>>,
+    pcm_path: String,
+) -> Result<(), String> {
+    let valid = validated_recovery_path(runtime.inner(), &pcm_path)?;
+    discard_recovery_file(&valid).map_err(|e| e.to_string())
+}
+
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -882,6 +949,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             start_file_import,
             cancel_file_import,
             get_file_import,
+            get_recovery_recording,
+            transcribe_recovery_recording,
+            export_recovery_wav,
+            discard_recovery_recording,
         ])
         .events(collect_events![
             SettingsUpdatedEvent,

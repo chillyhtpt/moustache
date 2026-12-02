@@ -3,6 +3,7 @@
 //! - On-demand Local Whisper Large v3 Turbo fallback (99+ languages)
 //! - BYOK Cloud STT (`OpenAiTranscribe`, `DeepgramFlux`, `ElevenLabsScribe`)
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,6 +11,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::chunked::{CHUNK_THRESHOLD_SAMPLES, split_16khz_into_chunks};
 use crate::lifecycle::{ExecutionProvider, FileModelManager, ModelLifecycleManager};
 use crate::sherpa_ffi::{SherpaOfflineApi, SherpaOfflineRecognizer};
 use crate::{DiagnosticLevel, ModelId, ResidencyTier, RuntimeDiagnostic, VoiceError};
@@ -163,9 +165,12 @@ impl LocalParakeetStt {
         let (rec, diag) = self.get_or_load().await?;
         let audio = samples_16k.to_vec();
         let hotwords = request.hotwords.clone();
-        let (text, lang) = tokio::task::spawn_blocking(move || rec.decode_16khz(&audio, &hotwords))
-            .await
-            .map_err(|e| VoiceError::Inference(e.to_string()))??;
+        let silero_path = self.models.installed_primary_file(ModelId::SileroVadV6);
+        let (text, lang) = tokio::task::spawn_blocking(move || {
+            decode_recognizer_chunked(&rec, &audio, &hotwords, silero_path.as_deref())
+        })
+        .await
+        .map_err(|e| VoiceError::Inference(e.to_string()))??;
         Ok((
             TranscriptResult {
                 text,
@@ -217,6 +222,7 @@ impl LocalWhisperTurboStt {
             .await?;
         let lang_hint = request.language_hint.clone();
         let audio = samples_16k.to_vec();
+        let silero_path = self.models.installed_primary_file(ModelId::SileroVadV6);
         self.models
             .mark_loaded(ModelId::WhisperLargeV3TurboInt8, ResidencyTier::OnDemandTtl);
         let (text, lang, diag) = tokio::task::spawn_blocking(move || {
@@ -231,7 +237,8 @@ impl LocalWhisperTurboStt {
                     ep,
                 )
             })?;
-            let (text, lang) = rec.decode_16khz(&audio, &[])?;
+            let (text, lang) =
+                decode_recognizer_chunked(&rec, &audio, &[], silero_path.as_deref())?;
             Ok::<_, VoiceError>((text, lang, diag))
         })
         .await
@@ -265,6 +272,34 @@ impl SttProvider for LocalWhisperTurboStt {
             .await?;
         Ok(res)
     }
+}
+
+fn decode_recognizer_chunked(
+    rec: &SherpaOfflineRecognizer,
+    samples_16k: &[f32],
+    hotwords: &[String],
+    silero_path: Option<&Path>,
+) -> Result<(String, Option<String>), VoiceError> {
+    if samples_16k.len() <= CHUNK_THRESHOLD_SAMPLES {
+        return rec.decode_16khz(samples_16k, hotwords);
+    }
+    let chunks = split_16khz_into_chunks(samples_16k, silero_path);
+    if chunks.is_empty() {
+        return Ok((String::new(), None));
+    }
+    let mut parts = Vec::with_capacity(chunks.len());
+    let mut detected_lang = None;
+    for chunk in chunks {
+        let (text, lang) = rec.decode_16khz(&chunk, hotwords)?;
+        if detected_lang.is_none() {
+            detected_lang = lang;
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    Ok((parts.join(" "), detected_lang))
 }
 
 pub struct CloudStt {
