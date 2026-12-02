@@ -1,13 +1,12 @@
 //! End-to-end Phase 1 + Phase 2 dictation orchestrator:
 //! Universal Key (`CapsLockStateMachine`) -> On-Demand `cpal` Capture ->
-//! `WaveformMeter` -> Native HUD -> `Silero VAD` / `Smart-Turn` -> `SttProvider` ->
+//! `WaveformMeter` -> Native HUD -> Lossless Windowing -> `SttProvider` ->
 //! `Dictionary/Phonetic` -> AI Polish (Built-In Local AI / OpenRouter / Ollama,
 //! Style category or custom `AppRule`, strict 4 s local timeout) ->
 //! `PasteEngine` (+ delayed restore & elevated hint) -> 15s scoped auto-learn -> FTS5 History.
 
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,13 +25,13 @@ use core_platform::{
     PasteEngine, PasteOutcome, PasteTarget, RecordingKind, WaveformMeter,
 };
 use core_voice::{
-    CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress, CloudStt, LOCAL_MODEL_LOAD_TIMEOUT,
-    LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset, LlmProvider, LocalLlmProvider,
-    OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT, RuntimeDiagnostic, SafePolishOutcome,
-    SileroVadSession, SmartTurnSession, SttProvider, SttRequest, TranscriptResult, TurnDetector,
-    VadDetector, VoiceError, keyring_account_name, polish_text_safely, read_api_key,
-    resolve_llm_target, resolve_shared_onnxruntime_path, supports_parakeet_language,
-    transcribe_16khz_chunked, transcribe_pcm16_reader_chunked,
+    CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress, ChunkedTranscribeOptions, CloudStt,
+    DICTATION_SAMPLE_RATE, LOCAL_MODEL_LOAD_TIMEOUT, LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset,
+    LlmProvider, LocalLlmProvider, OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT,
+    RuntimeDiagnostic, SafePolishOutcome, SttProvider, SttRequest, TranscriptResult, VoiceError,
+    keyring_account_name, log_dictation_audio_stats, normalize_dictation_gain, polish_text_safely,
+    read_api_key, resolve_llm_target, supports_parakeet_language,
+    transcribe_16khz_chunked_with_options, transcribe_pcm16_reader_chunked_with_options,
 };
 use tauri::AppHandle;
 use tauri_specta::Event;
@@ -51,7 +50,6 @@ pub struct Orchestrator {
     captured_target: Mutex<Option<PasteTarget>>,
     capture_started: Mutex<Option<Instant>>,
     last_kind: Mutex<RecordingKind>,
-    smart_turn_cancel: Mutex<Option<Arc<AtomicBool>>>,
     phonetic: PhoneticMatcher,
 }
 
@@ -71,7 +69,6 @@ impl Orchestrator {
             captured_target: Mutex::new(None),
             capture_started: Mutex::new(None),
             last_kind: Mutex::new(RecordingKind::PushToTalk),
-            smart_turn_cancel: Mutex::new(None),
             phonetic: PhoneticMatcher::new(),
         });
 
@@ -261,9 +258,6 @@ impl Orchestrator {
                             .active_capture
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some(handle);
-                        if kind == RecordingKind::HandsFree {
-                            self.start_smart_turn_monitor();
-                        }
                     }
                     Err(err) => {
                         tracing::error!("microphone activation failed: {err}");
@@ -281,7 +275,6 @@ impl Orchestrator {
                 *self.last_kind.lock().unwrap_or_else(|e| e.into_inner()) =
                     RecordingKind::HandsFree;
                 self.set_hud(HudState::Recording { hands_free: true });
-                self.start_smart_turn_monitor();
             }
 
             CapsLockCommand::ArmDoubleTapTimer { token, after } => {
@@ -303,7 +296,6 @@ impl Orchestrator {
             CapsLockCommand::CancelCapture {
                 pass_through_caps_lock,
             } => {
-                self.cancel_smart_turn_monitor();
                 *self
                     .captured_window
                     .lock()
@@ -338,7 +330,6 @@ impl Orchestrator {
             }
 
             CapsLockCommand::FinishCapture => {
-                self.cancel_smart_turn_monitor();
                 let handle = self
                     .active_capture
                     .lock()
@@ -428,21 +419,34 @@ impl Orchestrator {
             hotwords,
         };
 
-        let stt_result = if stop_out.total_samples <= CHUNK_THRESHOLD_SAMPLES as u64
-            && stop_out.total_samples as usize <= stop_out.tail_samples.len()
-        {
-            // Short recording (< 25 s): trim silence cleanly via Silero VAD then single-shot decode.
-            let vad_trimmed = self.apply_silero_trim(&stop_out.tail_samples).await;
-            if vad_trimmed.len() < 1_600 {
-                if let Some(ref p) = pcm_path {
-                    let _ = discard_recovery_file(p);
+        let stt_result = if stop_out.total_samples <= CHUNK_THRESHOLD_SAMPLES as u64 {
+            // Short/medium recording (<= 28 s): send entire buffer directly in a single
+            // decode call with safe gain lift and zero VAD speech deletion.
+            let loaded = tokio::task::spawn_blocking(move || stop_out.load_all_f32())
+                .await
+                .map_err(|e| VoiceError::Io(std::io::Error::other(e.to_string())))
+                .and_then(|res| {
+                    res.map_err(|e| VoiceError::Io(std::io::Error::other(e.to_string())))
+                });
+            match loaded {
+                Ok(mut samples) => {
+                    if samples.len() < 1_600 {
+                        if let Some(ref p) = pcm_path {
+                            let _ = discard_recovery_file(p);
+                        }
+                        self.finish_cleanup(HudState::Idle);
+                        return;
+                    }
+                    let stats = normalize_dictation_gain(&mut samples);
+                    let duration_ms =
+                        ((samples.len() as u64) * 1000) / DICTATION_SAMPLE_RATE as u64;
+                    log_dictation_audio_stats(duration_ms, stats, 1);
+                    self.run_stt(&settings, &samples, &stt_req).await
                 }
-                self.finish_cleanup(HudState::Idle);
-                return;
+                Err(err) => Err(err),
             }
-            self.run_stt(&settings, &vad_trimmed, &stt_req).await
         } else {
-            // Long recording (>= 25 s or spilled beyond RAM tail): stream chunks from disk <= 25 s each.
+            // Long recording (> 28 s): stream lossless pause-aligned <= 28 s windows from disk.
             self.run_chunked_stt_from_output(&settings, &stop_out, &stt_req, true)
                 .await
         };
@@ -702,30 +706,6 @@ impl Orchestrator {
         Ok(saved)
     }
 
-    async fn apply_silero_trim(&self, samples: &[f32]) -> Vec<f32> {
-        let vad_dir = self
-            .runtime
-            .models
-            .model_dir(core_voice::ModelId::SileroVadV6);
-        let vad_file = vad_dir.join("silero_vad.onnx");
-        if !vad_file.exists() {
-            return samples.to_vec();
-        }
-        let cloned = samples.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let Ok(mut vad) = SileroVadSession::load(&vad_file, 0.35) else {
-                return cloned;
-            };
-            for chunk in cloned.as_chunks::<512>().0 {
-                let _ = vad.process_512_samples(chunk);
-            }
-            let kept = vad.drain_speech();
-            if kept.is_empty() { cloned } else { kept }
-        })
-        .await
-        .unwrap_or_else(|_| samples.to_vec())
-    }
-
     async fn run_stt(
         &self,
         settings: &AppSettings,
@@ -786,6 +766,9 @@ impl Orchestrator {
             let key = read_api_key(key_name).unwrap_or_default();
             CloudStt::new(preset, key)
         });
+        let is_whisper = settings.cloud_stt.is_none()
+            && !supports_parakeet_language(req.language_hint.as_deref());
+        let options = ChunkedTranscribeOptions { is_whisper };
         let provider: &dyn SttProvider = if let Some(ref c) = cloud_provider {
             c
         } else if supports_parakeet_language(req.language_hint.as_deref()) {
@@ -815,24 +798,26 @@ impl Orchestrator {
         if let Some(ref pcm_path) = stop_out.pcm_path
             && let Ok(file) = File::open(pcm_path)
         {
-            return transcribe_pcm16_reader_chunked(
+            return transcribe_pcm16_reader_chunked_with_options(
                 provider,
                 file,
                 Some(stop_out.total_samples),
                 req.language_hint.clone(),
                 req.hotwords.clone(),
                 silero.as_deref(),
+                options,
                 on_progress,
             )
             .await;
         }
 
-        transcribe_16khz_chunked(
+        transcribe_16khz_chunked_with_options(
             provider,
             &stop_out.tail_samples,
             req.language_hint.clone(),
             req.hotwords.clone(),
             silero.as_deref(),
+            options,
             on_progress,
         )
         .await
@@ -939,130 +924,6 @@ impl Orchestrator {
             custom_prompt,
             timeout,
             is_local,
-        }
-    }
-
-    fn start_smart_turn_monitor(self: &Arc<Self>) {
-        self.cancel_smart_turn_monitor();
-        let vad_file = self
-            .runtime
-            .models
-            .model_dir(core_voice::ModelId::SileroVadV6)
-            .join("silero_vad.onnx");
-        let turn_file = self
-            .runtime
-            .models
-            .model_dir(core_voice::ModelId::SmartTurnV3_2)
-            .join("smart-turn-v3.2-cpu.onnx");
-        if !vad_file.exists() || !turn_file.exists() {
-            return;
-        }
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self
-            .smart_turn_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cancel));
-        let this = Arc::clone(self);
-
-        tauri::async_runtime::spawn(async move {
-            let ort_path = resolve_shared_onnxruntime_path();
-            let loaded = tokio::task::spawn_blocking(move || {
-                let vad = SileroVadSession::load(&vad_file, 0.35)?;
-                let (turn, diag) =
-                    SmartTurnSession::load_with_diagnostics(&turn_file, ort_path.as_deref())?;
-                Ok::<_, core_voice::VoiceError>((vad, turn, diag))
-            })
-            .await;
-
-            let (mut vad, mut turn, diag) = match loaded {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => {
-                    tracing::warn!("Smart-Turn monitor disabled: {err}");
-                    return;
-                }
-                Err(_) => return,
-            };
-            if let Some(d) = diag {
-                this.emit_diagnostic(d);
-            }
-
-            let mut consumed_total = 0usize;
-            let mut heard_speech = false;
-            let mut silence_chunks = 0usize;
-
-            while !cancel.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                let snapshot = {
-                    let guard = this
-                        .active_capture
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard.as_ref().map(|h| h.recent_16khz_snapshot(128_000))
-                };
-                let Some((total, trailing)) = snapshot else {
-                    break;
-                };
-                let new_samples = total.saturating_sub(consumed_total);
-                if new_samples < 512 {
-                    continue;
-                }
-                let available = trailing.len().min(new_samples);
-                let slice_start = trailing.len() - available;
-                let unaligned = &trailing[slice_start..];
-                let full_chunks = unaligned.len() / 512;
-                for c in 0..full_chunks {
-                    let frame = &unaligned[c * 512..(c + 1) * 512];
-                    if let Ok(dec) = vad.process_512_samples(frame) {
-                        if dec.is_speech {
-                            heard_speech = true;
-                            silence_chunks = 0;
-                        } else if heard_speech {
-                            silence_chunks += 1;
-                        }
-                    }
-                }
-                consumed_total = total - (unaligned.len() - full_chunks * 512);
-
-                if heard_speech && silence_chunks >= 10 {
-                    let eval = tokio::task::spawn_blocking(move || {
-                        let res = turn.is_turn_complete(&trailing);
-                        (turn, res)
-                    })
-                    .await;
-                    let Ok((returned_turn, res)) = eval else {
-                        break;
-                    };
-                    turn = returned_turn;
-                    match res {
-                        Ok(decision) if decision.turn_complete => {
-                            this.dispatch_input(CapsLockInput::SemanticTurnCompleted);
-                            break;
-                        }
-                        Ok(_) => {
-                            silence_chunks = 0;
-                        }
-                        Err(err) => {
-                            tracing::warn!("Smart-Turn evaluation error: {err}");
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    fn cancel_smart_turn_monitor(&self) {
-        if let Some(flag) = self
-            .smart_turn_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            flag.store(true, Ordering::Release);
         }
     }
 
@@ -1357,5 +1218,77 @@ mod tests {
 
         let rows = db.search_history("", 10).expect("search history");
         assert_eq!(rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dictation_orchestrator_has_zero_ort_build_env_warnings() {
+        use std::sync::Mutex as StdMutex;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Subscriber};
+
+        struct WarnCollector {
+            warnings: Arc<StdMutex<Vec<String>>>,
+        }
+
+        struct MsgVisitor(String);
+        impl Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0.push_str(&format!("{value:?}"));
+                }
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "message" {
+                    self.0.push_str(value);
+                }
+            }
+        }
+
+        impl Subscriber for WarnCollector {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &Event<'_>) {
+                let mut v = MsgVisitor(String::new());
+                event.record(&mut v);
+                if let Ok(mut guard) = self.warnings.lock() {
+                    guard.push(v.0);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = crate::StorageLayout::new(dir.path().to_path_buf());
+        let runtime = Arc::new(crate::AppRuntime::open(&layout).expect("open runtime"));
+        let orch = Orchestrator::new(runtime);
+
+        let warnings = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = WarnCollector {
+            warnings: Arc::clone(&warnings),
+        };
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // Trigger HandsFree lock and cancel through the orchestrator state machine.
+        orch.execute_command(CapsLockCommand::EnterHandsFreeLock);
+        orch.execute_command(CapsLockCommand::CancelCapture {
+            pass_through_caps_lock: false,
+        });
+        tokio::task::yield_now().await;
+
+        let captured = warnings.lock().expect("lock").clone();
+        assert!(
+            !captured
+                .iter()
+                .any(|w| w.contains("ort build env") || w.contains("Smart-Turn")),
+            "unexpected ort/Smart-Turn warnings: {captured:?}"
+        );
     }
 }

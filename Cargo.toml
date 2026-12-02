@@ -50,8 +50,7 @@ rubato = "5.1.0"
 sonora = "0.3.0"
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "mp3", "isomp4", "aac", "flac", "ogg", "vorbis", "mkv", "adpcm"] }
 
-# ONNX Runtime (standalone models: Silero VAD & Smart-Turn; sherpa-onnx C-API v2.0.3 bound dynamically via libloading)
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+# ONNX Runtime (sherpa-onnx C-API v2.0.3 bound dynamically via libloading)
 libloading = "0.9.1"
 
 # Networking, Security & Text Processing

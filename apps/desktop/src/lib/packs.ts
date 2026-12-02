@@ -2,7 +2,6 @@ import type { LocalLlmTier, ModelId, ModelStatus, TriggerKey } from "../bindings
 
 export const CORE_VOICE_PACK: ModelId[] = [
   "silero-vad-v6",
-  "smart-turn-v3-2",
   "parakeet-tdt-v3-int8",
 ];
 export const EXTRA_LANGUAGES_PACK: ModelId[] = ["whisper-large-v3-turbo-int8"];

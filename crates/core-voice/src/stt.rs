@@ -11,7 +11,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use crate::chunked::{CHUNK_THRESHOLD_SAMPLES, split_16khz_into_chunks};
+use crate::chunked::{
+    CHUNK_THRESHOLD_SAMPLES, compress_long_dead_silence_for_whisper, join_window_transcripts,
+    normalize_dictation_gain, split_16khz_into_windows,
+};
 use crate::lifecycle::{ExecutionProvider, FileModelManager, ModelLifecycleManager};
 use crate::sherpa_ffi::{SherpaOfflineApi, SherpaOfflineRecognizer};
 use crate::{DiagnosticLevel, ModelId, ResidencyTier, RuntimeDiagnostic, VoiceError};
@@ -167,7 +170,7 @@ impl LocalParakeetStt {
         let hotwords = request.hotwords.clone();
         let silero_path = self.models.installed_primary_file(ModelId::SileroVadV6);
         let (text, lang) = tokio::task::spawn_blocking(move || {
-            decode_recognizer_chunked(&rec, &audio, &hotwords, silero_path.as_deref())
+            decode_recognizer_chunked(&rec, &audio, &hotwords, silero_path.as_deref(), false)
         })
         .await
         .map_err(|e| VoiceError::Inference(e.to_string()))??;
@@ -268,7 +271,7 @@ impl LocalWhisperTurboStt {
         let audio = samples_16k.to_vec();
         let silero_path = self.models.installed_primary_file(ModelId::SileroVadV6);
         let (text, lang) = tokio::task::spawn_blocking(move || {
-            decode_recognizer_chunked(&rec, &audio, &[], silero_path.as_deref())
+            decode_recognizer_chunked(&rec, &audio, &[], silero_path.as_deref(), true)
         })
         .await
         .map_err(|e| VoiceError::Inference(e.to_string()))??;
@@ -308,27 +311,40 @@ fn decode_recognizer_chunked(
     samples_16k: &[f32],
     hotwords: &[String],
     silero_path: Option<&Path>,
+    is_whisper: bool,
 ) -> Result<(String, Option<String>), VoiceError> {
     if samples_16k.len() <= CHUNK_THRESHOLD_SAMPLES {
-        return rec.decode_16khz(samples_16k, hotwords);
+        let mut buf = if is_whisper {
+            compress_long_dead_silence_for_whisper(samples_16k)
+        } else {
+            samples_16k.to_vec()
+        };
+        let _ = normalize_dictation_gain(&mut buf);
+        return rec.decode_16khz(&buf, hotwords);
     }
-    let chunks = split_16khz_into_chunks(samples_16k, silero_path);
-    if chunks.is_empty() {
+    let windows = split_16khz_into_windows(samples_16k, silero_path);
+    if windows.is_empty() {
         return Ok((String::new(), None));
     }
-    let mut parts = Vec::with_capacity(chunks.len());
+    let mut parts: Vec<(String, bool)> = Vec::with_capacity(windows.len());
     let mut detected_lang = None;
-    for chunk in chunks {
-        let (text, lang) = rec.decode_16khz(&chunk, hotwords)?;
+    for win in windows {
+        let mut buf = if is_whisper {
+            compress_long_dead_silence_for_whisper(&win.samples)
+        } else {
+            win.samples
+        };
+        let _ = normalize_dictation_gain(&mut buf);
+        let (text, lang) = rec.decode_16khz(&buf, hotwords)?;
         if detected_lang.is_none() {
             detected_lang = lang;
         }
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            parts.push(trimmed.to_owned());
+            parts.push((trimmed.to_owned(), win.split_mid_thought));
         }
     }
-    Ok((parts.join(" "), detected_lang))
+    Ok((join_window_transcripts(&parts), detected_lang))
 }
 
 pub struct CloudStt {
