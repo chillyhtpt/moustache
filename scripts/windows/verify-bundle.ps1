@@ -38,7 +38,7 @@ if ($report.durationSeconds -lt 1) { throw "unexpected inspect output: $json" }
 $status = & $cli --data-dir $data status --json 2>$null | ConvertFrom-Json
 if ($status.dataDir -ne $data) { throw "status reported $($status.dataDir)" }
 $mcp = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | & $cli --data-dir $data mcp 2>$null | ConvertFrom-Json
-if ($mcp.result.tools.Count -ne 6) { throw "MCP tools/list returned $($mcp.result.tools.Count) tools" }
+if ($mcp.result.tools.Count -ne 7) { throw "MCP tools/list returned $($mcp.result.tools.Count) tools (expected 7)" }
 
 $full = [IO.Path]::GetFullPath($Dir).TrimEnd('\')
 $entries = (Get-UserPath) -split ";" | ForEach-Object { $_.TrimEnd('\') }
