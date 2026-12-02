@@ -357,21 +357,6 @@ pub fn default_library_name() -> &'static str {
     }
 }
 
-pub fn default_onnxruntime_name() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "onnxruntime.dll"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "libonnxruntime.dylib"
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        "libonnxruntime.so"
-    }
-}
-
 /// Resolves a runtime shared library bundled inside Tauri's `resources/bin/` directory
 /// next to the executable before falling back to the executable directory or system `PATH`.
 pub fn resolve_runtime_library(filename: &str) -> PathBuf {
@@ -428,13 +413,6 @@ fn has_bundled_directml_in_exe_dir(exe_dir: Option<&Path>) -> bool {
         .join("DirectML.dll")
         .exists()
         || dir.join("DirectML.dll").exists()
-}
-
-/// Returns the path to `onnxruntime` if bundled beside `sherpa-onnx-c-api` so `ort` 2.0
-/// (`load-dynamic`) maps the exact same `onnxruntime.dll` (v1.28.2) instance without conflict.
-pub fn resolve_shared_onnxruntime_path() -> Option<PathBuf> {
-    let p = resolve_runtime_library(default_onnxruntime_name());
-    p.exists().then_some(p)
 }
 
 pub(crate) fn open_library_isolated(path: &Path) -> Result<Library, VoiceError> {

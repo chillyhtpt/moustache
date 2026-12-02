@@ -1,11 +1,11 @@
-//! Speech-aware chunking for long dictations and safe chunked AI Polish.
+//! Lossless pause-aligned windowing for long dictations, safe pre-STT gain
+//! normalization, clean window transcript joining, and bounded AI Polish.
 //!
-//! `Parakeet TDT v3` full self-attention and `Whisper` decoders must never receive
-//! multi-minute continuous audio in a single `decode_16khz` call. Any dictation
-//! above [`CHUNK_THRESHOLD_SAMPLES`] (25 s) is split into <= 25 s speech-aligned
-//! chunks in bounded memory via Silero VAD (with energy VAD fallback).
+//! Short/medium dictations (`<= 28 s`) are sent in a single `decode_16khz` call
+//! with zero VAD speech deletion. Longer dictations (`> 28 s`) are split into
+//! lossless, overlapping `<= 28 s` windows aligned to the lowest-energy pause in
+//! `[16 s .. 26 s]` from each window start, covering 100% of the timeline.
 
-use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,8 +17,8 @@ use crate::{
 
 pub const DICTATION_SAMPLE_RATE: usize = 16_000;
 pub const VAD_FRAME_SAMPLES: usize = 512;
-/// Recordings longer than 25 s use sequential VAD chunking (~20–25 s per chunk).
-pub const CHUNK_THRESHOLD_SAMPLES: usize = DICTATION_SAMPLE_RATE * 25;
+/// Recordings `<= 28 s` are sent as a single chunk with zero splitting.
+pub const CHUNK_THRESHOLD_SAMPLES: usize = DICTATION_SAMPLE_RATE * 28;
 /// Hard ceiling guaranteed below 30 s (`<= 28 s`) for any single `decode_16khz` call.
 pub const MAX_DECODE_CHUNK_SAMPLES: usize = DICTATION_SAMPLE_RATE * 28;
 /// Word count above which single-pass local LLM cleanup splits or falls back cleanly.
@@ -28,13 +28,29 @@ const POLISH_CHUNK_TARGET_WORDS: usize = 320;
 /// Above this many chunks (~1,280 words), skip multi-pass local LLM to avoid CPU stalls.
 const MAX_LOCAL_POLISH_CHUNKS: usize = 4;
 
-const PRE_ROLL_FRAMES: usize = 6; // ~192 ms
-const HANGOVER_FRAMES: usize = 22; // ~704 ms
-const SHORT_DIP_FRAMES: usize = 4; // ~128 ms pause after 20 s
-const MIN_SPEECH_FRAMES: usize = 10; // ~320 ms
-const SOFT_CUT_FRAMES: usize = 625; // 20 s
-const HARD_CUT_FRAMES: usize = 781; // ~25 s (<= MAX_DECODE_CHUNK_SAMPLES = 28 s)
-const MIN_ENERGY_CUT_TAIL_FRAMES: usize = 64; // last ~2 s search window on forced cut
+// Lossless pause-aligned windowing parameters (all in 512-sample = 32 ms frames).
+const MIN_SPLIT_FRAMES: usize = (16 * DICTATION_SAMPLE_RATE) / VAD_FRAME_SAMPLES; // 500 frames = 16.0 s
+const MAX_SPLIT_FRAMES: usize = (26 * DICTATION_SAMPLE_RATE) / VAD_FRAME_SAMPLES; // 812 frames = 25.984 s
+const HARD_WINDOW_FRAMES: usize = MAX_DECODE_CHUNK_SAMPLES / VAD_FRAME_SAMPLES; // 875 frames = 28.0 s
+/// 3 frames (~96 ms) on each side of the split point -> 192 ms overlap margin.
+const BOUNDARY_MARGIN_FRAMES: usize = 3;
+const SMOOTH_RADIUS_FRAMES: usize = 4; // +/- 128 ms smoothing window
+const PAUSE_CHECK_RADIUS_FRAMES: usize = 8; // +/- 256 ms window to check if split is mid-thought
+const MIN_PAUSE_RUN_FRAMES: usize = 11; // ~352 ms clear pause
+
+// Conservative pre-STT gain normalization constants.
+const TARGET_RMS_DBFS: f32 = -18.0;
+const PEAK_CEILING_DBFS: f32 = -1.5; // linear ~0.8414 <= 0.85
+const MAX_GAIN_CAP_DB: f32 = 14.0;
+const SILENCE_GATE_FRAME_RMS: f32 = 0.003; // ~-50.5 dBFS
+const SILENCE_GATE_PEAK: f32 = 0.005; // ~-46.0 dBFS
+
+// Whisper Turbo >4 s dead-silence cap constants.
+const WHISPER_SILENCE_MIN_FRAMES: usize = (4 * DICTATION_SAMPLE_RATE) / VAD_FRAME_SAMPLES; // 125 frames = 4.0 s
+const WHISPER_SILENCE_KEEP_HEAD_FRAMES: usize = 12; // 384 ms
+const WHISPER_SILENCE_KEEP_TAIL_FRAMES: usize = 13; // 416 ms (total 800 ms)
+const WHISPER_DEAD_SILENCE_RMS: f32 = 0.002;
+const WHISPER_DEAD_SILENCE_PEAK: f32 = 0.005;
 
 /// Progress reported while transcribing a multi-chunk dictation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +60,32 @@ pub struct ChunkTranscodeProgress {
     pub total_samples: Option<u64>,
 }
 
-/// RMS energy speech check used when Silero VAD is not installed.
+/// Signal-level summary computed by [`normalize_dictation_gain`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioGainStats {
+    pub peak_dbfs: f32,
+    pub rms_dbfs: f32,
+    pub gain_applied_db: f32,
+}
+
+/// Lossless decode window emitted by [`DictationChunker`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioWindow {
+    pub samples: Vec<f32>,
+    /// True if the split at the end of this window landed mid-thought
+    /// (no clear pause >= ~350 ms around the split point).
+    pub split_mid_thought: bool,
+}
+
+/// Options controlling chunked dictation transcription.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChunkedTranscribeOptions {
+    /// When true (Whisper Turbo), interior dead-silence runs exceeding 4 s are
+    /// capped to ~0.8 s to reduce Whisper hallucinations without touching quiet speech.
+    pub is_whisper: bool,
+}
+
+/// RMS energy speech hint used only for split-point scoring when Silero VAD is absent.
 pub fn energy_is_speech(frame: &[f32]) -> bool {
     frame_rms(frame) > 0.012
 }
@@ -53,19 +94,192 @@ fn frame_rms(frame: &[f32]) -> f32 {
     if frame.is_empty() {
         return 0.0;
     }
-    (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt()
+    let sum_sq: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum_sq / frame.len() as f64).sqrt() as f32
 }
 
-/// Stateful 512-sample speech segmenter that emits decode-ready chunks strictly
-/// bounded below [`MAX_DECODE_CHUNK_SAMPLES`], preferring silence boundaries and
-/// never dropping speech on forced 25 s splits.
+fn frame_peak(frame: &[f32]) -> f32 {
+    frame.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()))
+}
+
+fn linear_to_dbfs(val: f32) -> f32 {
+    if val <= 1e-6 {
+        -120.0
+    } else {
+        20.0 * val.log10()
+    }
+}
+
+/// Applies a conservative, clip-safe gain lift to quiet dictation audio before STT.
+///
+/// - Boosts toward `-18 dBFS` RMS (capped at `+14 dB` and peak `<= -1.5 dBFS` / `0.841 <= 0.85`).
+/// - Leaves pure near-zero silence/noise floor (`peak < 0.005` or no 32 ms frame `>= 0.003` RMS)
+///   untouched (`0.0 dB` gain) so background hiss is never amplified.
+/// - Leaves already-loud speech untouched (`0.0 dB` gain).
+pub fn normalize_dictation_gain(samples: &mut [f32]) -> AudioGainStats {
+    if samples.is_empty() {
+        return AudioGainStats {
+            peak_dbfs: -120.0,
+            rms_dbfs: -120.0,
+            gain_applied_db: 0.0,
+        };
+    }
+
+    let mut peak = 0.0f32;
+    let mut total_sq = 0.0f64;
+    for &s in samples.iter() {
+        peak = peak.max(s.abs());
+        let d = f64::from(s);
+        total_sq += d * d;
+    }
+    let overall_rms = (total_sq / samples.len() as f64).sqrt() as f32;
+    let peak_dbfs = linear_to_dbfs(peak);
+    let rms_dbfs = linear_to_dbfs(overall_rms);
+
+    let peak_ceiling = 10f32.powf(PEAK_CEILING_DBFS / 20.0);
+    if peak < SILENCE_GATE_PEAK || peak >= peak_ceiling {
+        return AudioGainStats {
+            peak_dbfs,
+            rms_dbfs,
+            gain_applied_db: 0.0,
+        };
+    }
+
+    // Measure RMS across active frames above the silence floor so leading/trailing
+    // pauses don't cause excessive boost on short utterances.
+    let mut active_sq = 0.0f64;
+    let mut active_count = 0usize;
+    if samples.len() >= VAD_FRAME_SAMPLES {
+        for frame in samples.chunks(VAD_FRAME_SAMPLES) {
+            let rms = frame_rms(frame);
+            if rms >= SILENCE_GATE_FRAME_RMS {
+                active_sq += frame
+                    .iter()
+                    .map(|&s| f64::from(s) * f64::from(s))
+                    .sum::<f64>();
+                active_count += frame.len();
+            }
+        }
+    } else if overall_rms >= SILENCE_GATE_FRAME_RMS {
+        active_sq = total_sq;
+        active_count = samples.len();
+    }
+
+    if active_count == 0 {
+        return AudioGainStats {
+            peak_dbfs,
+            rms_dbfs,
+            gain_applied_db: 0.0,
+        };
+    }
+
+    let active_rms = (active_sq / active_count as f64).sqrt() as f32;
+    let target_rms = 10f32.powf(TARGET_RMS_DBFS / 20.0);
+    if active_rms >= target_rms {
+        return AudioGainStats {
+            peak_dbfs,
+            rms_dbfs,
+            gain_applied_db: 0.0,
+        };
+    }
+
+    let max_gain = 10f32.powf(MAX_GAIN_CAP_DB / 20.0);
+    let desired = target_rms / active_rms;
+    let gain = desired.min(max_gain).min(peak_ceiling / peak);
+    if gain <= 1.02 {
+        return AudioGainStats {
+            peak_dbfs,
+            rms_dbfs,
+            gain_applied_db: 0.0,
+        };
+    }
+
+    for s in samples.iter_mut() {
+        *s = (*s * gain).clamp(-peak_ceiling, peak_ceiling);
+    }
+
+    AudioGainStats {
+        peak_dbfs,
+        rms_dbfs,
+        gain_applied_db: 20.0 * gain.log10(),
+    }
+}
+
+/// Logs the pre-STT audio metrics required for dictation diagnostics.
+pub fn log_dictation_audio_stats(
+    audio_duration_ms: u64,
+    stats: AudioGainStats,
+    chunk_count: usize,
+) {
+    tracing::info!(
+        audio_duration_ms,
+        peak_dbfs = format_args!("{:.1}", stats.peak_dbfs),
+        rms_dbfs = format_args!("{:.1}", stats.rms_dbfs),
+        gain_applied_db = format_args!("{:.1}", stats.gain_applied_db),
+        chunk_count,
+        "dictation STT pipeline audio stats"
+    );
+}
+
+/// For Whisper Turbo only: caps interior dead-silence runs exceeding 4 s down to ~0.8 s.
+/// Never drops low-volume speech (dead silence requires RMS < 0.002 and peak < 0.005).
+pub fn compress_long_dead_silence_for_whisper(samples_16k: &[f32]) -> Vec<f32> {
+    if samples_16k.len() <= WHISPER_SILENCE_MIN_FRAMES * VAD_FRAME_SAMPLES {
+        return samples_16k.to_vec();
+    }
+
+    let frames: Vec<&[f32]> = samples_16k.chunks(VAD_FRAME_SAMPLES).collect();
+    let is_dead: Vec<bool> = frames
+        .iter()
+        .map(|f| {
+            frame_rms(f) < WHISPER_DEAD_SILENCE_RMS && frame_peak(f) < WHISPER_DEAD_SILENCE_PEAK
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(samples_16k.len());
+    let mut i = 0usize;
+    while i < frames.len() {
+        if !is_dead[i] {
+            out.extend_from_slice(frames[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < frames.len() && is_dead[i] {
+            i += 1;
+        }
+        let run_len = i - start;
+        // Only compress interior dead-silence runs > 4 s (or any > 4 s dead span).
+        if run_len > WHISPER_SILENCE_MIN_FRAMES {
+            for f in &frames[start..start + WHISPER_SILENCE_KEEP_HEAD_FRAMES] {
+                out.extend_from_slice(f);
+            }
+            for f in &frames[i - WHISPER_SILENCE_KEEP_TAIL_FRAMES..i] {
+                out.extend_from_slice(f);
+            }
+        } else {
+            for f in &frames[start..i] {
+                out.extend_from_slice(f);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct BufferedFrame {
+    samples: [f32; VAD_FRAME_SAMPLES],
+    len: usize,
+    rms: f32,
+    is_speech: bool,
+}
+
+/// Stateful 512-sample lossless windower that covers 100% of the recording timeline,
+/// never drops soft speech, emits 1 window for `<= 28 s`, and splits `> 28 s` recordings
+/// at the lowest-energy pause in `[16 s .. 26 s]` with a ~192 ms boundary margin.
 #[derive(Debug, Default)]
 pub struct DictationChunker {
-    pre_roll: VecDeque<[f32; VAD_FRAME_SAMPLES]>,
-    frames: Vec<([f32; VAD_FRAME_SAMPLES], f32)>,
-    speech_frames: usize,
-    silence_run: usize,
-    in_segment: bool,
+    frames: Vec<BufferedFrame>,
 }
 
 impl DictationChunker {
@@ -73,114 +287,170 @@ impl DictationChunker {
         Self::default()
     }
 
-    /// Feeds one frame of up to [`VAD_FRAME_SAMPLES`] samples (zero-padded internally if shorter).
-    /// Returns a finished chunk when a pause or max-length cut triggers.
+    /// Feeds one frame of up to [`VAD_FRAME_SAMPLES`] samples.
+    /// `is_speech` is used strictly as a split-point hint and never discards audio.
     pub fn push_frame(&mut self, frame: &[f32], is_speech: bool) -> Option<Vec<f32>> {
+        self.push_frame_window(frame, is_speech).map(|w| w.samples)
+    }
+
+    /// Feeds one frame and returns an [`AudioWindow`] when the buffer exceeds 28 s.
+    pub fn push_frame_window(&mut self, frame: &[f32], is_speech: bool) -> Option<AudioWindow> {
         if frame.is_empty() {
             return None;
         }
         let mut buf = [0.0f32; VAD_FRAME_SAMPLES];
         let copy_len = frame.len().min(VAD_FRAME_SAMPLES);
         buf[..copy_len].copy_from_slice(&frame[..copy_len]);
-        let rms = frame_rms(&buf);
+        let rms = frame_rms(&buf[..copy_len]);
 
-        if !self.in_segment {
-            if is_speech {
-                self.in_segment = true;
-                for prev in self.pre_roll.drain(..) {
-                    let prev_rms = frame_rms(&prev);
-                    self.frames.push((prev, prev_rms));
-                }
-                self.frames.push((buf, rms));
-                self.speech_frames = 1;
-                self.silence_run = 0;
-            } else {
-                if self.pre_roll.len() == PRE_ROLL_FRAMES {
-                    self.pre_roll.pop_front();
-                }
-                self.pre_roll.push_back(buf);
-            }
-            return None;
+        self.frames.push(BufferedFrame {
+            samples: buf,
+            len: copy_len,
+            rms,
+            is_speech,
+        });
+
+        if self.frames.len() > HARD_WINDOW_FRAMES {
+            return Some(self.split_pause_aligned_window());
         }
-
-        self.frames.push((buf, rms));
-        if is_speech {
-            self.speech_frames += 1;
-            self.silence_run = 0;
-        } else {
-            self.silence_run += 1;
-        }
-
-        if self.silence_run >= HANGOVER_FRAMES {
-            return self.finish_clean();
-        }
-
-        if self.frames.len() >= SOFT_CUT_FRAMES && self.silence_run >= SHORT_DIP_FRAMES {
-            return self.finish_clean();
-        }
-
-        if self.frames.len() >= HARD_CUT_FRAMES {
-            return Some(self.finish_at_energy_minimum());
-        }
-
         None
     }
 
-    /// Flushes any remaining active speech segment at end-of-stream.
+    /// Flushes all remaining buffered audio at end-of-stream.
     pub fn flush(&mut self) -> Option<Vec<f32>> {
-        if !self.in_segment {
-            return None;
-        }
-        self.finish_clean()
+        self.flush_window().map(|w| w.samples)
     }
 
-    fn finish_clean(&mut self) -> Option<Vec<f32>> {
-        let enough = self.speech_frames >= MIN_SPEECH_FRAMES;
-        let trim_frames = self.silence_run.saturating_sub(PRE_ROLL_FRAMES);
-        let all_frames = std::mem::take(&mut self.frames);
-        self.in_segment = false;
-        self.speech_frames = 0;
-        self.silence_run = 0;
-        if !enough {
+    /// Flushes all remaining buffered audio as the final [`AudioWindow`].
+    pub fn flush_window(&mut self) -> Option<AudioWindow> {
+        if self.frames.is_empty() {
             return None;
         }
-        let keep = all_frames.len().saturating_sub(trim_frames).max(1);
-        let mut out = Vec::with_capacity(keep * VAD_FRAME_SAMPLES);
-        for (f, _) in all_frames.into_iter().take(keep) {
-            out.extend_from_slice(&f);
+        let remaining = std::mem::take(&mut self.frames);
+        let total_samples: usize = remaining.iter().map(|f| f.len).sum();
+        let mut samples = Vec::with_capacity(total_samples);
+        for f in remaining {
+            samples.extend_from_slice(&f.samples[..f.len]);
         }
-        Some(out)
+        Some(AudioWindow {
+            samples,
+            split_mid_thought: false,
+        })
     }
 
-    fn finish_at_energy_minimum(&mut self) -> Vec<f32> {
+    fn split_pause_aligned_window(&mut self) -> AudioWindow {
         let len = self.frames.len();
-        let search_start = len.saturating_sub(MIN_ENERGY_CUT_TAIL_FRAMES);
-        let mut best_idx = len;
-        let mut best_rms = f32::MAX;
-        for (idx, (_, rms)) in self.frames.iter().enumerate().skip(search_start) {
-            if *rms < best_rms {
-                best_rms = *rms;
-                best_idx = idx + 1;
+        let search_start = MIN_SPLIT_FRAMES.min(len.saturating_sub(1));
+        let search_end = MAX_SPLIT_FRAMES.min(len.saturating_sub(1));
+        let (split_frame, split_mid_thought) = self.find_best_split_frame(search_start, search_end);
+
+        let emit_end = (split_frame + BOUNDARY_MARGIN_FRAMES).min(len);
+        let next_start = split_frame.saturating_sub(BOUNDARY_MARGIN_FRAMES).max(1);
+
+        let sample_cap: usize = self.frames[..emit_end].iter().map(|f| f.len).sum();
+        let mut samples = Vec::with_capacity(sample_cap);
+        for f in &self.frames[..emit_end] {
+            samples.extend_from_slice(&f.samples[..f.len]);
+        }
+
+        self.frames.drain(..next_start);
+
+        AudioWindow {
+            samples,
+            split_mid_thought,
+        }
+    }
+
+    fn find_best_split_frame(&self, search_start: usize, search_end: usize) -> (usize, bool) {
+        if search_end <= search_start {
+            return (search_start, true);
+        }
+
+        let count = search_end - search_start + 1;
+        let mut smoothed_rms = Vec::with_capacity(count);
+        let mut has_vad_speech = Vec::with_capacity(count);
+        let mut min_rms = f32::MAX;
+
+        for idx in search_start..=search_end {
+            let lo = idx.saturating_sub(SMOOTH_RADIUS_FRAMES);
+            let hi = (idx + SMOOTH_RADIUS_FRAMES).min(self.frames.len() - 1);
+            let avg_rms =
+                self.frames[lo..=hi].iter().map(|f| f.rms).sum::<f32>() / (hi - lo + 1) as f32;
+            min_rms = min_rms.min(avg_rms);
+            smoothed_rms.push(avg_rms);
+
+            let v_lo = idx.saturating_sub(2);
+            let v_hi = (idx + 2).min(self.frames.len() - 1);
+            let speech_near = self.frames[v_lo..=v_hi].iter().any(|f| f.is_speech);
+            has_vad_speech.push(speech_near);
+        }
+
+        let quiet_thresh = (min_rms * 2.0).max(0.005);
+        let prefer_non_speech =
+            (0..count).any(|i| !has_vad_speech[i] && smoothed_rms[i] <= quiet_thresh);
+
+        // Find the longest contiguous pause run in [search_start..=search_end].
+        let mut best_run: Option<(usize, usize, f32)> = None; // (start_rel, end_rel, min_run_rms)
+        let mut i = 0usize;
+        while i < count {
+            let qualifies =
+                smoothed_rms[i] <= quiet_thresh && (!prefer_non_speech || !has_vad_speech[i]);
+            if !qualifies {
+                i += 1;
+                continue;
+            }
+            let r_start = i;
+            let mut r_min = smoothed_rms[i];
+            while i < count {
+                let ok =
+                    smoothed_rms[i] <= quiet_thresh && (!prefer_non_speech || !has_vad_speech[i]);
+                if !ok {
+                    break;
+                }
+                r_min = r_min.min(smoothed_rms[i]);
+                i += 1;
+            }
+            let r_end = i - 1;
+            let r_len = r_end - r_start + 1;
+            let replace = match best_run {
+                None => true,
+                Some((bs, be, bmin)) => {
+                    let b_len = be - bs + 1;
+                    r_len > b_len || (r_len == b_len && r_min < bmin)
+                }
+            };
+            if replace {
+                best_run = Some((r_start, r_end, r_min));
             }
         }
-        let split_at = best_idx.clamp(1, len);
-        let mut tail = self.frames.split_off(split_at);
-        let head = std::mem::take(&mut self.frames);
 
-        let mut out = Vec::with_capacity(head.len() * VAD_FRAME_SAMPLES);
-        for (f, _) in head {
-            out.extend_from_slice(&f);
+        let split_frame = match best_run {
+            Some((rs, re, _)) => search_start + (rs + re) / 2,
+            None => (search_start + search_end) / 2,
+        };
+
+        // Determine if the chosen split landed inside a real pause (>= ~352 ms) or mid-thought.
+        let p_lo = split_frame.saturating_sub(PAUSE_CHECK_RADIUS_FRAMES);
+        let p_hi = (split_frame + PAUSE_CHECK_RADIUS_FRAMES).min(self.frames.len() - 1);
+        let frame_quiet_limit = (min_rms * 2.0).max(0.015);
+        let mut max_quiet_run = 0usize;
+        let mut cur_run = 0usize;
+        for f in &self.frames[p_lo..=p_hi] {
+            if f.rms <= frame_quiet_limit && (!prefer_non_speech || !f.is_speech) {
+                cur_run += 1;
+                max_quiet_run = max_quiet_run.max(cur_run);
+            } else {
+                cur_run = 0;
+            }
         }
+        let split_mid_thought = max_quiet_run < MIN_PAUSE_RUN_FRAMES || min_rms > 0.025;
 
-        self.speech_frames = tail.len();
-        self.silence_run = 0;
-        self.in_segment = !tail.is_empty();
-        self.frames.append(&mut tail);
-        out
+        (split_frame, split_mid_thought)
     }
 }
 
-/// Optional Silero VAD + energy fallback classifier for sequential 512-sample frames.
+/// Optional Silero VAD + energy fallback classifier used ONLY as a split-point scorer
+/// for long dictations (`> 28 s`), never to discard audio.
 pub struct FrameVad {
     silero: Option<SileroVadSession>,
 }
@@ -189,7 +459,7 @@ impl FrameVad {
     pub fn new(silero_onnx_path: Option<&Path>) -> Self {
         let silero = silero_onnx_path
             .filter(|p| p.exists())
-            .and_then(|p| SileroVadSession::load(p, 0.4).ok());
+            .and_then(|p| SileroVadSession::load(p, 0.35).ok());
         Self { silero }
     }
 
@@ -198,28 +468,32 @@ impl FrameVad {
             && frame_512.len() == VAD_FRAME_SAMPLES
             && let Ok(decision) = vad.process_512_samples(frame_512)
         {
+            vad.discard_pending_segments();
             return decision.is_speech;
         }
         energy_is_speech(frame_512)
     }
 }
 
-/// Splits an in-memory 16 kHz mono buffer into decode chunks (`<= 25 s`).
-/// Returns a single chunk if `samples_16k.len() <= CHUNK_THRESHOLD_SAMPLES`.
-pub fn split_16khz_into_chunks(
+/// Splits an in-memory 16 kHz mono buffer into lossless decode windows (`<= 28 s`).
+/// Returns a single window covering the entire buffer when `samples_16k.len() <= CHUNK_THRESHOLD_SAMPLES`.
+pub fn split_16khz_into_windows(
     samples_16k: &[f32],
     silero_onnx_path: Option<&Path>,
-) -> Vec<Vec<f32>> {
+) -> Vec<AudioWindow> {
     if samples_16k.is_empty() {
         return Vec::new();
     }
     if samples_16k.len() <= CHUNK_THRESHOLD_SAMPLES {
-        return vec![samples_16k.to_vec()];
+        return vec![AudioWindow {
+            samples: samples_16k.to_vec(),
+            split_mid_thought: false,
+        }];
     }
 
     let mut vad = FrameVad::new(silero_onnx_path);
     let mut chunker = DictationChunker::new();
-    let mut chunks = Vec::new();
+    let mut windows = Vec::new();
 
     for frame in samples_16k.chunks(VAD_FRAME_SAMPLES) {
         let is_speech = if frame.len() == VAD_FRAME_SAMPLES {
@@ -227,27 +501,330 @@ pub fn split_16khz_into_chunks(
         } else {
             energy_is_speech(frame)
         };
-        if let Some(seg) = chunker.push_frame(frame, is_speech) {
-            chunks.push(seg);
+        if let Some(win) = chunker.push_frame_window(frame, is_speech) {
+            windows.push(win);
         }
     }
-    if let Some(last) = chunker.flush() {
-        chunks.push(last);
+    if let Some(last) = chunker.flush_window() {
+        windows.push(last);
     }
 
-    // If VAD found zero speech in a >25 s recording, return bounded fixed slices only if
-    // non-silent? No—returning empty lets caller surface "No speech heard" cleanly.
-    chunks
+    windows
 }
 
-/// Transcribes an in-memory 16 kHz slice through `provider`, automatically
-/// splitting any recording > 25 s into `<= 25 s` speech-aligned chunks.
+/// Splits an in-memory 16 kHz mono buffer into decode chunks (`<= 28 s`), covering 100% of samples.
+pub fn split_16khz_into_chunks(
+    samples_16k: &[f32],
+    silero_onnx_path: Option<&Path>,
+) -> Vec<Vec<f32>> {
+    split_16khz_into_windows(samples_16k, silero_onnx_path)
+        .into_iter()
+        .map(|w| w.samples)
+        .collect()
+}
+
+fn normalize_word_for_overlap(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase()
+}
+
+fn is_continuation_word(word: &str) -> bool {
+    let norm = normalize_word_for_overlap(word);
+    matches!(
+        norm.as_str(),
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "because"
+            | "been"
+            | "being"
+            | "but"
+            | "by"
+            | "can"
+            | "could"
+            | "describe"
+            | "do"
+            | "does"
+            | "doing"
+            | "done"
+            | "for"
+            | "from"
+            | "get"
+            | "getting"
+            | "give"
+            | "giving"
+            | "go"
+            | "going"
+            | "had"
+            | "has"
+            | "have"
+            | "having"
+            | "he"
+            | "her"
+            | "here"
+            | "his"
+            | "how"
+            | "if"
+            | "in"
+            | "into"
+            | "is"
+            | "it"
+            | "its"
+            | "just"
+            | "keep"
+            | "let"
+            | "like"
+            | "make"
+            | "may"
+            | "might"
+            | "more"
+            | "must"
+            | "my"
+            | "no"
+            | "not"
+            | "now"
+            | "of"
+            | "on"
+            | "or"
+            | "our"
+            | "out"
+            | "over"
+            | "she"
+            | "should"
+            | "so"
+            | "some"
+            | "still"
+            | "take"
+            | "than"
+            | "that"
+            | "the"
+            | "their"
+            | "them"
+            | "then"
+            | "there"
+            | "these"
+            | "they"
+            | "this"
+            | "those"
+            | "to"
+            | "too"
+            | "under"
+            | "unless"
+            | "until"
+            | "up"
+            | "us"
+            | "very"
+            | "was"
+            | "we"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "while"
+            | "who"
+            | "will"
+            | "with"
+            | "would"
+            | "you"
+            | "your"
+    )
+}
+
+fn ends_with_auxiliary_or_connector(text: &str) -> bool {
+    let Some(last) = text.split_whitespace().last() else {
+        return false;
+    };
+    let norm = normalize_word_for_overlap(last);
+    matches!(
+        norm.as_str(),
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "because"
+            | "but"
+            | "by"
+            | "can"
+            | "could"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "has"
+            | "have"
+            | "in"
+            | "into"
+            | "is"
+            | "must"
+            | "not"
+            | "of"
+            | "on"
+            | "or"
+            | "should"
+            | "so"
+            | "that"
+            | "the"
+            | "to"
+            | "was"
+            | "were"
+            | "which"
+            | "while"
+            | "will"
+            | "with"
+            | "would"
+    )
+}
+
+fn strip_artificial_trailing_period(s: &mut String) -> bool {
+    if !s.ends_with('.') || s.ends_with("..") {
+        return false;
+    }
+    let before = s[..s.len() - 1].chars().next_back();
+    if before.is_some_and(|c| c.is_ascii_lowercase()) {
+        s.pop();
+        return true;
+    }
+    false
+}
+
+fn lowercase_leading_regular_word(s: &str) -> String {
+    let mut words = s.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut chars = first.chars();
+    let Some(c0) = chars.next() else {
+        return s.to_owned();
+    };
+    if !c0.is_uppercase() {
+        return s.to_owned();
+    }
+    // Never lowercase "I", "I'm", "I've", or acronyms/mixed-case like "SSL", "API", "iOS".
+    let rest: String = chars.collect();
+    if rest.is_empty() || rest.starts_with('\'') || rest.chars().any(|c| c.is_uppercase()) {
+        return s.to_owned();
+    }
+    let lowered_first: String = c0.to_lowercase().chain(rest.chars()).collect();
+    let remainder = s[first.len()..].trim_start();
+    if remainder.is_empty() {
+        lowered_first
+    } else {
+        format!("{lowered_first} {remainder}")
+    }
+}
+
+/// Joins consecutive window transcripts cleanly:
+/// - Deduplicates 1–3 word overlap caused by the ~192 ms boundary margin.
+/// - Strips artificial chunk-end periods and avoids forced mid-sentence capitalization
+///   when a split happened mid-thought or ended with a comma/connector.
+pub fn join_window_transcripts(windows: &[(String, bool)]) -> String {
+    let mut out = String::new();
+    let mut prev_mid_thought = false;
+
+    for (raw_text, next_mid_thought) in windows {
+        let mut next = raw_text.trim().to_owned();
+        if next.is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            out = next;
+            prev_mid_thought = *next_mid_thought;
+            continue;
+        }
+
+        // 1. Deduplicate up to 3 overlapping boundary words from the 192 ms margin.
+        let prev_words: Vec<&str> = out.split_whitespace().collect();
+        let next_words: Vec<&str> = next.split_whitespace().collect();
+        let max_k = 3.min(prev_words.len()).min(next_words.len());
+        let mut overlap_k = 0usize;
+        for k in (1..=max_k).rev() {
+            let prev_tail = &prev_words[prev_words.len() - k..];
+            let next_head = &next_words[..k];
+            let all_match = prev_tail.iter().zip(next_head.iter()).all(|(a, b)| {
+                let na = normalize_word_for_overlap(a);
+                let nb = normalize_word_for_overlap(b);
+                !na.is_empty() && na == nb
+            });
+            if all_match {
+                overlap_k = k;
+                break;
+            }
+        }
+        if overlap_k > 0 {
+            let next_overlap_had_period = next_words[overlap_k - 1].ends_with('.');
+            let prev_had_period = out.ends_with('.');
+            if prev_had_period && (!next_overlap_had_period || prev_mid_thought) {
+                strip_artificial_trailing_period(&mut out);
+            }
+            next = next_words[overlap_k..].join(" ");
+            if next.is_empty() {
+                prev_mid_thought = *next_mid_thought;
+                continue;
+            }
+        }
+
+        // 2. Smooth mid-thought chunk-boundary punctuation & capitalization.
+        let mut stripped_period = false;
+        if prev_mid_thought && out.ends_with('.') {
+            let first_next = next.split_whitespace().next().unwrap_or("");
+            if is_continuation_word(first_next) || ends_with_auxiliary_or_connector(&out) {
+                stripped_period = strip_artificial_trailing_period(&mut out);
+            }
+        }
+
+        let ends_sentence = out.ends_with(['.', '!', '?', ':', '\n']);
+        let first_next = next.split_whitespace().next().unwrap_or("");
+        if !ends_sentence
+            && (is_continuation_word(first_next)
+                || (stripped_period && ends_with_auxiliary_or_connector(&out)))
+        {
+            next = lowercase_leading_regular_word(&next);
+        }
+
+        out.push(' ');
+        out.push_str(&next);
+        prev_mid_thought = *next_mid_thought;
+    }
+
+    out
+}
+
+/// Transcribes an in-memory 16 kHz slice through `provider`, sending `<= 28 s` as a single
+/// call and splitting `> 28 s` into lossless pause-aligned windows with safe gain lift.
 pub async fn transcribe_16khz_chunked<P: SttProvider + ?Sized>(
     provider: &P,
     samples_16k: &[f32],
     language_hint: Option<String>,
     hotwords: Vec<String>,
     silero_onnx_path: Option<&Path>,
+    on_progress: impl FnMut(ChunkTranscodeProgress),
+) -> Result<TranscriptResult, VoiceError> {
+    transcribe_16khz_chunked_with_options(
+        provider,
+        samples_16k,
+        language_hint,
+        hotwords,
+        silero_onnx_path,
+        ChunkedTranscribeOptions::default(),
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`transcribe_16khz_chunked`] with explicit [`ChunkedTranscribeOptions`].
+pub async fn transcribe_16khz_chunked_with_options<P: SttProvider + ?Sized>(
+    provider: &P,
+    samples_16k: &[f32],
+    language_hint: Option<String>,
+    hotwords: Vec<String>,
+    silero_onnx_path: Option<&Path>,
+    options: ChunkedTranscribeOptions,
     mut on_progress: impl FnMut(ChunkTranscodeProgress),
 ) -> Result<TranscriptResult, VoiceError> {
     if samples_16k.is_empty() {
@@ -259,8 +836,8 @@ pub async fn transcribe_16khz_chunked<P: SttProvider + ?Sized>(
         });
     }
 
-    let chunks = split_16khz_into_chunks(samples_16k, silero_onnx_path);
-    if chunks.is_empty() {
+    let windows = split_16khz_into_windows(samples_16k, silero_onnx_path);
+    if windows.is_empty() {
         return Ok(TranscriptResult {
             text: String::new(),
             detected_language: language_hint,
@@ -270,57 +847,99 @@ pub async fn transcribe_16khz_chunked<P: SttProvider + ?Sized>(
     }
 
     let total_samples = Some(samples_16k.len() as u64);
+    let audio_duration_ms = ((samples_16k.len() as u64) * 1000) / DICTATION_SAMPLE_RATE as u64;
     let started = Instant::now();
-    let mut parts: Vec<String> = Vec::with_capacity(chunks.len());
+    let mut chunk_index = 0usize;
+    let mut parts: Vec<(String, bool)> = Vec::with_capacity(windows.len());
     let mut detected_language = None;
     let mut provider_id = provider.id().to_owned();
     let mut processed: u64 = 0;
+    let mut peak_dbfs = -120.0f32;
+    let mut max_rms_dbfs = -120.0f32;
+    let mut max_gain_db = 0.0f32;
 
-    for (idx, chunk) in chunks.into_iter().enumerate() {
-        processed = processed.saturating_add(chunk.len() as u64);
-        on_progress(ChunkTranscodeProgress {
-            chunk_index: idx + 1,
-            processed_samples: processed,
+    for win in windows {
+        processed = processed
+            .saturating_add(win.samples.len() as u64)
+            .min(samples_16k.len() as u64);
+        let stats = report_and_decode_window(
+            provider,
+            win,
+            options,
+            &language_hint,
+            &hotwords,
+            processed,
             total_samples,
-        });
-        let req = SttRequest {
-            language_hint: language_hint.clone(),
-            hotwords: hotwords.clone(),
-        };
-        let res = provider.transcribe_16khz(&chunk, &req).await?;
-        provider_id = res.provider_id;
-        if detected_language.is_none() {
-            detected_language = res.detected_language;
-        }
-        let trimmed = res.text.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed.to_owned());
-        }
+            &mut chunk_index,
+            &mut on_progress,
+            &mut parts,
+            &mut detected_language,
+            &mut provider_id,
+        )
+        .await?;
+        peak_dbfs = peak_dbfs.max(stats.peak_dbfs);
+        max_rms_dbfs = max_rms_dbfs.max(stats.rms_dbfs);
+        max_gain_db = max_gain_db.max(stats.gain_applied_db);
     }
 
+    log_dictation_audio_stats(
+        audio_duration_ms,
+        AudioGainStats {
+            peak_dbfs,
+            rms_dbfs: max_rms_dbfs,
+            gain_applied_db: max_gain_db,
+        },
+        chunk_index,
+    );
+
     Ok(TranscriptResult {
-        text: parts.join(" "),
+        text: join_window_transcripts(&parts),
         detected_language: detected_language.or(language_hint),
         provider_id,
         latency_ms: started.elapsed().as_millis() as u64,
     })
 }
 
-/// Streams a 16 kHz mono 16-bit LE PCM reader in bounded RAM through VAD chunking
-/// and transcribes each `<= 25 s` speech chunk sequentially via `provider`.
+/// Streams a 16 kHz mono 16-bit LE PCM reader in bounded RAM through lossless pause-aligned
+/// windowing and transcribes each `<= 28 s` window sequentially via `provider`.
 pub async fn transcribe_pcm16_reader_chunked<P: SttProvider + ?Sized, R: Read>(
+    provider: &P,
+    reader: R,
+    total_samples: Option<u64>,
+    language_hint: Option<String>,
+    hotwords: Vec<String>,
+    silero_onnx_path: Option<&Path>,
+    on_progress: impl FnMut(ChunkTranscodeProgress),
+) -> Result<TranscriptResult, VoiceError> {
+    transcribe_pcm16_reader_chunked_with_options(
+        provider,
+        reader,
+        total_samples,
+        language_hint,
+        hotwords,
+        silero_onnx_path,
+        ChunkedTranscribeOptions::default(),
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`transcribe_pcm16_reader_chunked`] with explicit [`ChunkedTranscribeOptions`].
+#[allow(clippy::too_many_arguments)]
+pub async fn transcribe_pcm16_reader_chunked_with_options<P: SttProvider + ?Sized, R: Read>(
     provider: &P,
     mut reader: R,
     total_samples: Option<u64>,
     language_hint: Option<String>,
     hotwords: Vec<String>,
     silero_onnx_path: Option<&Path>,
+    options: ChunkedTranscribeOptions,
     mut on_progress: impl FnMut(ChunkTranscodeProgress),
 ) -> Result<TranscriptResult, VoiceError> {
     let started = Instant::now();
     let mut vad = FrameVad::new(silero_onnx_path);
     let mut chunker = DictationChunker::new();
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<(String, bool)> = Vec::new();
     let mut detected_language = None;
     let mut provider_id = provider.id().to_owned();
 
@@ -330,6 +949,9 @@ pub async fn transcribe_pcm16_reader_chunked<P: SttProvider + ?Sized, R: Read>(
     let mut frame_f32 = Vec::with_capacity(VAD_FRAME_SAMPLES);
     let mut processed_samples: u64 = 0;
     let mut chunk_index: usize = 0;
+    let mut peak_dbfs = -120.0f32;
+    let mut max_rms_dbfs = -120.0f32;
+    let mut max_gain_db = 0.0f32;
 
     loop {
         let n = reader.read(&mut byte_buf)?;
@@ -340,60 +962,58 @@ pub async fn transcribe_pcm16_reader_chunked<P: SttProvider + ?Sized, R: Read>(
         let mut pos = 0;
         if let Some(prev) = leftover_byte.take() {
             let sample = f32::from(i16::from_le_bytes([prev, byte_buf[0]])) / 32768.0;
-            frame_f32.push(sample);
             pos = 1;
-            if frame_f32.len() == VAD_FRAME_SAMPLES {
-                processed_samples += frame_f32.len() as u64;
-                let speech = vad.is_speech(&frame_f32);
-                if let Some(seg) = chunker.push_frame(&frame_f32, speech) {
-                    chunk_index += 1;
-                    on_progress(ChunkTranscodeProgress {
-                        chunk_index,
-                        processed_samples,
-                        total_samples,
-                    });
-                    decode_and_push_chunk(
-                        provider,
-                        seg,
-                        &language_hint,
-                        &hotwords,
-                        &mut parts,
-                        &mut detected_language,
-                        &mut provider_id,
-                    )
-                    .await?;
-                }
-                frame_f32.clear();
+            if let Some(stats) = push_sample_and_maybe_decode(
+                sample,
+                &mut frame_f32,
+                &mut processed_samples,
+                &mut vad,
+                &mut chunker,
+                provider,
+                options,
+                &language_hint,
+                &hotwords,
+                total_samples,
+                &mut chunk_index,
+                &mut on_progress,
+                &mut parts,
+                &mut detected_language,
+                &mut provider_id,
+            )
+            .await?
+            {
+                peak_dbfs = peak_dbfs.max(stats.peak_dbfs);
+                max_rms_dbfs = max_rms_dbfs.max(stats.rms_dbfs);
+                max_gain_db = max_gain_db.max(stats.gain_applied_db);
             }
         }
 
         while pos + 1 < n {
             let sample =
                 f32::from(i16::from_le_bytes([byte_buf[pos], byte_buf[pos + 1]])) / 32768.0;
-            frame_f32.push(sample);
             pos += 2;
-            if frame_f32.len() == VAD_FRAME_SAMPLES {
-                processed_samples += frame_f32.len() as u64;
-                let speech = vad.is_speech(&frame_f32);
-                if let Some(seg) = chunker.push_frame(&frame_f32, speech) {
-                    chunk_index += 1;
-                    on_progress(ChunkTranscodeProgress {
-                        chunk_index,
-                        processed_samples,
-                        total_samples,
-                    });
-                    decode_and_push_chunk(
-                        provider,
-                        seg,
-                        &language_hint,
-                        &hotwords,
-                        &mut parts,
-                        &mut detected_language,
-                        &mut provider_id,
-                    )
-                    .await?;
-                }
-                frame_f32.clear();
+            if let Some(stats) = push_sample_and_maybe_decode(
+                sample,
+                &mut frame_f32,
+                &mut processed_samples,
+                &mut vad,
+                &mut chunker,
+                provider,
+                options,
+                &language_hint,
+                &hotwords,
+                total_samples,
+                &mut chunk_index,
+                &mut on_progress,
+                &mut parts,
+                &mut detected_language,
+                &mut provider_id,
+            )
+            .await?
+            {
+                peak_dbfs = peak_dbfs.max(stats.peak_dbfs);
+                max_rms_dbfs = max_rms_dbfs.max(stats.rms_dbfs);
+                max_gain_db = max_gain_db.max(stats.gain_applied_db);
             }
         }
         if pos < n {
@@ -404,75 +1024,158 @@ pub async fn transcribe_pcm16_reader_chunked<P: SttProvider + ?Sized, R: Read>(
     if !frame_f32.is_empty() {
         processed_samples += frame_f32.len() as u64;
         let speech = energy_is_speech(&frame_f32);
-        if let Some(seg) = chunker.push_frame(&frame_f32, speech) {
-            chunk_index += 1;
-            on_progress(ChunkTranscodeProgress {
-                chunk_index,
-                processed_samples,
-                total_samples,
-            });
-            decode_and_push_chunk(
+        if let Some(win) = chunker.push_frame_window(&frame_f32, speech) {
+            let stats = report_and_decode_window(
                 provider,
-                seg,
+                win,
+                options,
                 &language_hint,
                 &hotwords,
+                processed_samples,
+                total_samples,
+                &mut chunk_index,
+                &mut on_progress,
                 &mut parts,
                 &mut detected_language,
                 &mut provider_id,
             )
             .await?;
+            peak_dbfs = peak_dbfs.max(stats.peak_dbfs);
+            max_rms_dbfs = max_rms_dbfs.max(stats.rms_dbfs);
+            max_gain_db = max_gain_db.max(stats.gain_applied_db);
         }
     }
-    if let Some(last) = chunker.flush() {
-        chunk_index += 1;
-        on_progress(ChunkTranscodeProgress {
-            chunk_index,
-            processed_samples,
-            total_samples,
-        });
-        decode_and_push_chunk(
+    if let Some(last) = chunker.flush_window() {
+        let stats = report_and_decode_window(
             provider,
             last,
+            options,
             &language_hint,
             &hotwords,
+            processed_samples,
+            total_samples,
+            &mut chunk_index,
+            &mut on_progress,
             &mut parts,
             &mut detected_language,
             &mut provider_id,
         )
         .await?;
+        peak_dbfs = peak_dbfs.max(stats.peak_dbfs);
+        max_rms_dbfs = max_rms_dbfs.max(stats.rms_dbfs);
+        max_gain_db = max_gain_db.max(stats.gain_applied_db);
     }
 
+    let audio_duration_ms =
+        (total_samples.unwrap_or(processed_samples) * 1000) / DICTATION_SAMPLE_RATE as u64;
+    log_dictation_audio_stats(
+        audio_duration_ms,
+        AudioGainStats {
+            peak_dbfs,
+            rms_dbfs: max_rms_dbfs,
+            gain_applied_db: max_gain_db,
+        },
+        chunk_index,
+    );
+
     Ok(TranscriptResult {
-        text: parts.join(" "),
+        text: join_window_transcripts(&parts),
         detected_language: detected_language.or(language_hint),
         provider_id,
         latency_ms: started.elapsed().as_millis() as u64,
     })
 }
 
-async fn decode_and_push_chunk<P: SttProvider + ?Sized>(
+#[allow(clippy::too_many_arguments)]
+async fn push_sample_and_maybe_decode<P: SttProvider + ?Sized>(
+    sample: f32,
+    frame_f32: &mut Vec<f32>,
+    processed_samples: &mut u64,
+    vad: &mut FrameVad,
+    chunker: &mut DictationChunker,
     provider: &P,
-    chunk: Vec<f32>,
+    options: ChunkedTranscribeOptions,
     language_hint: &Option<String>,
     hotwords: &[String],
-    parts: &mut Vec<String>,
+    total_samples: Option<u64>,
+    chunk_index: &mut usize,
+    on_progress: &mut impl FnMut(ChunkTranscodeProgress),
+    parts: &mut Vec<(String, bool)>,
     detected_language: &mut Option<String>,
     provider_id: &mut String,
-) -> Result<(), VoiceError> {
+) -> Result<Option<AudioGainStats>, VoiceError> {
+    frame_f32.push(sample);
+    if frame_f32.len() < VAD_FRAME_SAMPLES {
+        return Ok(None);
+    }
+    *processed_samples += frame_f32.len() as u64;
+    let speech = vad.is_speech(frame_f32);
+    let stats = if let Some(win) = chunker.push_frame_window(frame_f32, speech) {
+        Some(
+            report_and_decode_window(
+                provider,
+                win,
+                options,
+                language_hint,
+                hotwords,
+                *processed_samples,
+                total_samples,
+                chunk_index,
+                on_progress,
+                parts,
+                detected_language,
+                provider_id,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    frame_f32.clear();
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn report_and_decode_window<P: SttProvider + ?Sized>(
+    provider: &P,
+    win: AudioWindow,
+    options: ChunkedTranscribeOptions,
+    language_hint: &Option<String>,
+    hotwords: &[String],
+    processed_samples: u64,
+    total_samples: Option<u64>,
+    chunk_index: &mut usize,
+    on_progress: &mut impl FnMut(ChunkTranscodeProgress),
+    parts: &mut Vec<(String, bool)>,
+    detected_language: &mut Option<String>,
+    provider_id: &mut String,
+) -> Result<AudioGainStats, VoiceError> {
+    *chunk_index += 1;
+    on_progress(ChunkTranscodeProgress {
+        chunk_index: *chunk_index,
+        processed_samples,
+        total_samples,
+    });
+    let mut buf = if options.is_whisper {
+        compress_long_dead_silence_for_whisper(&win.samples)
+    } else {
+        win.samples
+    };
+    let stats = normalize_dictation_gain(&mut buf);
     let req = SttRequest {
         language_hint: language_hint.clone(),
         hotwords: hotwords.to_vec(),
     };
-    let res = provider.transcribe_16khz(&chunk, &req).await?;
+    let res = provider.transcribe_16khz(&buf, &req).await?;
     *provider_id = res.provider_id;
     if detected_language.is_none() {
         *detected_language = res.detected_language;
     }
     let trimmed = res.text.trim();
     if !trimmed.is_empty() {
-        parts.push(trimmed.to_owned());
+        parts.push((trimmed.to_owned(), win.split_mid_thought));
     }
-    Ok(())
+    Ok(stats)
 }
 
 /// Outcome of [`polish_text_safely`].
@@ -524,7 +1227,6 @@ pub fn split_text_for_polish(text: &str, max_words_per_chunk: usize) -> Vec<Stri
             chunks.push(std::mem::take(&mut current));
             current_words = 0;
         }
-        // Single long paragraph: split cleanly by whitespace words.
         let mut words = p.split_whitespace();
         loop {
             let mut piece = String::new();
@@ -811,5 +1513,261 @@ mod tests {
         .await;
         assert_eq!(huge_outcome.text, huge_text);
         assert!(huge_outcome.polish_note.is_some());
+    }
+
+    fn synth_sine(len: usize, freq_hz: f32, peak_amp: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / DICTATION_SAMPLE_RATE as f32;
+                peak_amp * (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn eighty_six_second_mixed_volume_clip_produces_3_to_5_lossless_windows() {
+        // Reproduces the real 86-second dictation profile:
+        // - 0..10 s: quiet speech (~-26 dBFS RMS -> peak ~0.0707)
+        // - 10..30 s: quiet speech (~-26 dBFS) with 1.5 s pauses
+        // - 30..86 s: louder speech (~-14 dBFS) with natural 1 s pauses
+        let quiet_peak = 0.05 * std::f32::consts::SQRT_2; // -26 dBFS RMS
+        let loud_peak = 0.20 * std::f32::consts::SQRT_2; // -14 dBFS RMS
+
+        let mut audio = Vec::with_capacity(DICTATION_SAMPLE_RATE * 86);
+        // First 10 s quiet speech (split with tiny 150 ms micro-breaths, no long pauses).
+        for _ in 0..5 {
+            audio.extend(synth_sine(
+                (DICTATION_SAMPLE_RATE * 185) / 100,
+                220.0,
+                quiet_peak,
+            ));
+            audio.extend(std::iter::repeat_n(
+                0.0f32,
+                (DICTATION_SAMPLE_RATE * 15) / 100,
+            ));
+        }
+        // Next 20 s quiet speech with 1.5 s pauses: 4 x (3.5 s speech + 1.5 s pause) = 20 s.
+        for _ in 0..4 {
+            audio.extend(synth_sine(
+                (DICTATION_SAMPLE_RATE * 35) / 10,
+                240.0,
+                quiet_peak,
+            ));
+            audio.extend(std::iter::repeat_n(
+                0.0f32,
+                (DICTATION_SAMPLE_RATE * 15) / 10,
+            ));
+        }
+        // Final 56 s louder speech: 8 x (6 s speech + 1 s pause) = 56 s.
+        for _ in 0..8 {
+            audio.extend(synth_sine(DICTATION_SAMPLE_RATE * 6, 260.0, loud_peak));
+            audio.extend(std::iter::repeat_n(0.0f32, DICTATION_SAMPLE_RATE));
+        }
+        assert_eq!(audio.len(), DICTATION_SAMPLE_RATE * 86);
+
+        // Verify direct windowing produces 3..=5 windows covering 100% of samples 0..total_samples.
+        let windows = split_16khz_into_windows(&audio, None);
+        assert!(
+            (3..=5).contains(&windows.len()),
+            "expected 3..=5 lossless windows for 86s audio, got {}",
+            windows.len()
+        );
+        assert!(
+            windows
+                .iter()
+                .all(|w| w.samples.len() <= MAX_DECODE_CHUNK_SAMPLES),
+            "every window must stay <= 28s"
+        );
+
+        // Verify exact timeline coverage [0 .. audio.len()) with zero dropped spans.
+        let mut chunker = DictationChunker::new();
+        let mut chunker_lens: Vec<usize> = Vec::new();
+        for frame in audio.chunks(VAD_FRAME_SAMPLES) {
+            if let Some(w) = chunker.push_frame_window(frame, energy_is_speech(frame)) {
+                chunker_lens.push(w.samples.len());
+            }
+        }
+        if let Some(last) = chunker.flush_window() {
+            chunker_lens.push(last.samples.len());
+        }
+        assert_eq!(chunker_lens.len(), windows.len());
+
+        // Check actual sample-by-sample overlap continuity against original `audio`.
+        // Note: first window starts at offset 0 and covers at least the entire first 16 s (including opening 10 s).
+        assert!(windows[0].samples.len() >= DICTATION_SAMPLE_RATE * 16);
+        assert_eq!(
+            &windows[0].samples[..DICTATION_SAMPLE_RATE * 10],
+            &audio[..DICTATION_SAMPLE_RATE * 10]
+        );
+
+        let overlap_samples = BOUNDARY_MARGIN_FRAMES * 2 * VAD_FRAME_SAMPLES;
+        let mut covered_end = windows[0].samples.len();
+        for w in &windows[1..] {
+            let win_start = covered_end.saturating_sub(overlap_samples);
+            assert_eq!(
+                &w.samples[..overlap_samples],
+                &audio[win_start..covered_end],
+                "window boundary must overlap losslessly without gaps"
+            );
+            covered_end = win_start + w.samples.len();
+        }
+        assert_eq!(
+            covered_end,
+            audio.len(),
+            "windows must cover 100% of 0..total_samples"
+        );
+
+        // Also verify chunked STT pipeline runs 3..=5 chunks (NOT 20+ fragments).
+        let lengths = Arc::new(Mutex::new(Vec::new()));
+        let provider = RecordingStt {
+            chunk_lengths: Arc::clone(&lengths),
+        };
+        let _ = transcribe_16khz_chunked(
+            &provider,
+            &audio,
+            Some("en".into()),
+            Vec::new(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect("86s chunked stt");
+        let recorded = lengths.lock().expect("lock");
+        assert!((3..=5).contains(&recorded.len()));
+    }
+
+    #[tokio::test]
+    async fn twenty_two_second_clip_with_pauses_produces_single_chunk() {
+        // 22-second clip containing multiple 2-second pauses:
+        // 4 x (3.5 s speech + 2.0 s pause) = 22.0 s.
+        let mut audio = Vec::with_capacity(DICTATION_SAMPLE_RATE * 22);
+        for _ in 0..4 {
+            audio.extend(synth_sine((DICTATION_SAMPLE_RATE * 35) / 10, 220.0, 0.15));
+            audio.extend(std::iter::repeat_n(0.0f32, DICTATION_SAMPLE_RATE * 2));
+        }
+        assert_eq!(audio.len(), DICTATION_SAMPLE_RATE * 22);
+
+        let chunks = split_16khz_into_chunks(&audio, None);
+        assert_eq!(chunks.len(), 1, "expected single chunk for 22s <= 28s");
+        assert_eq!(chunks[0].len(), audio.len());
+
+        // Also verify streaming PCM16 reader emits exactly 1 chunk for 22 s.
+        let mut pcm_bytes = Vec::with_capacity(audio.len() * 2);
+        for &s in &audio {
+            let sample = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let lengths = Arc::new(Mutex::new(Vec::new()));
+        let provider = RecordingStt {
+            chunk_lengths: Arc::clone(&lengths),
+        };
+        let _ = transcribe_pcm16_reader_chunked(
+            &provider,
+            std::io::Cursor::new(pcm_bytes),
+            Some(audio.len() as u64),
+            Some("en".into()),
+            Vec::new(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect("22s pcm16");
+        let recorded = lengths.lock().expect("lock");
+        assert_eq!(
+            recorded.len(),
+            1,
+            "streaming <= 28s must produce exactly 1 chunk"
+        );
+        assert_eq!(recorded[0], audio.len());
+    }
+
+    #[test]
+    fn safe_gain_normalizer_lifts_quiet_speech_without_clipping_or_boosting_silence() {
+        // 1. Quiet speech (-26 dBFS RMS -> peak ~0.0707): lifted smoothly without clipping.
+        let mut quiet = synth_sine(
+            DICTATION_SAMPLE_RATE * 2,
+            220.0,
+            0.05 * std::f32::consts::SQRT_2,
+        );
+        let before_rms = frame_rms(&quiet);
+        let stats = normalize_dictation_gain(&mut quiet);
+        let after_rms = frame_rms(&quiet);
+        let after_peak = frame_peak(&quiet);
+        assert!(stats.gain_applied_db > 4.0 && stats.gain_applied_db <= 14.0);
+        assert!(after_rms > before_rms * 1.8);
+        assert!(
+            after_peak <= 0.85,
+            "peak must remain <= 0.85, got {after_peak}"
+        );
+
+        // 2. Quiet speech with a high transient spike (0.50): peak cap prevents clipping.
+        let mut spiky = synth_sine(DICTATION_SAMPLE_RATE * 2, 220.0, 0.07);
+        spiky[1000] = 0.50;
+        let spiky_stats = normalize_dictation_gain(&mut spiky);
+        assert!(spiky_stats.gain_applied_db > 0.0);
+        assert!(frame_peak(&spiky) <= 0.85);
+
+        // 3. Pure near-zero silence / noise floor (-66 dBFS): NOT boosted.
+        let mut silence = synth_sine(DICTATION_SAMPLE_RATE * 2, 60.0, 0.0005);
+        let sil_stats = normalize_dictation_gain(&mut silence);
+        assert_eq!(sil_stats.gain_applied_db, 0.0);
+        assert!(frame_peak(&silence) < 0.001);
+
+        // 4. Digital zero silence: NOT boosted.
+        let mut zeros = vec![0.0f32; DICTATION_SAMPLE_RATE];
+        let zero_stats = normalize_dictation_gain(&mut zeros);
+        assert_eq!(zero_stats.gain_applied_db, 0.0);
+        assert_eq!(frame_peak(&zeros), 0.0);
+
+        // 5. Already loud speech (-14 dBFS): untouched.
+        let mut loud = synth_sine(DICTATION_SAMPLE_RATE * 2, 220.0, 0.30);
+        let loud_stats = normalize_dictation_gain(&mut loud);
+        assert_eq!(loud_stats.gain_applied_db, 0.0);
+    }
+
+    #[test]
+    fn whisper_silence_cap_trims_long_dead_silence_but_preserves_quiet_speech() {
+        let quiet_speech = synth_sine(DICTATION_SAMPLE_RATE * 2, 220.0, 0.05);
+        let dead_silence = vec![0.0f32; DICTATION_SAMPLE_RATE * 6];
+        let mut audio = Vec::new();
+        audio.extend_from_slice(&quiet_speech);
+        audio.extend_from_slice(&dead_silence);
+        audio.extend_from_slice(&quiet_speech);
+
+        let out = compress_long_dead_silence_for_whisper(&audio);
+        // 2 s speech + ~0.8 s capped silence + 2 s speech = ~4.8 s (vs 10 s input).
+        assert!(out.len() > DICTATION_SAMPLE_RATE * 4);
+        assert!(out.len() < DICTATION_SAMPLE_RATE * 5 + 2048);
+    }
+
+    #[test]
+    fn join_window_transcripts_smooths_mid_thought_splits_and_dedups_overlap() {
+        let joined = join_window_transcripts(&[
+            ("In fact, it should.".into(), true),
+            ("Describe a feature.".into(), true),
+            ("And not.".into(), true),
+            ("Be an action for the customer at all.".into(), false),
+        ]);
+        assert_eq!(
+            joined,
+            "In fact, it should describe a feature and not be an action for the customer at all."
+        );
+
+        let deduped = join_window_transcripts(&[
+            ("give every passenger a clear, private divest.".into(), true),
+            ("Divest spot in the queue.".into(), false),
+        ]);
+        assert_eq!(
+            deduped,
+            "give every passenger a clear, private divest spot in the queue."
+        );
+
+        // Preserves proper nouns and "I" across splits.
+        let proper = join_window_transcripts(&[
+            ("Take a look at".into(), true),
+            ("Daifuku SSL fact sheet.".into(), false),
+            ("I think so.".into(), false),
+        ]);
+        assert_eq!(proper, "Take a look at Daifuku SSL fact sheet. I think so.");
     }
 }

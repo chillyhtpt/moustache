@@ -56,7 +56,7 @@ export function SettingsPage({
       <div className="page-head">
         <h1 className="page-title">Settings</h1>
       </div>
-      <div className="settings">
+      <div className="settings-layout">
         <nav className="settings-nav" aria-label="Settings sections">
           {SECTIONS.map((s) => (
             <button
@@ -72,7 +72,7 @@ export function SettingsPage({
             Run Setup Wizard
           </button>
         </nav>
-        <div>
+        <div className="settings-content">
           {section === "general" && <GeneralSection />}
           {section === "microphone" && <MicrophoneSection />}
           {section === "voices" && <VoicesSection onOpenModels={() => onSection("models")} />}
@@ -88,12 +88,12 @@ export function SettingsPage({
 
 function SettingRow({ title, sub, children }: { title: string; sub?: string; children: React.ReactNode }) {
   return (
-    <div className="row-between" style={{ padding: "6px 0" }}>
-      <div>
+    <div className="settings-row">
+      <div className="settings-row-info">
         <div style={{ fontWeight: 600 }}>{title}</div>
-        {sub && <div className="small muted">{sub}</div>}
+        {sub && <div className="small muted settings-row-sub">{sub}</div>}
       </div>
-      <div style={{ flex: "none" }}>{children}</div>
+      <div className="settings-row-control">{children}</div>
     </div>
   );
 }
@@ -140,23 +140,30 @@ function IntegrationsSection() {
 
   return (
     <div className="stack">
-      <div className="card">
+      <div className="card settings-card">
         <h3 className="card-title">Use Moustache from coding agents</h3>
         <p className="card-sub">
           moustache-cli transcribes recordings, checks audio quality and searches your meetings and dictations. It runs
           offline on this computer, with the same models and history as this app.
         </p>
-        <div className="row" style={{ marginTop: 10, gap: 6 }}>
+        <div className="row" style={{ marginTop: 10, gap: 6, flexWrap: "wrap" }}>
           {info?.cliPath ? (
-            <span className="pill pill-success">Installed: {info.cliPath}</span>
+            <span
+              className="pill pill-success settings-path"
+              style={{ whiteSpace: "normal", maxWidth: "100%" }}
+            >
+              Installed: {info.cliPath}
+            </span>
           ) : (
-            <span className="pill">Installed with the Moustache installer (on your PATH as moustache-cli)</span>
+            <span className="pill" style={{ whiteSpace: "normal", maxWidth: "100%" }}>
+              Installed with the Moustache installer (on your PATH as moustache-cli)
+            </span>
           )}
         </div>
       </div>
-      <div className="card">
-        <div className="row-between">
-          <div>
+      <div className="card settings-card">
+        <div className="row-between" style={{ flexWrap: "wrap", gap: 12 }}>
+          <div style={{ flex: "1 1 240px", minWidth: 0 }}>
             <h3 className="card-title">Claude Code (MCP)</h3>
             <p className="card-sub">Connect once for all projects (`--scope user`) or copy the command below.</p>
           </div>
@@ -173,7 +180,7 @@ function IntegrationsSection() {
           get_diagnostics. Other MCP clients start the same command: moustache-cli mcp.
         </p>
       </div>
-      <div className="card">
+      <div className="card settings-card">
         <h3 className="card-title">Terminal and scripts</h3>
         <CommandLine text={exampleCmd} />
         <p className="hint">
@@ -213,7 +220,7 @@ function GeneralSection() {
       {info?.wisprFlowDetected && (
         <div className="banner">
           <Icon name="help" />
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <strong>Wispr Flow is also installed on this PC.</strong>
             <div className="small muted">
               Both apps can compete for the Caps Lock key if active at the same time. Quit Wispr Flow or choose a different
@@ -222,7 +229,7 @@ function GeneralSection() {
           </div>
         </div>
       )}
-      <div className="card">
+      <div className="card settings-card">
         <h3 className="card-title">Your dictation key</h3>
         <p className="card-sub">One key does everything.</p>
         <div className="grid-2" style={{ marginTop: 14 }}>
@@ -555,8 +562,8 @@ function VoicesSection({ onOpenModels }: { onOpenModels: () => void }) {
         </div>
       )}
 
-      <div className="card">
-        <div className="row-between" style={{ alignItems: "flex-start" }}>
+      <div className="card settings-card">
+        <div className="row-between" style={{ alignItems: "flex-start", flexWrap: "wrap" }}>
           <div>
             <h3 className="card-title">Voice Profiles</h3>
             <p className="card-sub">
@@ -614,8 +621,8 @@ function VoicesSection({ onOpenModels }: { onOpenModels: () => void }) {
       ) : (
         <div className="stack">
           {profiles.map((p) => (
-            <div key={p.id} className="card">
-              <div className="row-between" style={{ gap: 10 }}>
+            <div key={p.id} className="card settings-card">
+              <div className="row-between" style={{ gap: 10, flexWrap: "wrap" }}>
                 <div style={{ minWidth: 0 }}>
                   {renamingId === p.id ? (
                     <form
@@ -725,7 +732,7 @@ function VoicesSection({ onOpenModels }: { onOpenModels: () => void }) {
                     <div className="small muted">No individual samples stored.</div>
                   ) : (
                     samples.map((s) => (
-                      <div key={s.id} className="row-between small">
+                      <div key={s.id} className="row-between small" style={{ flexWrap: "wrap", gap: 8 }}>
                         <span>
                           Clip · {((s.durationMs ?? 0) / 1000).toFixed(1)}s · {formatShortDate(s.createdAt)}{" "}
                           {formatClock(s.createdAt)}
@@ -822,7 +829,7 @@ function VoicesSection({ onOpenModels }: { onOpenModels: () => void }) {
 function MicrophoneSection() {
   const { settings, saveSettings, devices, refreshDevices } = useApp();
   return (
-    <div className="card stack">
+    <div className="card settings-card stack">
       <div>
         <label className="label" htmlFor="mic">
           Microphone
@@ -831,6 +838,7 @@ function MicrophoneSection() {
           <select
             id="mic"
             className="select"
+            style={{ flex: 1, minWidth: 0 }}
             value={settings.selectedInputDevice ?? ""}
             onChange={(e) => saveSettings({ selectedInputDevice: e.target.value || null })}
           >
@@ -871,10 +879,10 @@ function PackCard({
   const status = packStatus(models, ids);
   const progress = packProgress(ids);
   return (
-    <div className="card">
-      <div className="row-between">
-        <div>
-          <div className="row" style={{ gap: 8 }}>
+    <div className="card settings-card">
+      <div className="row-between" style={{ flexWrap: "wrap", gap: 12 }}>
+        <div style={{ flex: "1 1 240px", minWidth: 0 }}>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <h3 className="card-title">{title}</h3>
             {badge && <span className="pill">{badge}</span>}
             {status.installed && <span className="pill pill-success">Installed</span>}
@@ -883,7 +891,7 @@ function PackCard({
             {description} {formatBytes(status.total)}.
           </p>
         </div>
-        <div className="row">
+        <div className="settings-actions">
           {progress ? (
             <button type="button" className="btn btn-sm" onClick={() => cancelPack(ids)}>
               Cancel
@@ -945,9 +953,9 @@ function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
         description="Speech recognition for 25 European languages, including English, Dutch and Portuguese. Runs offline."
         ids={CORE_VOICE_PACK}
       />
-      <div className="card">
-        <div className="row-between">
-          <div>
+      <div className="card settings-card">
+        <div className="row-between" style={{ flexWrap: "wrap", gap: 12 }}>
+          <div style={{ flex: "1 1 240px", minWidth: 0 }}>
             <h3 className="card-title">Built-In Local AI Polish</h3>
             <p className="card-sub">
               Cleans up punctuation and filler words on your computer. Choose a size below.
@@ -992,7 +1000,7 @@ function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
         description="Tells voices apart in meetings and recognises people you named before. Loaded only during and right after a meeting."
         ids={MEETING_PACK}
       />
-      <div className="card">
+      <div className="card settings-card">
         <SettingRow
           title="Offer notes when a call starts"
           sub="Moustache checks which app uses your microphone (Teams, Zoom, Meet, Slack, Discord, Webex). It never listens until you click Take notes."
@@ -1014,7 +1022,7 @@ function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
           />
         </SettingRow>
       </div>
-      <div className="card">
+      <div className="card settings-card">
         <label className="label" htmlFor="lang">
           Language you speak
         </label>
@@ -1111,7 +1119,7 @@ function PolishSection() {
       ))}
 
       {llm.preset === "local" && (
-        <div className="card stack">
+        <div className="card settings-card stack">
           <div>
             <span className="label">Model size</span>
             <div className="segmented">
@@ -1144,9 +1152,9 @@ function PolishSection() {
       {llm.preset === "ollama" && <OllamaCard llm={llm} setLlm={setLlm} />}
 
       {llm.preset !== "off" && (
-        <div className="card">
-          <div className="row-between">
-            <div>
+        <div className="card settings-card">
+          <div className="row-between" style={{ flexWrap: "wrap", gap: 12 }}>
+            <div style={{ flex: "1 1 220px", minWidth: 0 }}>
               <h3 className="card-title">Test AI Polish</h3>
               <p className="card-sub">Runs one cleanup with your choice above.</p>
             </div>
@@ -1194,16 +1202,17 @@ function OpenRouterCard({
   const shown = models.filter((m) => m.toLowerCase().includes(filter.toLowerCase())).slice(0, 200);
 
   return (
-    <div className="card stack">
+    <div className="card settings-card stack">
       <div>
         <label className="label" htmlFor="or-key">
           OpenRouter key
         </label>
-        <div className="row">
+        <div className="row" style={{ flexWrap: "wrap" }}>
           <input
             id="or-key"
             type="password"
             className="input"
+            style={{ flex: "1 1 180px", minWidth: 0 }}
             placeholder={hasKey ? "Saved in Windows Credential Manager" : "sk-or-..."}
             value={key}
             onChange={(e) => setKey(e.target.value)}
@@ -1313,9 +1322,9 @@ function OllamaCard({
   }, [llm.ollamaBaseUrl]);
 
   return (
-    <div className="card stack">
-      <div className="row-between">
-        <div>
+    <div className="card settings-card stack">
+      <div className="row-between" style={{ flexWrap: "wrap", gap: 12 }}>
+        <div style={{ flex: "1 1 220px", minWidth: 0 }}>
           <h3 className="card-title">Ollama</h3>
           <p className="card-sub">
             {error
@@ -1440,9 +1449,9 @@ function UpdatesSection() {
 
   return (
     <div className="stack">
-      <div className="card">
-        <div className="row-between">
-          <div>
+      <div className="card settings-card">
+        <div className="row-between" style={{ flexWrap: "wrap", gap: 12 }}>
+          <div style={{ flex: "1 1 220px", minWidth: 0 }}>
             <h3 className="card-title">Moustache {info?.version ?? ""}</h3>
             <p className="card-sub">Updates keep your models, history and settings.</p>
           </div>
@@ -1454,7 +1463,7 @@ function UpdatesSection() {
         {checked && <p className="hint">{checked}</p>}
         {update && (
           <div className="banner" style={{ marginTop: 14, marginBottom: 0, display: "block" }}>
-            <div className="row-between">
+            <div className="row-between" style={{ flexWrap: "wrap", gap: 10 }}>
               <strong>Version {update.version} is available</strong>
               <button
                 type="button"
@@ -1499,7 +1508,7 @@ function UpdatesSection() {
         </SettingRow>
       </div>
 
-      <div className="card">
+      <div className="card settings-card">
         <SettingRow
           title="Diagnostics & crash logs"
           sub={
@@ -1508,7 +1517,7 @@ function UpdatesSection() {
               : "No transcripts or keys are ever included in diagnostics."
           }
         >
-          <div className="row" style={{ gap: 6 }}>
+          <div className="settings-actions">
             <button
               type="button"
               className="btn btn-sm"

@@ -1,5 +1,5 @@
-//! Unified ONNX voice runtime (`sherpa-onnx` v2.0.3 C-API + `ort` v2),
-//! verified model manifest & lifecycle management, VAD/Smart-Turn pipeline,
+//! Unified ONNX voice runtime (`sherpa-onnx` v2.0.3 C-API),
+//! verified model manifest & lifecycle management, Silero VAD pipeline,
 //! STT providers (Parakeet TDT v3 / Whisper Turbo / BYOK cloud), and
 //! AI Polish providers (Built-In Local AI via `llama.cpp`, OpenRouter, Ollama).
 
@@ -16,10 +16,14 @@ pub mod vad;
 pub mod vbx;
 
 pub use chunked::{
-    CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress, DICTATION_SAMPLE_RATE, DictationChunker,
-    FrameVad, MAX_DECODE_CHUNK_SAMPLES, SAFE_POLISH_MAX_WORDS, SafePolishOutcome,
-    polish_text_safely, split_16khz_into_chunks, split_text_for_polish, transcribe_16khz_chunked,
-    transcribe_pcm16_reader_chunked,
+    AudioGainStats, AudioWindow, CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress,
+    ChunkedTranscribeOptions, DICTATION_SAMPLE_RATE, DictationChunker, FrameVad,
+    MAX_DECODE_CHUNK_SAMPLES, SAFE_POLISH_MAX_WORDS, SafePolishOutcome,
+    compress_long_dead_silence_for_whisper, join_window_transcripts, log_dictation_audio_stats,
+    normalize_dictation_gain, polish_text_safely, split_16khz_into_chunks,
+    split_16khz_into_windows, split_text_for_polish, transcribe_16khz_chunked,
+    transcribe_16khz_chunked_with_options, transcribe_pcm16_reader_chunked,
+    transcribe_pcm16_reader_chunked_with_options,
 };
 
 pub use diarization::{
@@ -39,9 +43,7 @@ pub use llm::{
 };
 pub use local_llm::{LOCAL_MODEL_LOAD_TIMEOUT, LocalLlmEngine, LocalLlmProvider};
 pub use manifest::{ModelArtifact, ModelId, ModelSpec, ResidencyTier, verified_manifest};
-pub use sherpa_ffi::{
-    recommended_cpu_threads, resolve_runtime_library, resolve_shared_onnxruntime_path,
-};
+pub use sherpa_ffi::{recommended_cpu_threads, resolve_runtime_library};
 pub use speaker::{
     DEFAULT_SPEAKER_MATCH_MARGIN, DEFAULT_SPEAKER_MATCH_THRESHOLD, SpeakerMatch, SpeakerMatcher,
     cosine_similarity,
@@ -50,10 +52,7 @@ pub use stt::{
     CloudStt, CloudSttPreset, LocalParakeetStt, LocalWhisperTurboStt, SttProvider, SttRequest,
     TranscriptResult, supports_parakeet_language,
 };
-pub use vad::{
-    SileroVadSession, SmartTurnSession, TurnDecision, TurnDetector, VadDecision, VadDetector,
-    calibrate_turn_decision, extract_smart_turn_features,
-};
+pub use vad::{SileroVadSession, VadDecision, VadDetector};
 pub use vbx::{VbxParams, vbx_refine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
