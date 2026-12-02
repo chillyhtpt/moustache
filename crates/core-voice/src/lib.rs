@@ -35,7 +35,7 @@ pub use llm::{
     LocalLlmTier, OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT, build_cleanup_prompt,
     keyring_account_name, list_ollama_models, list_openrouter_models, migrate_legacy_llm_json,
     purge_legacy_anthropic_key, read_api_key, resolve_llm_target, sanitize_polish_output,
-    save_api_key,
+    save_api_key, should_auto_summarize,
 };
 pub use local_llm::{LOCAL_MODEL_LOAD_TIMEOUT, LocalLlmEngine, LocalLlmProvider};
 pub use manifest::{ModelArtifact, ModelId, ModelSpec, ResidencyTier, verified_manifest};

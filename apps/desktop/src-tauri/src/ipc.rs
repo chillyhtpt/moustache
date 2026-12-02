@@ -1115,6 +1115,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             crate::system::get_diagnostics_report,
             crate::system::acknowledge_crash_report,
             crate::system::export_diagnostics_zip,
+            crate::system::log_frontend_error,
             crate::system::connect_claude_code,
             crate::system::clear_downloaded_models,
             crate::system::uninstall_moustache,

@@ -22,7 +22,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{JoinHandle, ThreadId};
@@ -39,10 +39,10 @@ use crate::{AecProcessor, AudioError, PreallocatedAudioRing, RingConsumer, TARGE
 pub const MEETING_FRAME_SAMPLES: usize = AEC_FRAME_SAMPLES;
 /// How long a mic frame waits for loopback before the loopback is zero-filled (200 ms).
 pub const MAX_LOOPBACK_LAG_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 5;
-/// How far loopback may run ahead of the mic before its oldest samples are dropped (400 ms).
-pub const MAX_LOOPBACK_LEAD_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 2 / 5;
-/// Upper bound of each aligner queue (2 s).
-const MAX_ALIGNER_QUEUE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 2;
+/// How far loopback may run ahead of the mic before its oldest samples are dropped (2 s).
+pub const MAX_LOOPBACK_LEAD_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 2;
+/// Upper bound of each aligner queue (4 s).
+const MAX_ALIGNER_QUEUE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 4;
 /// Upper bound of frames waiting for `on_frame` (3 s).
 const MAX_PENDING_FRAMES: usize = 300;
 /// 16 kHz loopback ring between the loopback thread and the worker (5 s).
@@ -81,6 +81,7 @@ pub struct MeetingFrame {
 /// Running meeting capture. Dropping it is the same as [`MeetingCaptureHandle::stop`].
 pub struct MeetingCaptureHandle {
     stop: Arc<AtomicBool>,
+    remote_segments: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     loopback: Option<JoinHandle<()>>,
     delivery: Option<JoinHandle<()>>,
@@ -89,6 +90,16 @@ pub struct MeetingCaptureHandle {
 }
 
 impl MeetingCaptureHandle {
+    /// Records one detected remote speech segment for loopback telemetry.
+    pub fn record_remote_segment(&self) {
+        self.remote_segments.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns a clonable handle to the remote-segment telemetry counter.
+    pub fn remote_segments_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.remote_segments)
+    }
+
     /// Stops and closes every OS stream and joins all capture threads.
     ///
     /// Frames already queued are still delivered before this returns. When called
@@ -140,12 +151,14 @@ pub fn start_meeting_capture(
         None
     };
     let stop = Arc::new(AtomicBool::new(false));
+    let remote_segments = Arc::new(AtomicU64::new(0));
 
     // Loopback first: on unsupported platforms this fails before the mic opens.
     let (loopback, lb_cons) = if online {
         let (lb_prod, lb_cons) =
             PreallocatedAudioRing::with_capacity_samples(LOOPBACK_RING_SAMPLES);
-        let handle = spawn_process_loopback(lb_prod, Arc::clone(&stop))?;
+        let handle =
+            spawn_process_loopback(lb_prod, Arc::clone(&stop), Arc::clone(&remote_segments))?;
         (Some(handle), Some(lb_cons))
     } else {
         (None, None)
@@ -154,6 +167,7 @@ pub fn start_meeting_capture(
     let queue = Arc::new(FrameQueue::new(MAX_PENDING_FRAMES));
     let mut handle = MeetingCaptureHandle {
         stop: Arc::clone(&stop),
+        remote_segments,
         worker: None,
         loopback,
         delivery: None,
@@ -229,7 +243,7 @@ impl WorkerCtx {
     fn run_inner(&mut self, ready: mpsc::Sender<Result<(), AudioError>>) {
         let (mic_prod, mut mic_cons) =
             PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
-        let (stream, mut resampler) =
+        let (stream, mut resampler, stream_errors) =
             match open_cpal_stream(self.device_id.as_deref(), mic_prod, Arc::clone(&self.meter)) {
                 Ok(opened) => opened,
                 Err(err) => {
@@ -248,6 +262,8 @@ impl WorkerCtx {
         let mut mic_16k: Vec<f32> = Vec::with_capacity(WORKER_DRAIN_SLICE);
         let mut phase = 0.0f32;
         let mut aec_warned = false;
+        let mut mic_started = false;
+        let mut last_logged_errors = 0u64;
 
         while !self.stop.load(Ordering::Acquire) {
             loop {
@@ -255,18 +271,41 @@ impl WorkerCtx {
                 if n == 0 {
                     break;
                 }
+                if !mic_started {
+                    mic_started = true;
+                    // Discard loopback samples buffered before the mic stream delivered its first frame.
+                    if let Some(lb) = self.lb_cons.as_mut() {
+                        lb.clear();
+                    }
+                }
                 push_meter_levels(&self.meter, &scratch[..n], &mut phase);
                 mic_16k.clear();
                 resampler.downmix_and_resample(&scratch[..n], &mut mic_16k);
                 self.aligner.push_mic(&mic_16k);
             }
             if let Some(lb) = self.lb_cons.as_mut() {
-                loop {
-                    let n = lb.pop_into(&mut scratch);
-                    if n == 0 {
-                        break;
+                if mic_started {
+                    loop {
+                        let n = lb.pop_into(&mut scratch);
+                        if n == 0 {
+                            break;
+                        }
+                        self.aligner.push_loopback(&scratch[..n]);
                     }
-                    self.aligner.push_loopback(&scratch[..n]);
+                } else {
+                    lb.clear();
+                }
+            }
+            let err_total = stream_errors.load(Ordering::Relaxed);
+            if err_total > last_logged_errors {
+                let delta = err_total - last_logged_errors;
+                if last_logged_errors == 0 || delta >= 10 {
+                    tracing::warn!(
+                        new_errors = delta,
+                        total_errors = err_total,
+                        "meeting cpal input stream reported buffer underrun/overrun"
+                    );
+                    last_logged_errors = err_total;
                 }
             }
             while let Some(mut frame) = self.aligner.next_frame() {

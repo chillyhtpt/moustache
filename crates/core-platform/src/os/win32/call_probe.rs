@@ -57,6 +57,7 @@ fn active_capture_pids() -> BTreeSet<u32> {
                 };
                 if let Ok(pid) = control2.GetProcessId()
                     && pid != 0
+                    && pid != std::process::id()
                 {
                     pids.insert(pid);
                 }

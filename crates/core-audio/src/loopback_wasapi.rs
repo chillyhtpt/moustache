@@ -8,34 +8,39 @@
 //! SPSC ring that the meeting worker drains.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, ERole,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, eCommunications,
+    eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{
     BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc,
-    CoUninitialize,
+    CoTaskMemFree, CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::Win32::System::Variant::VT_BLOB;
+use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 
-use super::{SilenceClock, decode_pcm16_bytes_to_f32, fallback_on_process_loopback_error};
+use super::{
+    LoopbackCaptureMode, LoopbackTelemetry, SilenceClock, SilenceWatchdog,
+    decode_pcm16_bytes_to_f32, fallback_on_process_loopback_error,
+};
 use crate::{AudioError, RingProducer, StreamingResampler};
 
 const LOOPBACK_RATE: u32 = 48_000;
@@ -45,10 +50,16 @@ const BITS_PER_SAMPLE: u16 = 16;
 const BUFFER_DURATION_HNS: i64 = 1_000_000;
 /// Event wait timeout. A timeout still runs the silence clock.
 const WAIT_TIMEOUT_MS: u32 = 20;
+/// Polling sleep interval when endpoint loopback runs without an event handle.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum time to wait for `ActivateAudioInterfaceAsync` to complete.
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Allowed delay behind wall clock before the thread inserts zero frames.
 const SILENCE_SLACK: Duration = Duration::from_millis(60);
+/// Watchdog window: if process loopback is 100% digital silence for this long, switch to endpoint loopback.
+const SILENCE_WATCHDOG_WINDOW: Duration = Duration::from_secs(7);
+const TELEMETRY_INITIAL_DELAY: Duration = Duration::from_secs(5);
+const TELEMETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Spawns the loopback capture thread and waits until the stream has started.
 ///
@@ -57,11 +68,12 @@ const SILENCE_SLACK: Duration = Duration::from_millis(60);
 pub(crate) fn spawn_process_loopback(
     prod: RingProducer,
     stop: Arc<AtomicBool>,
+    remote_segments: Arc<AtomicU64>,
 ) -> Result<JoinHandle<()>, AudioError> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), AudioError>>();
     let handle = std::thread::Builder::new()
         .name("moustache-meeting-loopback".into())
-        .spawn(move || loopback_thread(prod, stop, ready_tx))
+        .spawn(move || loopback_thread(prod, stop, remote_segments, ready_tx))
         .map_err(|e| AudioError::StreamOpen(format!("loopback thread spawn failed: {e}")))?;
 
     match ready_rx.recv() {
@@ -119,6 +131,7 @@ impl Drop for ComPropVariant {
 fn loopback_thread(
     prod: RingProducer,
     stop: Arc<AtomicBool>,
+    remote_segments: Arc<AtomicU64>,
     ready: Sender<Result<(), AudioError>>,
 ) {
     tracing::info!("wasapi loopback: CoInitializeEx(COINIT_MULTITHREADED)");
@@ -130,7 +143,7 @@ fn loopback_thread(
     }
     let _com = ComGuard;
     let res = catch_unwind(AssertUnwindSafe(|| {
-        run_capture(prod, &stop, &ready);
+        run_capture(prod, &stop, &remote_segments, &ready);
     }));
     if res.is_err() {
         tracing::error!("wasapi loopback thread panicked; caught at thread boundary");
@@ -141,15 +154,98 @@ fn loopback_thread(
     // Every COM object of `run_capture` is dropped here, before `_com`.
 }
 
-fn run_capture(mut prod: RingProducer, stop: &AtomicBool, ready: &Sender<Result<(), AudioError>>) {
-    let opened = match open_client() {
+#[derive(Debug, Clone, Default)]
+struct RenderEndpointsInfo {
+    e_console_id: Option<String>,
+    e_console_name: String,
+    e_communications_id: Option<String>,
+    e_communications_name: String,
+}
+
+fn read_device_id_and_name(device: &IMMDevice) -> (Option<String>, String) {
+    let id = unsafe { device.GetId() }.ok().and_then(|pwstr| {
+        let s = unsafe { pwstr.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+        s
+    });
+    let name = unsafe { device.OpenPropertyStore(STGM_READ) }
+        .ok()
+        .and_then(|store| unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok())
+        .map(ComPropVariant)
+        .and_then(|guard| unsafe {
+            let inner = &*guard.0.Anonymous.Anonymous;
+            if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                inner.Anonymous.pwszVal.to_string().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "(unknown)".to_owned());
+    (id, name)
+}
+
+fn inspect_render_endpoints() -> RenderEndpointsInfo {
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return RenderEndpointsInfo {
+            e_console_name: "(unavailable)".into(),
+            e_communications_name: "(unavailable)".into(),
+            ..Default::default()
+        };
+    };
+    let (e_console_id, e_console_name) =
+        unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .map(|d| read_device_id_and_name(&d))
+            .unwrap_or_else(|_| (None, "(none)".into()));
+    let (e_communications_id, e_communications_name) =
+        unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eCommunications) }
+            .map(|d| read_device_id_and_name(&d))
+            .unwrap_or_else(|_| (None, "(none)".into()));
+    RenderEndpointsInfo {
+        e_console_id,
+        e_console_name,
+        e_communications_id,
+        e_communications_name,
+    }
+}
+
+fn log_loopback_telemetry(
+    phase: &str,
+    mode: LoopbackCaptureMode,
+    endpoints: &RenderEndpointsInfo,
+    telemetry: &LoopbackTelemetry,
+    remote_segments: &AtomicU64,
+) {
+    tracing::info!(
+        phase,
+        loopback_mode = mode.as_str(),
+        e_console = %endpoints.e_console_name,
+        e_communications = %endpoints.e_communications_name,
+        total_packets = telemetry.total_packets,
+        silent_pct = format_args!("{:.1}", telemetry.silent_percent()),
+        peak_dbfs = format_args!("{:.1}", telemetry.peak_dbfs()),
+        rms_dbfs = format_args!("{:.1}", telemetry.rms_dbfs()),
+        remote_segments = remote_segments.load(Ordering::Relaxed),
+        "loopback telemetry"
+    );
+}
+
+fn run_capture(
+    mut prod: RingProducer,
+    stop: &AtomicBool,
+    remote_segments: &AtomicU64,
+    ready: &Sender<Result<(), AudioError>>,
+) {
+    let endpoints = inspect_render_endpoints();
+    let opened = match open_client(&endpoints) {
         Ok(opened) => opened,
         Err(err) => {
             let _ = ready.send(Err(err));
             return;
         }
     };
-    let (client, capture, event) = opened;
+    let (mut client, mut capture, mut event, mut mode) = opened;
     let mut resampler = match StreamingResampler::new(LOOPBACK_RATE, usize::from(LOOPBACK_CHANNELS))
     {
         Ok(r) => r,
@@ -159,29 +255,79 @@ fn run_capture(mut prod: RingProducer, stop: &AtomicBool, ready: &Sender<Result<
         }
     };
 
-    // SAFETY: the client is initialized and has an event handle.
+    // SAFETY: the client is initialized and has an event handle if in event mode.
     if let Err(err) = unsafe { client.Start() } {
         let _ = ready.send(Err(win_err("IAudioClient::Start", &err)));
         return;
     }
     let _ = ready.send(Ok(()));
-    tracing::info!("process loopback capture started (excluding own process tree)");
+    tracing::info!(
+        loopback_mode = mode.as_str(),
+        e_console = %endpoints.e_console_name,
+        e_communications = %endpoints.e_communications_name,
+        "loopback capture started"
+    );
 
     let started = Instant::now();
+    let mut next_telemetry_at = TELEMETRY_INITIAL_DELAY;
+    let mut telemetry = LoopbackTelemetry::default();
+    let mut watchdog = SilenceWatchdog::new(SILENCE_WATCHDOG_WINDOW);
     let mut clock = SilenceClock::new(LOOPBACK_RATE, SILENCE_SLACK);
     let mut interleaved: Vec<f32> = Vec::with_capacity(48_000);
     let mut out_16k: Vec<f32> = Vec::with_capacity(16_000);
     let mut overflow_warned = false;
 
     while !stop.load(Ordering::Acquire) {
-        // SAFETY: valid event handle owned by `event`.
-        let _ = unsafe { WaitForSingleObject(event.0, WAIT_TIMEOUT_MS) };
+        if let Some(ev) = event.as_ref() {
+            // SAFETY: valid event handle owned by `ev`.
+            let _ = unsafe { WaitForSingleObject(ev.0, WAIT_TIMEOUT_MS) };
+        } else {
+            std::thread::sleep(POLL_INTERVAL);
+        }
         interleaved.clear();
-        if let Err(err) = read_packets(&capture, &mut interleaved, &mut clock) {
-            tracing::warn!("process loopback read failed, stopping loopback: {err}");
+        if let Err(err) = read_packets(&capture, &mut interleaved, &mut clock, &mut telemetry) {
+            tracing::warn!("loopback read failed, stopping loopback: {err}");
             break;
         }
-        let zero_frames = clock.zero_frames_due(started.elapsed());
+        let elapsed = started.elapsed();
+        if watchdog.should_fallback(mode, elapsed, &telemetry) {
+            tracing::warn!(
+                e_console = %endpoints.e_console_name,
+                e_communications = %endpoints.e_communications_name,
+                total_packets = telemetry.total_packets,
+                silent_pct = format_args!("{:.1}", telemetry.silent_percent()),
+                peak_dbfs = format_args!("{:.1}", telemetry.peak_dbfs()),
+                "VAD\\Process_Loopback yielded 100% digital silence; falling back to endpoint loopback"
+            );
+            match open_endpoint_loopback_client(&endpoints) {
+                Ok((new_client, new_capture, target_name)) => {
+                    if let Err(err) = unsafe { new_client.Start() } {
+                        tracing::warn!("endpoint loopback fallback Start failed: {err}");
+                    } else {
+                        let _ = unsafe { client.Stop() };
+                        drop(capture);
+                        drop(client);
+                        drop(event.take());
+                        client = new_client;
+                        capture = new_capture;
+                        mode = LoopbackCaptureMode::EndpointLoopback;
+                        tracing::info!(
+                            target = %target_name,
+                            "switched to endpoint loopback fallback"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("endpoint loopback fallback unavailable: {err}");
+                }
+            }
+        }
+        if elapsed >= next_telemetry_at {
+            log_loopback_telemetry("periodic", mode, &endpoints, &telemetry, remote_segments);
+            next_telemetry_at += TELEMETRY_INTERVAL;
+        }
+
+        let zero_frames = clock.zero_frames_due(elapsed);
         if zero_frames > 0 {
             let zeros = usize::try_from(zero_frames)
                 .unwrap_or(usize::MAX)
@@ -207,14 +353,15 @@ fn run_capture(mut prod: RingProducer, stop: &AtomicBool, ready: &Sender<Result<
         }
     }
 
+    log_loopback_telemetry("stop", mode, &endpoints, &telemetry, remote_segments);
     // SAFETY: the client was started above.
     if let Err(err) = unsafe { client.Stop() } {
-        tracing::warn!("process loopback stop failed: {err}");
+        tracing::warn!("loopback stop failed: {err}");
     }
     drop(capture);
     drop(client);
     drop(event);
-    tracing::info!("process loopback capture stopped");
+    tracing::info!("loopback capture stopped");
 }
 
 /// Drains every pending packet into `interleaved` (48 kHz stereo `f32`).
@@ -222,6 +369,7 @@ fn read_packets(
     capture: &IAudioCaptureClient,
     interleaved: &mut Vec<f32>,
     clock: &mut SilenceClock,
+    telemetry: &mut LoopbackTelemetry,
 ) -> windows::core::Result<()> {
     let channels = usize::from(LOOPBACK_CHANNELS);
     loop {
@@ -247,11 +395,14 @@ fn read_packets(
             // Keep clock time: a silent packet still covers `frames` frames.
             let samples = byte_len / std::mem::size_of::<i16>();
             interleaved.resize(interleaved.len().saturating_add(samples), 0.0);
+            telemetry.record_packet(true, &[]);
         } else {
             // SAFETY: WASAPI guarantees `frames * nBlockAlign` readable bytes until `ReleaseBuffer`.
             // Decode via unaligned byte pairs so odd driver alignments can never cause UB.
             let raw = unsafe { std::slice::from_raw_parts(data, byte_len) };
+            let start_idx = interleaved.len();
             decode_pcm16_bytes_to_f32(raw, interleaved);
+            telemetry.record_packet(false, &interleaved[start_idx..]);
         }
         // SAFETY: releases exactly the frames obtained from `GetBuffer`.
         unsafe { capture.ReleaseBuffer(frames) }?;
@@ -279,7 +430,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
 
 fn initialize_loopback_client(
     client: &IAudioClient,
-) -> Result<(IAudioCaptureClient, EventGuard), AudioError> {
+    use_event_callback: bool,
+) -> Result<(IAudioCaptureClient, Option<EventGuard>), AudioError> {
     let block_align = LOOPBACK_CHANNELS * BITS_PER_SAMPLE / 8;
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -290,15 +442,21 @@ fn initialize_loopback_client(
         wBitsPerSample: BITS_PER_SAMPLE,
         cbSize: 0,
     };
-    tracing::info!("wasapi loopback: IAudioClient::Initialize (48kHz stereo PCM16)");
+    let mut flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if use_event_callback {
+        flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    }
+    tracing::info!(
+        use_event_callback,
+        "wasapi loopback: IAudioClient::Initialize (48kHz stereo PCM16)"
+    );
     // SAFETY: `format` outlives the call; process loopback must NOT call `GetMixFormat`.
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            flags,
             BUFFER_DURATION_HNS,
             0,
             &format,
@@ -307,51 +465,102 @@ fn initialize_loopback_client(
     }
     .map_err(|e| win_err("IAudioClient::Initialize", &e))?;
 
-    // SAFETY: auto-reset unnamed event, closed by `EventGuard`.
-    let event = unsafe { CreateEventW(None, false, false, None) }
-        .map(EventGuard)
-        .map_err(|e| win_err("CreateEventW", &e))?;
-    // SAFETY: initialized client in event-callback mode, valid handle.
-    unsafe { client.SetEventHandle(event.0) }
-        .map_err(|e| win_err("IAudioClient::SetEventHandle", &e))?;
+    let event = if use_event_callback {
+        // SAFETY: auto-reset unnamed event, closed by `EventGuard`.
+        let ev = unsafe { CreateEventW(None, false, false, None) }
+            .map(EventGuard)
+            .map_err(|e| win_err("CreateEventW", &e))?;
+        // SAFETY: initialized client in event-callback mode, valid handle.
+        unsafe { client.SetEventHandle(ev.0) }
+            .map_err(|e| win_err("IAudioClient::SetEventHandle", &e))?;
+        Some(ev)
+    } else {
+        None
+    };
     // SAFETY: initialized client.
     let capture: IAudioCaptureClient =
         unsafe { client.GetService() }.map_err(|e| win_err("IAudioClient::GetService", &e))?;
     Ok((capture, event))
 }
 
-fn open_client() -> Result<(IAudioClient, IAudioCaptureClient, EventGuard), AudioError> {
-    let (client, used_fallback) = fallback_on_process_loopback_error(
-        activate_process_loopback_client(),
-        activate_default_render_loopback_client,
-    )?;
+fn open_client(
+    endpoints: &RenderEndpointsInfo,
+) -> Result<
+    (
+        IAudioClient,
+        IAudioCaptureClient,
+        Option<EventGuard>,
+        LoopbackCaptureMode,
+    ),
+    AudioError,
+> {
+    let (client, used_fallback) =
+        fallback_on_process_loopback_error(activate_process_loopback_client(), || {
+            activate_preferred_render_loopback_client(endpoints).map(|(c, _)| c)
+        })?;
 
-    match initialize_loopback_client(&client) {
-        Ok((capture, event)) => Ok((client, capture, event)),
-        Err(err) if !used_fallback => {
-            tracing::warn!(
-                error = %err,
-                "process loopback Initialize failed; retrying default render endpoint loopback"
-            );
-            let fallback_client = activate_default_render_loopback_client()?;
-            let (capture, event) = initialize_loopback_client(&fallback_client)?;
-            Ok((fallback_client, capture, event))
+    if !used_fallback {
+        match initialize_loopback_client(&client, true) {
+            Ok((capture, event)) => {
+                return Ok((client, capture, event, LoopbackCaptureMode::ProcessLoopback));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "process loopback Initialize failed; retrying endpoint loopback"
+                );
+            }
         }
-        Err(err) => Err(err),
     }
+    let (fallback_client, capture, _) = open_endpoint_loopback_client(endpoints)?;
+    Ok((
+        fallback_client,
+        capture,
+        None,
+        LoopbackCaptureMode::EndpointLoopback,
+    ))
 }
 
-fn activate_default_render_loopback_client() -> Result<IAudioClient, AudioError> {
-    tracing::info!("wasapi loopback: activating default render endpoint loopback fallback");
+fn open_endpoint_loopback_client(
+    endpoints: &RenderEndpointsInfo,
+) -> Result<(IAudioClient, IAudioCaptureClient, String), AudioError> {
+    let (client, target_name) = activate_preferred_render_loopback_client(endpoints)?;
+    let (capture, _) = initialize_loopback_client(&client, false)?;
+    Ok((client, capture, target_name))
+}
+
+fn activate_render_role(role: ERole) -> Result<IAudioClient, AudioError> {
     // SAFETY: COM MTA is initialized on this thread.
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| win_err("CoCreateInstance(MMDeviceEnumerator)", &e))?;
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) }
         .map_err(|e| win_err("GetDefaultAudioEndpoint(eRender)", &e))?;
     // SAFETY: COM MTA is initialized on this thread; `Activate::<IAudioClient>` requests `IAudioClient` directly.
     unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
         .map_err(|e| win_err("IMMDevice::Activate(IAudioClient)", &e))
+}
+
+fn activate_preferred_render_loopback_client(
+    endpoints: &RenderEndpointsInfo,
+) -> Result<(IAudioClient, String), AudioError> {
+    let use_comms = endpoints.e_communications_id.is_some()
+        && endpoints.e_communications_id != endpoints.e_console_id;
+    if use_comms {
+        tracing::info!(
+            device = %endpoints.e_communications_name,
+            "wasapi loopback: activating eCommunications render endpoint loopback"
+        );
+        if let Ok(client) = activate_render_role(eCommunications) {
+            return Ok((client, endpoints.e_communications_name.clone()));
+        }
+    }
+    tracing::info!(
+        device = %endpoints.e_console_name,
+        "wasapi loopback: activating eConsole render endpoint loopback"
+    );
+    let client = activate_render_role(eConsole)?;
+    Ok((client, endpoints.e_console_name.clone()))
 }
 
 fn activate_process_loopback_client() -> Result<IAudioClient, AudioError> {

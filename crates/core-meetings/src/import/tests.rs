@@ -405,3 +405,41 @@ fn auto_model_routing() {
         "Team call 3"
     );
 }
+
+#[tokio::test]
+async fn non_silent_track_falls_back_to_speaker_1_when_diarizer_returns_empty() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("remote-call.wav");
+    write_wav(&file, &tone(2.5, 0.25));
+
+    let db = ContextDatabase::open_in_memory().expect("db");
+    let stt = FakeStt::new();
+    let speakers = FakeSpeakers {
+        installed: true,
+        turns: Vec::new(),
+    };
+    let ctx = ImportContext {
+        db: &db,
+        transcriber: &stt,
+        speakers: &speakers,
+        notes: None,
+        vad_model: None,
+        scratch_dir: dir.path().join("scratch"),
+    };
+    let result = run_file_import(
+        "job-fallback",
+        &request(&file, ImportMode::Meeting),
+        &ctx,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .await
+    .expect("import with vad fallback");
+
+    assert_eq!(result.speakers, vec!["Speaker 1"]);
+    assert!(
+        !result.lines.is_empty(),
+        "non-silent audio must not be dropped"
+    );
+    assert_eq!(result.lines[0].speaker, "Speaker 1");
+}

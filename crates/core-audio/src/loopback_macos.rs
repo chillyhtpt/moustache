@@ -11,7 +11,7 @@
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -203,6 +203,7 @@ impl Drop for TapCleanup {
 pub(crate) fn spawn_process_loopback(
     prod: RingProducer,
     stop: Arc<AtomicBool>,
+    _remote_segments: Arc<AtomicU64>,
 ) -> Result<JoinHandle<()>, AudioError> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), AudioError>>();
     let handle = std::thread::Builder::new()

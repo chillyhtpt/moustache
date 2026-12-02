@@ -13,6 +13,8 @@
 //!   and `chat_template_kwargs.enable_thinking = false` on every request. Any
 //!   leaked `<think>` block is stripped by [`crate::llm::sanitize_polish_output`].
 
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -38,6 +40,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// The load itself continues in the background, so the next dictation is fast.
 pub const LOCAL_MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTEXT_TOKENS: &str = "4096";
+const STDERR_RING_LINES: usize = 30;
 
 #[cfg(windows)]
 pub const LLAMA_SERVER_FILENAME: &str = "llama-server.exe";
@@ -124,7 +127,6 @@ pub fn server_args(model_path: &Path, port: u16, gpu: bool) -> Vec<String> {
         "--no-mmproj".into(),
         "--no-slots".into(),
         "--offline".into(),
-        "--log-disable".into(),
     ];
     if gpu {
         args.extend(["--n-gpu-layers".into(), "99".into()]);
@@ -196,11 +198,81 @@ mod job {
     }
 }
 
+fn sanitize_stderr_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    if [
+        "raw_text",
+        "final_text",
+        "user_text",
+        "transcript",
+        "clipboard",
+        "api_key",
+        "llmapikey",
+        "llama_api_key",
+        "authorization:",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return "[REDACTED_SENSITIVE_LINE]".to_owned();
+    }
+    line.split_whitespace()
+        .map(|w| {
+            let trimmed = w.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+            if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                "[REDACTED_HEX_TOKEN]"
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Clone, Default)]
+struct StderrRing {
+    lines: Arc<StdMutex<VecDeque<String>>>,
+}
+
+impl StderrRing {
+    fn push_line(&self, raw: &str) {
+        let clean = sanitize_stderr_line(raw.trim_end());
+        if clean.is_empty() {
+            return;
+        }
+        let mut guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= STDERR_RING_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(clean);
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn joined(&self) -> String {
+        let lines = self.snapshot();
+        if lines.is_empty() {
+            "(no stderr captured)".to_owned()
+        } else {
+            lines.join(" | ")
+        }
+    }
+}
+
 struct RunningServer {
     child: Child,
     model: ModelId,
     port: u16,
     token: String,
+    gpu: bool,
+    stderr_tail: StderrRing,
     #[cfg(windows)]
     _job: job::KillOnCloseJob,
 }
@@ -210,6 +282,32 @@ impl Drop for RunningServer {
         let _ = self.child.kill();
         let _ = self.child.wait();
         // `_job` drops after this and closes the kill-on-close job handle.
+    }
+}
+
+pub fn completion_request_body(request: &LlmRequest) -> serde_json::Value {
+    if request.task == LlmTask::MeetingNotesSummary {
+        json!({
+            "model": "moustache-local",
+            "messages": build_messages(request),
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "repeat_penalty": 1.12,
+            "repeat_last_n": 128,
+            "max_tokens": 1024,
+            "stream": false,
+            "chat_template_kwargs": {"enable_thinking": false},
+        })
+    } else {
+        json!({
+            "model": "moustache-local",
+            "messages": build_messages(request),
+            "temperature": POLISH_TEMPERATURE,
+            "top_p": 0.9,
+            "max_tokens": max_tokens_for(&request.user_text),
+            "stream": false,
+            "chat_template_kwargs": {"enable_thinking": false},
+        })
     }
 }
 
@@ -257,7 +355,7 @@ impl LocalLlmEngine {
     /// Callers wrap this in [`LOCAL_MODEL_LOAD_TIMEOUT`]; run it in a detached task
     /// so a timeout never cancels a load that is still in progress.
     pub async fn ensure_loaded(&self, tier: LocalLlmTier) -> Result<(), VoiceError> {
-        self.ensure_ready(tier).await.map(|_| ())
+        self.ensure_ready(tier, false).await.map(|_| ())
     }
 
     pub async fn is_loaded(&self) -> bool {
@@ -280,20 +378,41 @@ impl LocalLlmEngine {
         {
             return;
         }
-        if let Err(err) = self.ensure_ready(tier).await {
+        if let Err(err) = self.ensure_ready(tier, false).await {
             tracing::warn!("local AI prewarm failed: {err}");
         }
     }
 
-    /// Ensures a ready server for `tier`; returns `(port, token)`.
-    async fn ensure_ready(&self, tier: LocalLlmTier) -> Result<(u16, String), VoiceError> {
+    /// Ensures a ready server for `tier`; returns `(port, token, gpu)`.
+    async fn ensure_ready(
+        &self,
+        tier: LocalLlmTier,
+        force_cpu: bool,
+    ) -> Result<(u16, String, bool), VoiceError> {
         let model_id = tier.model_id();
         let mut guard = self.server.lock().await;
         self.touch();
         if let Some(running) = guard.as_mut() {
-            let alive = matches!(running.child.try_wait(), Ok(None));
-            if alive && running.model == model_id {
-                return Ok((running.port, running.token.clone()));
+            match running.child.try_wait() {
+                Ok(None) if running.model == model_id && (!force_cpu || !running.gpu) => {
+                    return Ok((running.port, running.token.clone(), running.gpu));
+                }
+                Ok(Some(status)) => {
+                    tracing::error!(
+                        exit_status = %status,
+                        gpu = running.gpu,
+                        stderr_tail = %running.stderr_tail.joined(),
+                        "llama-server exited unexpectedly"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        stderr_tail = %running.stderr_tail.joined(),
+                        "failed to poll llama-server child status"
+                    );
+                }
+                _ => {}
             }
             let old = running.model;
             *guard = None;
@@ -309,11 +428,12 @@ impl LocalLlmEngine {
             .ok_or_else(|| VoiceError::ModelMissing(format!("{model_id:?}")))?;
 
         let mut last_err = VoiceError::Inference("local AI did not start".into());
-        // Attempt 1 uses the GPU when available; attempt 2 forces the CPU backend.
-        for gpu in [true, false] {
+        // Attempt 1 uses the GPU when available (unless `force_cpu`); attempt 2 forces the CPU backend.
+        let candidates: &[bool] = if force_cpu { &[false] } else { &[true, false] };
+        for &gpu in candidates {
             match self.spawn_and_wait(&exe, &model_path, model_id, gpu).await {
                 Ok(running) => {
-                    let out = (running.port, running.token.clone());
+                    let out = (running.port, running.token.clone(), running.gpu);
                     *guard = Some(running);
                     self.models
                         .mark_loaded(model_id, ResidencyTier::OnDemandTtl);
@@ -343,7 +463,7 @@ impl LocalLlmEngine {
             .env("LLAMA_API_KEY", &token)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
@@ -356,6 +476,19 @@ impl LocalLlmEngine {
         }
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = cmd.spawn()?;
+
+        let stderr_tail = StderrRing::default();
+        if let Some(stderr) = child.stderr.take() {
+            let ring = stderr_tail.clone();
+            let _ = std::thread::Builder::new()
+                .name("llama-stderr".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        ring.push_line(&line);
+                    }
+                });
+        }
 
         #[cfg(windows)]
         let job = match job::KillOnCloseJob::assign(&child) {
@@ -372,6 +505,8 @@ impl LocalLlmEngine {
             model: model_id,
             port,
             token,
+            gpu,
+            stderr_tail,
             #[cfg(windows)]
             _job: job,
         };
@@ -380,11 +515,22 @@ impl LocalLlmEngine {
         let started = Instant::now();
         loop {
             if let Ok(Some(status)) = running.child.try_wait() {
+                tracing::error!(
+                    exit_status = %status,
+                    gpu,
+                    stderr_tail = %running.stderr_tail.joined(),
+                    "llama-server exited during load"
+                );
                 return Err(VoiceError::Inference(format!(
                     "local AI exited during load ({status})"
                 )));
             }
             if started.elapsed() > LOAD_TIMEOUT {
+                tracing::error!(
+                    gpu,
+                    stderr_tail = %running.stderr_tail.joined(),
+                    "llama-server load timed out"
+                );
                 return Err(VoiceError::Inference("local AI load timed out".into()));
             }
             if let Ok(resp) = self
@@ -401,44 +547,16 @@ impl LocalLlmEngine {
         }
     }
 
-    /// Runs one cleanup completion on the local model.
-    pub async fn complete(
+    async fn send_completion(
         &self,
-        tier: LocalLlmTier,
-        request: &LlmRequest,
-    ) -> Result<LlmResponse, VoiceError> {
-        let started = Instant::now();
-        let (port, token) = self.ensure_ready(tier).await?;
-        let body = if request.task == LlmTask::MeetingNotesSummary {
-            json!({
-                "model": "moustache-local",
-                "messages": build_messages(request),
-                "temperature": 0.2,
-                "top_p": 0.9,
-                "repeat_penalty": 1.18,
-                "repeat_last_n": 128,
-                "frequency_penalty": 0.35,
-                "presence_penalty": 0.2,
-                "max_tokens": 1024,
-                "stream": false,
-                "chat_template_kwargs": {"enable_thinking": false},
-            })
-        } else {
-            json!({
-                "model": "moustache-local",
-                "messages": build_messages(request),
-                "temperature": POLISH_TEMPERATURE,
-                "top_p": 0.9,
-                "max_tokens": max_tokens_for(&request.user_text),
-                "stream": false,
-                "chat_template_kwargs": {"enable_thinking": false},
-            })
-        };
-        let resp: serde_json::Value = self
-            .client
+        port: u16,
+        token: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, VoiceError> {
+        self.client
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .bearer_auth(token)
-            .json(&body)
+            .json(body)
             .send()
             .await
             .map_err(|e| VoiceError::Provider(e.to_string()))?
@@ -446,7 +564,54 @@ impl LocalLlmEngine {
             .map_err(|e| VoiceError::Provider(e.to_string()))?
             .json()
             .await
-            .map_err(|e| VoiceError::Provider(e.to_string()))?;
+            .map_err(|e| VoiceError::Provider(e.to_string()))
+    }
+
+    /// Runs one cleanup completion on the local model.
+    pub async fn complete(
+        &self,
+        tier: LocalLlmTier,
+        request: &LlmRequest,
+    ) -> Result<LlmResponse, VoiceError> {
+        let started = Instant::now();
+        let body = completion_request_body(request);
+        let (mut port, mut token, mut on_gpu) = self.ensure_ready(tier, false).await?;
+
+        let resp = match self.send_completion(port, &token, &body).await {
+            Ok(v) => v,
+            Err(err) => {
+                let (exited, stderr_joined) = {
+                    let mut guard = self.server.lock().await;
+                    if let Some(running) = guard.as_mut() {
+                        let status = running.child.try_wait().ok().flatten();
+                        let tail = running.stderr_tail.joined();
+                        if status.is_some() || on_gpu {
+                            let old = running.model;
+                            *guard = None;
+                            self.models.mark_unloaded(old);
+                        }
+                        (status, tail)
+                    } else {
+                        (None, "(no active server)".to_owned())
+                    }
+                };
+                tracing::error!(
+                    error = %err,
+                    gpu = on_gpu,
+                    exit_status = ?exited,
+                    stderr_tail = %stderr_joined,
+                    "llama-server /v1/chat/completions failed"
+                );
+                if on_gpu {
+                    tracing::warn!("retrying llama-server request on CPU after GPU request drop");
+                    (port, token, on_gpu) = self.ensure_ready(tier, true).await?;
+                    self.send_completion(port, &token, &body).await?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        let _ = on_gpu;
         self.touch();
 
         let message = &resp["choices"][0]["message"];
@@ -592,5 +757,35 @@ mod tests {
         };
         assert!(engine.complete(LocalLlmTier::Fast, &req).await.is_err());
         assert!(!engine.is_loaded().await);
+    }
+
+    #[test]
+    fn stderr_ring_caps_at_30_lines_and_redacts_secrets() {
+        let ring = StderrRing::default();
+        for i in 0..40 {
+            ring.push_line(&format!("line {i}"));
+        }
+        ring.push_line(
+            "LLAMA_API_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), STDERR_RING_LINES);
+        assert!(snap.last().expect("last").contains("REDACTED"));
+        assert!(!ring.joined().contains("0123456789abcdef"));
+    }
+
+    #[test]
+    fn completion_request_body_avoids_stacked_penalties() {
+        let req = LlmRequest {
+            task: LlmTask::MeetingNotesSummary,
+            system_prompt: "sys".into(),
+            user_text: "transcript".into(),
+        };
+        let body = completion_request_body(&req);
+        assert_eq!(body["repeat_penalty"], 1.12);
+        assert_eq!(body["repeat_last_n"], 128);
+        assert!(body.get("frequency_penalty").is_none());
+        assert!(body.get("presence_penalty").is_none());
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
     }
 }

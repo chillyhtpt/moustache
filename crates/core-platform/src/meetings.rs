@@ -10,8 +10,57 @@
 //!
 //! Passive playback never uses the microphone, so it never triggers a prompt.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use specta::Type;
+
+/// Continuous absence of `AudioSessionStateActive` before a tracked call auto-stops (16 s, within 15-20 s).
+pub const CALL_END_DEBOUNCE: Duration = Duration::from_secs(16);
+
+/// Debounces transient capture-session drops (mute / rejoin) before ending a tracked call.
+#[derive(Debug, Clone)]
+pub struct CallEndDebouncer {
+    threshold: Duration,
+    inactive_since: Option<Instant>,
+}
+
+impl Default for CallEndDebouncer {
+    fn default() -> Self {
+        Self::new(CALL_END_DEBOUNCE)
+    }
+}
+
+impl CallEndDebouncer {
+    pub fn new(threshold: Duration) -> Self {
+        Self {
+            threshold,
+            inactive_since: None,
+        }
+    }
+
+    /// Updates state from the latest active-call probe at `now`.
+    /// Returns `true` once `tracked_app` has no `AudioSessionStateActive` session
+    /// continuously for `>= threshold`.
+    pub fn poll_at(
+        &mut self,
+        tracked_app: &str,
+        detected: Option<&DetectedCall>,
+        now: Instant,
+    ) -> bool {
+        let still_active = detected.is_some_and(|c| c.app.eq_ignore_ascii_case(tracked_app));
+        if still_active {
+            self.inactive_since = None;
+            return false;
+        }
+        let since = *self.inactive_since.get_or_insert(now);
+        now.duration_since(since) >= self.threshold
+    }
+
+    pub fn reset(&mut self) {
+        self.inactive_since = None;
+    }
+}
 
 /// A process that currently records from a microphone.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -312,5 +361,30 @@ mod tests {
         );
         // Nothing uses the microphone.
         assert!(classify_call(&[], 1).is_none());
+    }
+
+    #[test]
+    fn call_end_debouncer_requires_continuous_inactivity_of_15_to_20s() {
+        let mut debouncer = CallEndDebouncer::new(CALL_END_DEBOUNCE);
+        let teams = DetectedCall {
+            app: "Microsoft Teams".into(),
+        };
+        let t0 = Instant::now();
+
+        // Active session keeps recording.
+        assert!(!debouncer.poll_at("Microsoft Teams", Some(&teams), t0));
+        // Brief drop (< 15s) keeps recording and resets if session returns.
+        assert!(!debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(1)));
+        assert!(!debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(12)));
+        assert!(!debouncer.poll_at(
+            "Microsoft Teams",
+            Some(&teams),
+            t0 + Duration::from_secs(13)
+        ));
+
+        // Sustained inactivity (>= 16s) triggers auto-stop.
+        assert!(!debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(20)));
+        assert!(!debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(34)));
+        assert!(debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(36)));
     }
 }

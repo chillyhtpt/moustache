@@ -27,7 +27,9 @@ pub use hooks::{
     RawHookMsg, RawKeyInput, TriggerKey,
 };
 pub use hud::{HudClickAction, HudError, HudPosition, HudState, NativeHud, WaveformMeter};
-pub use meetings::{DetectedCall, MicUser, classify_call, probe_active_call};
+pub use meetings::{
+    CALL_END_DEBOUNCE, CallEndDebouncer, DetectedCall, MicUser, classify_call, probe_active_call,
+};
 pub use paste::{PasteConfig, PasteEngine, PasteError, PasteOutcome};
 pub use permissions::{HostOs, PermissionGrant, PermissionOverview, PermissionTracker};
 
