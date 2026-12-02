@@ -227,13 +227,24 @@ impl Visit for FieldVisitor {
     }
 }
 
+pub fn should_log_target(target: &str, level: &tracing::Level) -> bool {
+    if target.starts_with("hyper_util")
+        || target.starts_with("hyper")
+        || target.starts_with("reqwest")
+        || target.starts_with("h2")
+    {
+        return *level <= tracing::Level::WARN;
+    }
+    *level <= tracing::Level::DEBUG
+}
+
 struct SynchronousLogSubscriber {
     next_span: AtomicU64,
 }
 
 impl Subscriber for SynchronousLogSubscriber {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        *metadata.level() <= tracing::Level::DEBUG
+        should_log_target(metadata.target(), metadata.level())
     }
 
     fn new_span(&self, _span: &Attributes<'_>) -> Id {
@@ -884,5 +895,30 @@ Response: Not available
             .read_to_string(&mut log_content)
             .expect("read log");
         assert!(!log_content.contains("must never leak"));
+    }
+
+    #[test]
+    fn suppresses_http_client_debug_and_info_log_spam() {
+        assert!(!should_log_target(
+            "hyper_util::client::legacy::connect",
+            &tracing::Level::DEBUG
+        ));
+        assert!(!should_log_target(
+            "hyper::proto::h1",
+            &tracing::Level::INFO
+        ));
+        assert!(!should_log_target(
+            "reqwest::connect",
+            &tracing::Level::DEBUG
+        ));
+        assert!(should_log_target(
+            "hyper_util::client",
+            &tracing::Level::WARN
+        ));
+        assert!(should_log_target("reqwest::retry", &tracing::Level::ERROR));
+        assert!(should_log_target(
+            "core_voice::local_llm",
+            &tracing::Level::DEBUG
+        ));
     }
 }

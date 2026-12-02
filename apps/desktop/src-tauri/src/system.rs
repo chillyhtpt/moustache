@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use core_platform::{
     DiagnosticsReport, HookHealth, KeyboardHook, acknowledge_crash_banner,
-    collect_diagnostics_report, export_diagnostic_bundle,
+    collect_diagnostics_report, export_diagnostic_bundle, redact_sensitive_text,
 };
 use core_voice::{LocalLlmEngine, ModelId, ModelLifecycleManager};
 use serde::{Deserialize, Serialize};
@@ -274,6 +274,53 @@ pub async fn clear_downloaded_models(runtime: State<'_, Arc<AppRuntime>>) -> Res
     Ok(())
 }
 
+const MAX_FRONTEND_ERR_CHARS: usize = 4_096;
+
+fn sanitize_frontend_field(raw: &str) -> String {
+    let redacted = redact_sensitive_text(raw);
+    let compact = redacted.replace('\r', "").replace('\n', " | ");
+    if compact.chars().count() <= MAX_FRONTEND_ERR_CHARS {
+        compact
+    } else {
+        let cut = compact
+            .char_indices()
+            .nth(MAX_FRONTEND_ERR_CHARS)
+            .map(|(i, _)| i)
+            .unwrap_or(compact.len());
+        format!("{}...(truncated)", &compact[..cut])
+    }
+}
+
+pub fn format_frontend_error(
+    message: &str,
+    stack: Option<&str>,
+    component_stack: Option<&str>,
+) -> (String, String, String) {
+    (
+        sanitize_frontend_field(message),
+        sanitize_frontend_field(stack.unwrap_or("")),
+        sanitize_frontend_field(component_stack.unwrap_or("")),
+    )
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn log_frontend_error(
+    message: String,
+    stack: Option<String>,
+    component_stack: Option<String>,
+) -> Result<(), String> {
+    let (msg, st, comp) =
+        format_frontend_error(&message, stack.as_deref(), component_stack.as_deref());
+    tracing::error!(
+        frontend_error = %msg,
+        stack = %st,
+        component_stack = %comp,
+        "frontend UI exception"
+    );
+    Ok(())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn uninstall_moustache(
@@ -304,5 +351,18 @@ mod tests {
         assert!(uninstaller_in(dir.path()).is_none());
         std::fs::write(dir.path().join("uninstall.exe"), b"stub").expect("write");
         assert!(uninstaller_in(dir.path()).is_some());
+    }
+
+    #[test]
+    fn sanitizes_frontend_error_payloads() {
+        let (msg, stack, comp) = format_frontend_error(
+            "Error: Rendered more hooks sk-or-v1-1234567890abcdef",
+            Some("at MeetingDetail\ntranscript=secret"),
+            Some("in MeetingDetail\nin MeetingsPage"),
+        );
+        assert!(msg.contains("Rendered more hooks"));
+        assert!(!msg.contains("1234567890abcdef"));
+        assert!(!stack.contains("secret"));
+        assert!(comp.contains("MeetingDetail"));
     }
 }

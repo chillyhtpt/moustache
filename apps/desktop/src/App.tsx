@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { type AppSettings_Serialize, commands } from "./bindings";
 import { DictionaryPage } from "./components/DictionaryPage";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { HomePage } from "./components/HomePage";
 import { ImportModal, pickRecording, useFileDrop } from "./components/ImportRecording";
 import { MeetingsPage } from "./components/MeetingsPage";
@@ -84,7 +85,11 @@ function Shell() {
       />
       <main className="main">
         {view === "home" && <HomePage onOpenSettings={openSettings} onImport={chooseImport} />}
-        {view === "meetings" && <MeetingsPage onOpenSettings={openSettings} onImport={chooseImport} />}
+        {view === "meetings" && (
+          <ErrorBoundary scope="Meetings">
+            <MeetingsPage onOpenSettings={openSettings} onImport={chooseImport} />
+          </ErrorBoundary>
+        )}
         {view === "dictionary" && <DictionaryPage />}
         {view === "snippets" && <SnippetsPage />}
         {view === "style" && <StylePage />}

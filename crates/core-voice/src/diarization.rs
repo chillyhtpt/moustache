@@ -524,8 +524,8 @@ impl OfflineDiarizer {
                 provider: prov_c.as_ptr(),
             },
             clustering: clustering_config(num_speakers, cluster_threshold),
-            min_duration_on: 0.8,
-            min_duration_off: 0.5,
+            min_duration_on: 0.25,
+            min_duration_off: 0.3,
         };
         tracing::info!(
             threads,

@@ -118,12 +118,12 @@ export function MeetingsPage({
 
   return (
     <div className="page">
-      <div className="page-head row-between" style={{ alignItems: "flex-end" }}>
-        <div>
+      <div className="page-head row-between" style={{ alignItems: "flex-end", flexWrap: "wrap", gap: 16 }}>
+        <div style={{ flex: "1 1 260px", minWidth: 0 }}>
           <h1 className="page-title">Meetings</h1>
           <p className="page-sub">Notes and a transcript of your calls and meetings. No bot joins the call.</p>
         </div>
-        <div className="row" style={{ gap: 8 }}>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap", minWidth: 0 }}>
           {packReady && (
             <button type="button" className="btn" onClick={() => setEnrollingSelf(true)}>
               <Icon name="mic" size={16} />
@@ -251,11 +251,11 @@ function MeetingList({ onOpen }: { onOpen: (id: number) => void }) {
 
   return (
     <>
-      <div className="row-between" style={{ marginTop: 8 }}>
+      <div className="row-between" style={{ marginTop: 8, flexWrap: "wrap", gap: 12 }}>
         <h2 className="section-title" style={{ margin: 0 }}>
           Your meetings
         </h2>
-        <div style={{ position: "relative", width: 260 }}>
+        <div style={{ position: "relative", width: 260, maxWidth: "100%" }}>
           <span style={{ position: "absolute", left: 10, top: 10, color: "var(--text-3)" }}>
             <Icon name="search" size={16} />
           </span>
@@ -409,7 +409,7 @@ function LiveMeeting({ info, onStop }: { info: ActiveMeetingInfo_Serialize; onSt
   );
 }
 
-function MeetingDetail({
+export function MeetingDetail({
   id,
   telemetry,
   onDismissTelemetry,
@@ -424,21 +424,31 @@ function MeetingDetail({
 }) {
   const { settings, toast } = useApp();
   const [detail, setDetail] = useState<MeetingDetail_Serialize | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [tab, setTab] = useState<"notes" | "transcript">("notes");
   const [title, setTitle] = useState("");
   const [notes, setNotes] = useState("");
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
-    const d = await commands.getMeeting(id);
-    setDetail(d);
-    if (d) {
-      setTitle(d.meeting.title);
-      setNotes(d.userNotes);
+    try {
+      const d = await commands.getMeeting(id);
+      setDetail(d);
+      setLoadError(null);
+      if (d) {
+        setTitle(d.meeting.title);
+        setNotes(d.userNotes);
+      }
+    } catch (e) {
+      setLoadError(formatError(e));
+    } finally {
+      setLoading(false);
     }
   }, [id]);
 
   useEffect(() => {
+    setLoading(true);
     void load();
     const un = events.meetingUpdatedEvent.listen((ev) => {
       if (ev.payload === id) void load();
@@ -453,7 +463,49 @@ function MeetingDetail({
     600,
   );
 
-  if (!detail) return <div className="page" />;
+  // All hooks must run unconditionally on every render before any early return.
+  const wordCount = useMemo(
+    () =>
+      (detail?.segments ?? []).reduce(
+        (acc, seg) => acc + seg.text.trim().split(/\s+/).filter(Boolean).length,
+        0,
+      ),
+    [detail?.segments],
+  );
+
+  if (loading && !detail) {
+    return (
+      <div className="page">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onBack} style={{ marginBottom: 12 }}>
+          &larr; All meetings
+        </button>
+        <div className="empty">Loading meeting...</div>
+      </div>
+    );
+  }
+
+  if (loadError && !detail) {
+    return (
+      <div className="page">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onBack} style={{ marginBottom: 12 }}>
+          &larr; All meetings
+        </button>
+        <div className="banner error">{loadError}</div>
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <div className="page">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onBack} style={{ marginBottom: 12 }}>
+          &larr; All meetings
+        </button>
+        <div className="empty">Meeting not found.</div>
+      </div>
+    );
+  }
+
   const m = detail.meeting;
   const speakerOf = (sid: number | null) => detail.speakers.find((s) => s.id === sid);
 
@@ -483,16 +535,13 @@ function MeetingDetail({
     .map((s) => `[${stamp(s.startMs)}] ${speakerOf(s.speakerId)?.label ?? "Unknown"}: ${s.text}`)
     .join("\n");
 
-  const wordCount = useMemo(
-    () =>
-      detail.segments.reduce(
-        (acc, seg) => acc + seg.text.trim().split(/\s+/).filter(Boolean).length,
-        0,
-      ),
-    [detail.segments],
-  );
-  const showFastTierHint =
-    wordCount > 500 && settings.llm.preset === "local" && settings.llm.localTier === "fast";
+  const isFastTier = settings.llm.preset === "local" && settings.llm.localTier === "fast";
+  const showFastTierHint = isFastTier && (!detail.aiNotes || wordCount > 500);
+  const durationMinutes = m.durationMs
+    ? Math.max(1, Math.round(m.durationMs / 60000))
+    : m.endedAt && m.createdAt
+      ? Math.max(1, Math.round((m.endedAt - m.createdAt) / 60))
+      : null;
 
   return (
     <div className="page">
@@ -521,9 +570,10 @@ function MeetingDetail({
             onChange={(e) => setTitle(e.target.value)}
             onBlur={() => title.trim() && title !== m.title && void commands.renameMeeting(id, title)}
           />
-          <div className="row" style={{ gap: 6, marginTop: 6 }}>
+          <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
             <span className="pill">{m.sourceKind === "imported_file" ? "Imported recording" : modeLabel(m.mode)}</span>
             {m.sourceFile && <span className="pill">{m.sourceFile}</span>}
+            {durationMinutes !== null && <span className="pill">{durationMinutes} min</span>}
             <span className="pill">
               {formatShortDate(m.createdAt)} {formatClock(m.createdAt)}
             </span>
@@ -562,9 +612,9 @@ function MeetingDetail({
             <div className="banner">
               <Icon name="spark" />
               <div style={{ flex: 1 }}>
-                <strong>Long transcript ({wordCount} words) on the Fast (0.8B) local model.</strong>
+                <strong>Automatic meeting notes are skipped on the Fast (0.8B) local model.</strong>
                 <div className="small muted">
-                  For deeper summaries and zero repetition on long meetings, switch Local AI to Balanced (1.7B) or Standard (4B).
+                  0.8B is tuned for short dictation cleanup. For automatic meeting summaries, switch to Balanced (2B), OpenRouter, or Claude Code MCP — or click Generate notes below.
                 </div>
               </div>
               <button type="button" className="btn btn-sm" onClick={() => onOpenSettings("polish")}>
@@ -577,7 +627,7 @@ function MeetingDetail({
               <h3 className="card-title">Meeting notes</h3>
               <button type="button" className="btn btn-sm" onClick={regenerate} disabled={busy || m.status === "refining"}>
                 <Icon name="spark" size={14} />
-                {busy ? "Writing..." : detail.aiNotes ? "Write again" : "Write notes"}
+                {busy ? "Writing..." : detail.aiNotes ? "Write again" : "Generate notes"}
               </button>
             </div>
             {detail.aiNotes ? (
@@ -585,8 +635,10 @@ function MeetingDetail({
             ) : (
               <p className="muted small" style={{ marginTop: 8 }}>
                 {m.status === "refining"
-                  ? "Moustache is sorting the speakers and writing your notes."
-                  : "No AI notes yet. Turn on AI Polish in Settings, then click Write notes."}
+                  ? "Moustache is sorting the speakers and finalizing your meeting."
+                  : isFastTier
+                    ? "Your clean transcript is ready. Click Generate notes to run a manual summary, or use Balanced (2B) / OpenRouter / Claude Code MCP."
+                    : "No AI notes yet. Click Generate notes to summarize this transcript."}
               </p>
             )}
           </div>

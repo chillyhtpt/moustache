@@ -12,7 +12,7 @@ use core_meetings::{
     FileImportRequest, ImportContext, ImportMode, ImportProgress, LocalTranscriber, SttModelChoice,
     default_title, run_file_import,
 };
-use core_voice::ModelId;
+use core_voice::{ModelId, should_auto_summarize};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::AppHandle;
@@ -203,14 +203,28 @@ impl ImportManager {
     ) {
         let runtime = Arc::clone(&self.runtime);
         let speakers = self.meetings.meeting_models();
-        let notes = match self.meetings.notes_provider().await {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("meeting notes off for this import: {e}");
-                None
-            }
+        let auto_summarize_allowed = {
+            let llm = &runtime
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .llm;
+            should_auto_summarize(llm)
         };
-        let summarize = opts.mode == ImportMode::Meeting && notes.is_some();
+        let notes = if auto_summarize_allowed {
+            match self.meetings.notes_provider().await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("meeting notes off for this import: {e}");
+                    None
+                }
+            }
+        } else {
+            tracing::info!("skipping automatic meeting summary on 0.8B Fast local tier");
+            None
+        };
+        let summarize =
+            opts.mode == ImportMode::Meeting && auto_summarize_allowed && notes.is_some();
         let transcriber = LocalTranscriber {
             parakeet: &runtime.parakeet,
             whisper: &runtime.whisper_turbo,

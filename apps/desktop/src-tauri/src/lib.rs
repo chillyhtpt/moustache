@@ -290,8 +290,19 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event
             && let Some(runtime) = handle.try_state::<Arc<AppRuntime>>()
         {
+            let flushed = handle
+                .try_state::<Arc<meetings::MeetingEngine>>()
+                .is_none_or(|engine| {
+                    tauri::async_runtime::block_on(engine.stop_and_flush_on_exit())
+                });
             runtime.local_llm.shutdown_blocking();
-            core_platform::mark_clean_exit(&runtime.data_root);
+            if flushed {
+                core_platform::mark_clean_exit(&runtime.data_root);
+            } else {
+                tracing::warn!(
+                    "active meeting could not flush before exit; preserving unclean session marker"
+                );
+            }
         }
     });
 }

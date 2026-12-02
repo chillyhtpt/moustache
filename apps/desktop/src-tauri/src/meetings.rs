@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_audio::{
     MeetingCaptureConfig, MeetingCaptureHandle, MeetingCaptureMode, MeetingFrame,
@@ -25,12 +25,14 @@ use core_context::{
     MeetingDetail, MeetingMode, MeetingSegment, MeetingSpeaker, MeetingStatus, clean_fillers,
     format_transcript, rank_hotwords,
 };
-use core_platform::{DetectedCall, probe_active_call};
+use core_platform::{
+    CALL_END_DEBOUNCE, CallEndDebouncer, DetectedCall, HudState, NativeHud, probe_active_call,
+};
 use core_voice::{
     DiarizationTurn, DiarizeOptions, LlmPreset, LlmProvider, LocalLlmProvider, MeetingModels,
     ModelId, OpenAiCompatProvider, SileroVadSession, SpeakerMatcher, SttRequest, VadDetector,
     cosine_similarity, keyring_account_name, postprocess_diarization_turns, read_api_key,
-    supports_parakeet_language,
+    should_auto_summarize, supports_parakeet_language,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -38,6 +40,8 @@ use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 
 use crate::AppRuntime;
+use crate::ipc::HudStateChangedEvent;
+use core_meetings::import::{is_non_silent_track, vad_fallback_turns};
 use core_meetings::notes::generate_notes_with_metadata;
 use core_meetings::segmenter::{FRAME, Segmenter, SpeechSegment, energy_is_speech};
 
@@ -47,6 +51,10 @@ const SESSION_MATCH: f32 = 0.6;
 const MAX_REFINE_SECONDS: usize = 3 * 3600;
 /// Frames buffered between the audio thread and the worker (30 s).
 const FRAME_QUEUE: usize = 3_000;
+/// Post-call refinement + notes safety timeout so meetings never stay stuck in `refining`.
+const FINISH_MEETING_TIMEOUT: Duration = Duration::from_secs(300);
+/// Clean exit flush timeout when quitting Moustache during an active meeting.
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const DETECT_INTERVAL: Duration = Duration::from_secs(4);
 pub const CALL_PROMPT_LABEL: &str = "call-prompt";
 
@@ -99,12 +107,23 @@ struct ActiveMeeting {
     worker: std::thread::JoinHandle<()>,
     jobs: tokio::sync::mpsc::UnboundedSender<Job>,
     auto_stop: bool,
+    tracked_app: Option<String>,
 }
 
-#[derive(Default)]
 struct DetectorState {
     prompted_for: Option<String>,
     misses: u32,
+    call_end: CallEndDebouncer,
+}
+
+impl Default for DetectorState {
+    fn default() -> Self {
+        Self {
+            prompted_for: None,
+            misses: 0,
+            call_end: CallEndDebouncer::new(CALL_END_DEBOUNCE),
+        }
+    }
 }
 
 pub struct MeetingEngine {
@@ -154,10 +173,15 @@ struct StreamSplitter {
 
 impl StreamSplitter {
     fn new(stream: Stream, vad_model: Option<&Path>, pcm_path: &Path) -> Self {
+        let vad_threshold = match stream {
+            Stream::Mic => 0.4,
+            // Slightly more sensitive for compressed VoIP / quiet remote audio.
+            Stream::Remote => 0.3,
+        };
         Self {
             stream,
             pending: Vec::with_capacity(FRAME * 2),
-            vad: vad_model.and_then(|p| SileroVadSession::load(p, 0.4).ok()),
+            vad: vad_model.and_then(|p| SileroVadSession::load(p, vad_threshold).ok()),
             segmenter: Segmenter::new(),
             pcm: File::create(pcm_path).ok().map(BufWriter::new),
         }
@@ -389,19 +413,25 @@ impl MeetingEngine {
             id,
             mode,
             started_at: chrono::Utc::now().timestamp(),
-            source_app,
+            source_app: source_app.clone(),
             title,
         };
+        let remote_counter = capture.remote_segments_counter();
         let this = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            this.job_loop(id, mode, you, jobs_rx).await;
+            this.job_loop(id, mode, you, jobs_rx, remote_counter).await;
         });
+        {
+            let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
+            st.call_end.reset();
+        }
         *guard = Some(ActiveMeeting {
             info: info.clone(),
             capture,
             worker,
             jobs: jobs_tx,
             auto_stop,
+            tracked_app: if auto_stop { source_app } else { None },
         });
         drop(guard);
         self.close_call_prompt();
@@ -413,6 +443,10 @@ impl MeetingEngine {
         let Some(active) = self.active.lock().await.take() else {
             return Ok(None);
         };
+        {
+            let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
+            st.call_end.reset();
+        }
         let id = active.info.id;
         self.emit_state(None);
         let ActiveMeeting {
@@ -444,12 +478,57 @@ impl MeetingEngine {
         Ok(Some(id))
     }
 
+    /// Stops and flushes any active meeting synchronously on app exit.
+    /// Returns `true` when there was no active meeting or it finalized cleanly.
+    pub async fn stop_and_flush_on_exit(&self) -> bool {
+        let Some(active) = self.active.lock().await.take() else {
+            return true;
+        };
+        let id = active.info.id;
+        self.emit_state(None);
+        let ActiveMeeting {
+            capture,
+            worker,
+            jobs,
+            ..
+        } = active;
+        let stopped = tokio::task::spawn_blocking(move || {
+            capture.stop();
+            let _ = worker.join();
+        });
+        if tokio::time::timeout(EXIT_FLUSH_TIMEOUT, stopped)
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out stopping active meeting capture during exit");
+            return false;
+        }
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let _ = jobs.send(Job::End(done_tx));
+        drop(jobs);
+        if tokio::time::timeout(EXIT_FLUSH_TIMEOUT, done_rx)
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out flushing active meeting segments during exit");
+            return false;
+        }
+        let _ = std::fs::remove_dir_all(temp_dir(&self.runtime, id));
+        if let Err(err) = self.runtime.db.set_meeting_status(id, MeetingStatus::Ready) {
+            tracing::warn!("failed to mark active meeting ready on exit: {err}");
+            return false;
+        }
+        self.emit_updated(id);
+        true
+    }
+
     async fn job_loop(
         self: Arc<Self>,
         id: i64,
         mode: MeetingMode,
         you: Option<MeetingSpeaker>,
         mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>,
+        remote_segments: Arc<AtomicU64>,
     ) {
         let mut speakers = SessionSpeakers {
             you,
@@ -466,6 +545,9 @@ impl MeetingEngine {
         while let Some(job) = jobs.recv().await {
             match job {
                 Job::Segment(stream, seg) => {
+                    if stream == Stream::Remote {
+                        remote_segments.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.handle_segment(id, mode, stream, seg, &mut speakers, &enrolled)
                         .await;
                 }
@@ -666,19 +748,171 @@ impl MeetingEngine {
 
     async fn finish_meeting(self: Arc<Self>, id: i64) {
         let dir = temp_dir(&self.runtime, id);
-        if self.models.is_installed()
-            && let Err(err) = self.refine_speakers(id, &dir).await
+        let work = async {
+            if let Err(err) = self.recover_missing_remote_segments(id, &dir).await {
+                tracing::warn!("remote recovery check skipped: {err}");
+            }
+            if self.models.is_installed()
+                && let Err(err) = self.refine_speakers(id, &dir).await
+            {
+                tracing::warn!("speaker refinement skipped: {err}");
+            }
+            self.models.unload().await;
+            let _ = std::fs::remove_dir_all(&dir);
+            self.emit_updated(id);
+
+            let auto_summarize = {
+                let llm = &self
+                    .runtime
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .llm;
+                should_auto_summarize(llm)
+            };
+            if auto_summarize {
+                if let Err(err) = self.write_ai_notes(id).await {
+                    tracing::warn!("AI meeting notes skipped: {err}");
+                }
+            } else {
+                tracing::info!(
+                    meeting_id = id,
+                    "skipping automatic meeting summary on 0.8B Fast local tier"
+                );
+            }
+        };
+        if tokio::time::timeout(FINISH_MEETING_TIMEOUT, work)
+            .await
+            .is_err()
         {
-            tracing::warn!("speaker refinement skipped: {err}");
-        }
-        self.models.unload().await;
-        let _ = std::fs::remove_dir_all(&dir);
-        self.emit_updated(id);
-        if let Err(err) = self.write_ai_notes(id).await {
-            tracing::warn!("AI meeting notes skipped: {err}");
+            tracing::warn!(
+                meeting_id = id,
+                "finish_meeting hit safety timeout; forcing status to ready"
+            );
+            self.models.unload().await;
+            let _ = std::fs::remove_dir_all(&dir);
         }
         let _ = self.runtime.db.set_meeting_status(id, MeetingStatus::Ready);
         self.emit_updated(id);
+    }
+
+    /// If an OnlineCall meeting had 0 live remote segments despite non-silent `remote.pcm`,
+    /// recover remote turns via diarization (or VAD fallback labeled `Speaker 1`) + STT.
+    async fn recover_missing_remote_segments(&self, id: i64, dir: &Path) -> Result<(), String> {
+        let Some(detail) = self
+            .runtime
+            .db
+            .meeting_detail(id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        if detail.meeting.mode != MeetingMode::OnlineCall {
+            return Ok(());
+        }
+        let self_ids: std::collections::BTreeSet<i64> = detail
+            .speakers
+            .iter()
+            .filter(|s| s.is_self)
+            .map(|s| s.id)
+            .collect();
+        let has_remote_segments = detail
+            .segments
+            .iter()
+            .any(|seg| !seg.speaker_id.is_some_and(|sid| self_ids.contains(&sid)));
+        if has_remote_segments {
+            return Ok(());
+        }
+        let samples = read_pcm(&dir.join("remote.pcm"));
+        if !is_non_silent_track(&samples) {
+            return Ok(());
+        }
+        tracing::warn!(
+            meeting_id = id,
+            samples = samples.len(),
+            "live remote track produced 0 segments on non-silent remote.pcm; running post-call recovery"
+        );
+        let vad_model = self
+            .runtime
+            .models
+            .model_dir(ModelId::SileroVadV6)
+            .join("silero_vad.onnx");
+        let vad_model = vad_model.exists().then_some(vad_model);
+        let mut turns = if self.models.is_installed() && samples.len() >= 16_000 * 3 {
+            self.models
+                .diarize(samples.clone(), DiarizeOptions::default())
+                .await
+                .map(|t| postprocess_diarization_turns(&t))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if turns.is_empty() {
+            turns = vad_fallback_turns(&samples, vad_model.as_deref());
+        }
+        if turns.is_empty() {
+            return Ok(());
+        }
+        let settings = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dict = self.runtime.db.list_dictionary().unwrap_or_default();
+        let req = SttRequest {
+            language_hint: settings.language_hint.clone(),
+            hotwords: rank_hotwords(&dict, &[]),
+        };
+        let mut cluster_speakers: std::collections::HashMap<i32, i64> =
+            std::collections::HashMap::new();
+        let mut next_num = 1u32;
+        for turn in &turns {
+            let a = ((turn.start_s.max(0.0) * 16_000.0) as usize).min(samples.len());
+            let b = ((turn.end_s.max(0.0) * 16_000.0) as usize).min(samples.len());
+            if b <= a {
+                continue;
+            }
+            let chunk = &samples[a..b];
+            let stt = if supports_parakeet_language(req.language_hint.as_deref()) {
+                self.runtime
+                    .parakeet
+                    .transcribe_16khz_with_diagnostics(chunk, &req)
+                    .await
+            } else {
+                self.runtime
+                    .whisper_turbo
+                    .transcribe_16khz_with_diagnostics(chunk, &req)
+                    .await
+            };
+            let Ok((res, _)) = stt else { continue };
+            let text = clean_fillers(&res.text);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let sid = match cluster_speakers.get(&turn.speaker).copied() {
+                Some(id) => id,
+                None => {
+                    let label = format!("Speaker {next_num}");
+                    next_num += 1;
+                    let created = self
+                        .runtime
+                        .db
+                        .add_meeting_speaker(id, &label, false, None, None)
+                        .map_err(|e| e.to_string())?;
+                    cluster_speakers.insert(turn.speaker, created);
+                    created
+                }
+            };
+            let _ = self.runtime.db.insert_meeting_segment(
+                id,
+                Some(sid),
+                (turn.start_s * 1000.0) as i64,
+                (turn.end_s * 1000.0) as i64,
+                &text,
+            );
+        }
+        Ok(())
     }
 
     /// Post-call: diarize the whole remote (or shared-mic) recording with
@@ -898,22 +1132,94 @@ impl MeetingEngine {
                     .unwrap_or_else(|e| e.into_inner());
                 (s.meeting_detection, s.onboarding_completed)
             };
-            if !enabled || !onboarded {
+            let tracking_active_call = self
+                .active
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|a| a.auto_stop && a.tracked_app.is_some());
+            if (!enabled || !onboarded) && !tracking_active_call {
                 continue;
             }
             let found = tokio::task::spawn_blocking(probe_active_call)
                 .await
                 .ok()
                 .flatten();
-            self.on_probe(found).await;
+            self.on_probe(found, enabled && onboarded).await;
         }
     }
 
-    async fn on_probe(self: &Arc<Self>, found: Option<DetectedCall>) {
-        let (active_auto, active) = {
-            let guard = self.active.lock().await;
-            (guard.as_ref().is_some_and(|a| a.auto_stop), guard.is_some())
+    fn show_call_ended_notice(&self) {
+        let notice = HudState::Notice {
+            message: "Call ended — saving notes".into(),
+            is_error: false,
         };
+        *self
+            .runtime
+            .hud_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = notice.clone();
+        let _ = self.runtime.platform.show();
+        let _ = self.runtime.platform.set_state(notice.clone());
+        if let Some(app) = self.app() {
+            let _ = HudStateChangedEvent(notice).emit(&app);
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let app = self.app();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let reset_to_idle = {
+                let mut hud = runtime.hud_state.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(
+                    &*hud,
+                    HudState::Notice { message, .. } if message == "Call ended — saving notes"
+                ) {
+                    *hud = HudState::Idle;
+                    true
+                } else {
+                    false
+                }
+            };
+            if reset_to_idle {
+                let _ = runtime.platform.set_state(HudState::Idle);
+                if let Some(app) = app {
+                    let _ = HudStateChangedEvent(HudState::Idle).emit(&app);
+                }
+            }
+        });
+    }
+
+    async fn on_probe(self: &Arc<Self>, found: Option<DetectedCall>, allow_prompt: bool) {
+        let (tracked_app, active) = {
+            let guard = self.active.lock().await;
+            (
+                guard
+                    .as_ref()
+                    .filter(|a| a.auto_stop)
+                    .and_then(|a| a.tracked_app.clone()),
+                guard.is_some(),
+            )
+        };
+        if let Some(tracked) = tracked_app {
+            let should_stop = {
+                let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
+                st.call_end
+                    .poll_at(&tracked, found.as_ref(), Instant::now())
+            };
+            if should_stop {
+                tracing::info!(
+                    tracked_app = %tracked,
+                    "call audio session inactive for debounce window; auto-stopping meeting"
+                );
+                self.close_call_prompt();
+                self.show_call_ended_notice();
+                let _ = self.stop().await;
+                return;
+            }
+        }
+        if !allow_prompt {
+            return;
+        }
         match found {
             Some(call) => {
                 let prompt = {
@@ -945,9 +1251,6 @@ impl MeetingEngine {
                 };
                 if ended {
                     self.close_call_prompt();
-                    if active_auto {
-                        let _ = self.stop().await;
-                    }
                 }
             }
         }

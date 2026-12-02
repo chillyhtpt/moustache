@@ -183,6 +183,17 @@ impl LlmConfig {
     }
 }
 
+/// Automatic meeting summarization is skipped on `Off` and on the 0.8B `Fast`
+/// local tier (which is tuned for short dictation cleanup and hallucinates on
+/// multi-minute transcripts). Manual "Generate notes" still works on demand.
+pub fn should_auto_summarize(llm: &LlmConfig) -> bool {
+    match llm.preset {
+        LlmPreset::Off => false,
+        LlmPreset::Local => llm.local_tier != LocalLlmTier::Fast,
+        LlmPreset::OpenRouter | LlmPreset::Ollama => true,
+    }
+}
+
 /// Rewrites a pre-v2.1 settings blob (`useAnthropicForAll`, `preset: "anthropic"`,
 /// single `model` / `baseUrl`) into the current [`LlmConfig`] shape in place.
 pub fn migrate_legacy_llm_json(llm: &mut serde_json::Value) {
@@ -679,5 +690,28 @@ mod tests {
         assert_eq!(arr[0]["role"], "system");
         assert_eq!(arr.last().expect("last")["content"], "hallo");
         assert_eq!(arr.len(), 2 + FEW_SHOT.len() * 2);
+    }
+
+    #[test]
+    fn auto_summarize_skips_fast_08b_and_off_tiers() {
+        let mut cfg = LlmConfig::default();
+        assert_eq!(cfg.preset, LlmPreset::Local);
+        assert_eq!(cfg.local_tier, LocalLlmTier::Fast);
+        assert!(!should_auto_summarize(&cfg));
+
+        cfg.local_tier = LocalLlmTier::Balanced;
+        assert!(should_auto_summarize(&cfg));
+
+        cfg.local_tier = LocalLlmTier::Deep;
+        assert!(should_auto_summarize(&cfg));
+
+        cfg.preset = LlmPreset::OpenRouter;
+        assert!(should_auto_summarize(&cfg));
+
+        cfg.preset = LlmPreset::Ollama;
+        assert!(should_auto_summarize(&cfg));
+
+        cfg.preset = LlmPreset::Off;
+        assert!(!should_auto_summarize(&cfg));
     }
 }

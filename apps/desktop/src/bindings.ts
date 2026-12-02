@@ -36,6 +36,7 @@ export const commands = {
 	getDiagnosticsReport: (tailLines: number | null, options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticsReport_Serialize>("get_diagnostics_report", { tailLines }, options),
 	acknowledgeCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<null>("acknowledge_crash_report", undefined, options),
 	exportDiagnosticsZip: (destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_diagnostics_zip", { destPath }, options),
+	logFrontendError: (message: string, stack: string | null, componentStack: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("log_frontend_error", { message, stack, componentStack }, options),
 	connectClaudeCode: (options?: InvokeOptions) => __TAURI_INVOKE<string>("connect_claude_code", undefined, options),
 	clearDownloadedModels: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_downloaded_models", undefined, options),
 	uninstallMoustache: (options?: InvokeOptions) => __TAURI_INVOKE<null>("uninstall_moustache", undefined, options),

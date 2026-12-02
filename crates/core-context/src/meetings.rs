@@ -221,6 +221,57 @@ fn fts_query(input: &str) -> String {
         .join(" AND ")
 }
 
+const FALLBACK_SNIPPET_MAX_CHARS: usize = 120;
+
+fn build_snippet_from_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut joined = String::new();
+    for raw in texts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(trimmed);
+        if joined.chars().count() >= FALLBACK_SNIPPET_MAX_CHARS {
+            break;
+        }
+    }
+    if joined.is_empty() {
+        return None;
+    }
+    let char_count = joined.chars().count();
+    if char_count <= FALLBACK_SNIPPET_MAX_CHARS {
+        return Some(joined);
+    }
+    let mut cut = joined
+        .char_indices()
+        .nth(FALLBACK_SNIPPET_MAX_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(joined.len());
+    if let Some(space) = joined[..cut].rfind(char::is_whitespace)
+        && space >= cut / 2
+    {
+        cut = space;
+    }
+    Some(joined[..cut].trim_end().to_owned())
+}
+
+fn fallback_meeting_snippet(conn: &rusqlite::Connection, meeting_id: i64) -> Option<String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT text FROM meeting_segments WHERE meeting_id = ?1 ORDER BY start_ms, id LIMIT 4",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([meeting_id], |r| r.get::<_, String>(0))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    build_snippet_from_texts(rows.iter().map(String::as_str))
+}
+
 impl ContextDatabase {
     pub fn create_meeting(
         &self,
@@ -290,7 +341,12 @@ impl ContextDatabase {
     pub fn set_meeting_status(&self, id: i64, status: MeetingStatus) -> Result<(), ContextError> {
         self.conn().execute(
             "UPDATE meetings SET status = ?2,
-                 ended_at = CASE WHEN ?2 != 'recording' AND ended_at IS NULL THEN unixepoch() ELSE ended_at END
+                 ended_at = CASE WHEN ?2 != 'recording' AND ended_at IS NULL THEN unixepoch() ELSE ended_at END,
+                 duration_ms = CASE
+                     WHEN ?2 != 'recording' AND duration_ms IS NULL
+                     THEN MAX(0, (COALESCE(ended_at, unixepoch()) - created_at) * 1000)
+                     ELSE duration_ms
+                 END
              WHERE id = ?1",
             params![id, status.as_db_str()],
         )?;
@@ -300,7 +356,10 @@ impl ContextDatabase {
     /// Meetings left in `recording` or `refining` after a crash become `ready`.
     pub fn recover_interrupted_meetings(&self) -> Result<usize, ContextError> {
         Ok(self.conn().execute(
-            "UPDATE meetings SET status = 'ready', ended_at = COALESCE(ended_at, unixepoch())
+            "UPDATE meetings
+             SET status = 'ready',
+                 ended_at = COALESCE(ended_at, unixepoch()),
+                 duration_ms = COALESCE(duration_ms, MAX(0, (COALESCE(ended_at, unixepoch()) - created_at) * 1000))
              WHERE status IN ('recording', 'refining')",
             [],
         )?)
@@ -453,9 +512,14 @@ impl ContextDatabase {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {SUMMARY_COLUMNS} FROM meetings m ORDER BY m.created_at DESC, m.id DESC LIMIT ?1"
             ))?;
-            let rows = stmt
+            let mut rows = stmt
                 .query_map([limit], |r| row_to_summary(r, None))?
                 .collect::<Result<Vec<_>, _>>()?;
+            for item in &mut rows {
+                if item.status != MeetingStatus::Recording {
+                    item.snippet = fallback_meeting_snippet(&conn, item.id);
+                }
+            }
             return Ok(rows);
         }
         let like = format!("%{}%", trimmed.replace(['%', '_'], ""));
@@ -471,12 +535,17 @@ impl ContextDatabase {
                 OR m.title LIKE ?2 OR m.user_notes LIKE ?2 OR m.ai_notes LIKE ?2
              ORDER BY m.created_at DESC, m.id DESC LIMIT ?3"
         ))?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![fts_query(trimmed), like, limit], |r| {
                 let snippet: Option<String> = r.get(SUMMARY_LEN)?;
                 row_to_summary(r, snippet)
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        for item in &mut rows {
+            if item.snippet.is_none() && item.status != MeetingStatus::Recording {
+                item.snippet = fallback_meeting_snippet(&conn, item.id);
+            }
+        }
         Ok(rows)
     }
 
@@ -497,7 +566,7 @@ impl ContextDatabase {
                 },
             )
             .optional()?;
-        let Some((meeting, user_notes, ai_notes)) = head else {
+        let Some((mut meeting, user_notes, ai_notes)) = head else {
             return Ok(None);
         };
         let mut stmt = conn.prepare(
@@ -529,6 +598,10 @@ impl ContextDatabase {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        if meeting.status != MeetingStatus::Recording {
+            meeting.snippet =
+                build_snippet_from_texts(segments.iter().take(4).map(|s| s.text.as_str()));
+        }
         Ok(Some(MeetingDetail {
             meeting,
             user_notes,
@@ -1166,5 +1239,51 @@ mod tests {
         assert_eq!(samples.len(), 2);
         db.delete_speaker_sample(samples[0].id).expect("del sample");
         assert_eq!(db.list_speaker_samples(you.id).expect("remaining").len(), 1);
+    }
+
+    #[test]
+    fn finalizes_duration_ms_fallback_snippet_and_recovers_refining_rows() {
+        let db = ContextDatabase::open_in_memory().expect("db");
+        let id = db
+            .create_meeting(
+                "Teams sync",
+                MeetingMode::OnlineCall,
+                Some("Microsoft Teams"),
+            )
+            .expect("create");
+        let you = db
+            .add_meeting_speaker(id, "You", true, None, None)
+            .expect("you");
+        db.insert_meeting_segment(id, Some(you), 0, 2_000, "Hello everyone, let us begin.")
+            .expect("seg1");
+        db.insert_meeting_segment(
+            id,
+            Some(you),
+            2_200,
+            4_500,
+            "Today we review v2.4.3 stability.",
+        )
+        .expect("seg2");
+
+        // Simulate meeting left in `refining` after an interrupted exit.
+        db.set_meeting_status(id, MeetingStatus::Refining)
+            .expect("refining");
+        let recovered = db.recover_interrupted_meetings().expect("recover");
+        assert_eq!(recovered, 1);
+
+        let list = db.list_meetings("", 10).expect("list");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, MeetingStatus::Ready);
+        assert!(list[0].ended_at.is_some());
+        assert!(list[0].duration_ms.is_some());
+        assert_eq!(
+            list[0].snippet.as_deref(),
+            Some("Hello everyone, let us begin. Today we review v2.4.3 stability.")
+        );
+
+        let detail = db.meeting_detail(id).expect("detail").expect("some");
+        assert!(detail.meeting.duration_ms.is_some());
+        assert!(detail.meeting.snippet.is_some());
+        assert!(detail.ai_notes.is_none());
     }
 }

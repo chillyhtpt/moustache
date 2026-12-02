@@ -209,10 +209,13 @@ input[type="search"] {
 
 .main {
   overflow-y: auto;
+  overflow-x: hidden;
   min-width: 0;
 }
 .page {
+  width: 100%;
   max-width: 860px;
+  min-width: 0;
   margin: 0 auto;
   padding: 32px 40px 48px;
 }

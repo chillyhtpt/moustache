@@ -391,6 +391,83 @@ fn slice_seconds(samples: &[f32], start_s: f32, end_s: f32) -> &[f32] {
     &samples[a..b.max(a)]
 }
 
+/// Returns true when 16 kHz audio contains non-silent signal above ~-54 dBFS.
+pub fn is_non_silent_track(samples_16k: &[f32]) -> bool {
+    if samples_16k.is_empty() {
+        return false;
+    }
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &s in samples_16k {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        let d = f64::from(s);
+        sum_sq += d * d;
+    }
+    let rms = (sum_sq / samples_16k.len() as f64).sqrt() as f32;
+    peak > 0.002 || rms > 0.0005
+}
+
+/// Fallback VAD segmentation when diarization returns 0 turns on a non-silent track.
+/// All returned turns use `speaker: 0` (rendered as `Speaker 1`).
+pub fn vad_fallback_turns(samples_16k: &[f32], vad_model: Option<&Path>) -> Vec<DiarizationTurn> {
+    if !is_non_silent_track(samples_16k) {
+        return Vec::new();
+    }
+    let mut vad = vad_model.and_then(|p| SileroVadSession::load(p, 0.3).ok());
+    let mut seg = Segmenter::new();
+    let mut turns = Vec::new();
+    let mut pos = 0usize;
+    while samples_16k.len() - pos >= FRAME {
+        let frame = &samples_16k[pos..pos + FRAME];
+        pos += FRAME;
+        let speech = match vad.as_mut() {
+            Some(v) => {
+                let s = v
+                    .process_512_samples(frame)
+                    .map(|d| d.is_speech)
+                    .unwrap_or_else(|_| energy_is_speech(frame));
+                v.discard_pending_segments();
+                s
+            }
+            None => energy_is_speech(frame),
+        };
+        if let Some(s) = seg.push(frame, speech) {
+            turns.push(DiarizationTurn {
+                start_s: s.start_ms as f32 / 1000.0,
+                end_s: s.end_ms as f32 / 1000.0,
+                speaker: 0,
+            });
+        }
+    }
+    if let Some(s) = seg.flush() {
+        turns.push(DiarizationTurn {
+            start_s: s.start_ms as f32 / 1000.0,
+            end_s: s.end_ms as f32 / 1000.0,
+            speaker: 0,
+        });
+    }
+    // If VAD/energy missed quiet speech on a clearly non-silent track, split into STT chunks.
+    if turns.is_empty() {
+        let total_s = samples_16k.len() as f32 / 16_000.0;
+        let mut s = 0.0f32;
+        while s < total_s {
+            let e = (s + MAX_STT_SECONDS).min(total_s);
+            if e - s > 0.2 {
+                turns.push(DiarizationTurn {
+                    start_s: s,
+                    end_s: e,
+                    speaker: 0,
+                });
+            }
+            s = e;
+        }
+    }
+    turns
+}
+
 fn clean_text(text: &str, dict: &[DictionaryEntry], matcher: &PhoneticMatcher) -> String {
     clean_fillers(&apply_dictionary_and_phonetic_passes(text, dict, matcher))
 }
@@ -533,7 +610,13 @@ async fn run_inner(
                 .diarize_with_count(samples.clone(), req.num_speakers)
                 .await
                 .map_err(ImportError::Failed)?;
-            let turns = postprocess_diarization_turns(&raw_turns);
+            let mut turns = postprocess_diarization_turns(&raw_turns);
+            if turns.is_empty() && is_non_silent_track(&samples) {
+                tracing::warn!(
+                    "diarizer returned 0 turns for non-silent track; falling back to VAD segmentation labeled Speaker 1"
+                );
+                turns = vad_fallback_turns(&samples, ctx.vad_model.as_deref());
+            }
             check(cancel)?;
             rep.report(ImportStage::DetectingSpeakers, 0.7);
 

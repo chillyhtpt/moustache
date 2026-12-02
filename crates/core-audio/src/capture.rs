@@ -7,7 +7,7 @@
 //!   worker thread so hook threads never block) and closes/drops it immediately
 //!   on `stop()`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -92,6 +92,8 @@ struct ActiveWorkerState {
     spill: Option<PcmSpillWriter>,
     total_16k_samples: u64,
     phase: f32,
+    stream_errors: Arc<AtomicU64>,
+    last_logged_errors: u64,
 }
 
 pub struct OnDemandAudioEngine {
@@ -332,7 +334,7 @@ fn audio_worker_inner(
                     continue;
                 };
                 match open_cpal_stream(device_id.as_deref(), prod, Arc::clone(&meter)) {
-                    Ok((stream, resampler)) => {
+                    Ok((stream, resampler, stream_errors)) => {
                         let spill_writer = spill.and_then(|cfg| {
                             PcmSpillWriter::create(cfg)
                                 .map_err(|e| {
@@ -354,6 +356,8 @@ fn audio_worker_inner(
                             spill: spill_writer,
                             total_16k_samples: 0,
                             phase: 0.0,
+                            stream_errors,
+                            last_logged_errors: 0,
                         });
                         let _ = reply.send(Ok(()));
                     }
@@ -428,6 +432,18 @@ fn audio_worker_inner(
 
         if let Some(st) = active.as_mut() {
             drain_ring_into_state(&mut cons, &mut scratch, st);
+            let err_total = st.stream_errors.load(Ordering::Relaxed);
+            if err_total > st.last_logged_errors {
+                let delta = err_total - st.last_logged_errors;
+                if st.last_logged_errors == 0 || delta >= 10 {
+                    tracing::warn!(
+                        new_errors = delta,
+                        total_errors = err_total,
+                        "cpal input stream reported buffer underrun/overrun"
+                    );
+                    st.last_logged_errors = err_total;
+                }
+            }
         }
     }
 }
@@ -487,12 +503,13 @@ pub(crate) fn push_meter_levels(meter: &WaveformMeter, slice: &[f32], phase: &mu
 
 /// Opens and starts a `cpal` input stream on the device with `device_id`
 /// (default input device when `None` or not found) that pushes raw interleaved
-/// samples into `prod`. Returns the stream and a resampler for its native format.
+/// samples into `prod`. Returns the stream, a resampler for its native format,
+/// and a lock-free atomic stream-error counter (zero logging/blocking in callback).
 pub(crate) fn open_cpal_stream(
     device_id: Option<&str>,
     mut prod: RingProducer,
     _meter: Arc<WaveformMeter>,
-) -> Result<(Stream, StreamingResampler), AudioError> {
+) -> Result<(Stream, StreamingResampler, Arc<AtomicU64>), AudioError> {
     let host = cpal::default_host();
     let device = if let Some(wanted) = device_id {
         host.input_devices()
@@ -513,8 +530,11 @@ pub(crate) fn open_cpal_stream(
     let config: StreamConfig = supported.into();
     let resampler = StreamingResampler::new(config.sample_rate, usize::from(config.channels))?;
 
-    let err_fn = |err: cpal::Error| {
-        tracing::warn!("cpal input stream error: {err}");
+    // Never lock, allocate, or flush log files inside the real-time cpal audio thread.
+    let error_count = Arc::new(AtomicU64::new(0));
+    let err_counter = Arc::clone(&error_count);
+    let err_fn = move |_err: cpal::Error| {
+        err_counter.fetch_add(1, Ordering::Relaxed);
     };
 
     // Zero heap allocations inside every audio callback variant: push directly to pre-allocated ring.
@@ -530,8 +550,12 @@ pub(crate) fn open_cpal_stream(
         SampleFormat::I16 => device.build_input_stream(
             config,
             move |data: &[i16], _| {
-                for &s in data {
-                    let _ = prod.push_sample(f32::from(s) / 32768.0);
+                let mut buf = [0.0f32; 512];
+                for chunk in data.chunks(buf.len()) {
+                    for (dst, &src) in buf.iter_mut().zip(chunk) {
+                        *dst = f32::from(src) / 32768.0;
+                    }
+                    let _ = prod.push_mono_slice(&buf[..chunk.len()]);
                 }
             },
             err_fn,
@@ -540,8 +564,12 @@ pub(crate) fn open_cpal_stream(
         SampleFormat::U16 => device.build_input_stream(
             config,
             move |data: &[u16], _| {
-                for &s in data {
-                    let _ = prod.push_sample((f32::from(s) - 32768.0) / 32768.0);
+                let mut buf = [0.0f32; 512];
+                for chunk in data.chunks(buf.len()) {
+                    for (dst, &src) in buf.iter_mut().zip(chunk) {
+                        *dst = (f32::from(src) - 32768.0) / 32768.0;
+                    }
+                    let _ = prod.push_mono_slice(&buf[..chunk.len()]);
                 }
             },
             err_fn,
@@ -558,7 +586,7 @@ pub(crate) fn open_cpal_stream(
     stream
         .play()
         .map_err(|e| AudioError::StreamOpen(e.to_string()))?;
-    Ok((stream, resampler))
+    Ok((stream, resampler, error_count))
 }
 
 #[cfg(test)]
