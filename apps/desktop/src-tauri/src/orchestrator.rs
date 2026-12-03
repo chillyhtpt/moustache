@@ -6,13 +6,15 @@
 //! `PasteEngine` (+ delayed restore & elevated hint) -> 15s scoped auto-learn -> FTS5 History.
 
 use std::fs::File;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use core_audio::{
-    CaptureEngine, CaptureHandle, CaptureStopOutput, SpillConfig, archive_to_recent_ring,
-    discard_recovery_file, meta_path_for, pcm_sample_count,
+    ACTIVE_PCM_FILENAME, CaptureEngine, CaptureHandle, CaptureStopOutput, SpillConfig,
+    archive_to_recent_ring, discard_recovery_file, meta_path_for, pcm_sample_count,
 };
 use core_context::{
     AppRule, ContextDatabase, HistoryInsert, HistoryItem, PhoneticMatcher, SnippetVars,
@@ -26,12 +28,14 @@ use core_platform::{
 };
 use core_voice::{
     CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress, ChunkedTranscribeOptions, CloudStt,
-    DICTATION_SAMPLE_RATE, LOCAL_MODEL_LOAD_TIMEOUT, LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset,
-    LlmProvider, LocalLlmProvider, OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT,
-    RuntimeDiagnostic, SafePolishOutcome, SttProvider, SttRequest, TranscriptResult, VoiceError,
-    keyring_account_name, log_dictation_audio_stats, normalize_dictation_gain, polish_text_safely,
-    read_api_key, resolve_llm_target, supports_parakeet_language,
-    transcribe_16khz_chunked_with_options, transcribe_pcm16_reader_chunked_with_options,
+    DICTATION_SAMPLE_RATE, DictationChunker, FrameVad, LOCAL_MODEL_LOAD_TIMEOUT,
+    LOCAL_POLISH_TIMEOUT, LlmConfig, LlmPreset, LlmProvider, LocalLlmProvider,
+    OpenAiCompatProvider, PolishStyle, REMOTE_POLISH_TIMEOUT, RuntimeDiagnostic, SafePolishOutcome,
+    SttProvider, SttRequest, TranscriptResult, VoiceError, compress_long_dead_silence_for_whisper,
+    join_window_transcripts, keyring_account_name, log_dictation_audio_stats,
+    normalize_dictation_gain, polish_text_safely, read_api_key, resolve_llm_target,
+    supports_parakeet_language, transcribe_16khz_chunked_with_options,
+    transcribe_pcm16_reader_chunked_with_options,
 };
 use tauri::AppHandle;
 use tauri_specta::Event;
@@ -41,11 +45,20 @@ use crate::ipc::{
     AppSettings, HudStateChangedEvent, RuntimeDiagnosticEvent, TranscriptCompletedEvent,
 };
 
+struct LiveSpillDecoder {
+    pcm_path: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<Result<TranscriptResult, VoiceError>>,
+}
+
 pub struct Orchestrator {
     runtime: Arc<AppRuntime>,
     app: Mutex<Option<AppHandle>>,
     machine: Mutex<CapsLockStateMachine>,
     active_capture: Mutex<Option<Box<dyn CaptureHandle>>>,
+    live_decoder: Mutex<Option<LiveSpillDecoder>>,
     captured_window: Mutex<Option<ActiveWindow>>,
     captured_target: Mutex<Option<PasteTarget>>,
     capture_started: Mutex<Option<Instant>>,
@@ -67,6 +80,7 @@ impl Orchestrator {
             app: Mutex::new(None),
             machine: Mutex::new(CapsLockStateMachine::new(initial_gestures)),
             active_capture: Mutex::new(None),
+            live_decoder: Mutex::new(None),
             captured_window: Mutex::new(None),
             captured_target: Mutex::new(None),
             capture_started: Mutex::new(None),
@@ -297,7 +311,7 @@ impl Orchestrator {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 
-        let (device_id, llm_cfg, language_hint) = {
+        let (device_id, llm_cfg, language_hint, cloud_stt) = {
             let settings = self
                 .runtime
                 .settings
@@ -307,12 +321,13 @@ impl Orchestrator {
                 settings.selected_input_device.clone(),
                 settings.llm.clone(),
                 settings.language_hint.clone(),
+                settings.cloud_stt,
             )
         };
         let window_snapshot = window.unwrap_or_default();
         let spill = SpillConfig {
             recovery_dir: self.runtime.data_root.join("recovery"),
-            language: language_hint.unwrap_or_else(|| "auto".into()),
+            language: language_hint.clone().unwrap_or_else(|| "auto".into()),
             app_name: window_snapshot.app_name,
             bundle_or_exe: window_snapshot.bundle_or_exe,
             mode: match kind {
@@ -320,6 +335,20 @@ impl Orchestrator {
                 RecordingKind::HandsFree => "hands_free".into(),
             },
         };
+        // Pre-warm Parakeet immediately when recording starts so cold-start load
+        // (~2.5 s) overlaps user speech rather than delaying transcription on stop.
+        if cloud_stt.is_none() && supports_parakeet_language(language_hint.as_deref()) {
+            let rt = Arc::clone(&self.runtime);
+            let fut = async move {
+                rt.parakeet.prewarm().await;
+            };
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn(fut);
+            } else {
+                tauri::async_runtime::spawn(fut);
+            }
+        }
+        // Only pre-warm llama-server when Local AI polish is explicitly active.
         if llm_cfg.preset == LlmPreset::Local {
             let engine = Arc::clone(&self.runtime.local_llm);
             let fut = async move {
@@ -339,6 +368,78 @@ impl Orchestrator {
         (device_id, spill)
     }
 
+    fn cancel_live_decoder(&self) {
+        if let Some(dec) = self
+            .live_decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            dec.cancel_flag.store(true, Ordering::Release);
+            dec.notify.notify_one();
+            dec.task.abort();
+        }
+    }
+
+    fn start_live_decoder(&self) {
+        self.cancel_live_decoder();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pcm_path = self
+            .runtime
+            .data_root
+            .join("recovery")
+            .join(ACTIVE_PCM_FILENAME);
+        if !pcm_path.is_file() {
+            return;
+        }
+        let settings = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dict_entries = self.runtime.db.list_dictionary().unwrap_or_default();
+        let rules = self.runtime.db.list_app_rules().unwrap_or_default();
+        let win = self
+            .captured_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
+        let active_rule = resolve_rule(&rules, &win);
+        let boost = active_rule
+            .map(|r| r.vocabulary_boost.as_slice())
+            .unwrap_or(&[]);
+        let req = SttRequest {
+            language_hint: settings.language_hint.clone(),
+            hotwords: rank_hotwords(&dict_entries, boost),
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let dec_path = pcm_path.clone();
+        let dec_stop = Arc::clone(&stop_flag);
+        let dec_cancel = Arc::clone(&cancel_flag);
+        let dec_notify = Arc::clone(&notify);
+
+        let task = handle.spawn(async move {
+            run_live_spill_decoder(
+                runtime, dec_path, settings, req, dec_stop, dec_cancel, dec_notify,
+            )
+            .await
+        });
+        *self.live_decoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(LiveSpillDecoder {
+            pcm_path,
+            stop_flag,
+            cancel_flag,
+            notify,
+            task,
+        });
+    }
+
     fn finish_start_capture(&self, res: Result<Box<dyn CaptureHandle>, core_audio::AudioError>) {
         match res {
             Ok(handle) => {
@@ -346,6 +447,7 @@ impl Orchestrator {
                     .active_capture
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                self.start_live_decoder();
             }
             Err(err) => {
                 tracing::error!("microphone activation failed: {err}");
@@ -404,6 +506,7 @@ impl Orchestrator {
             CapsLockCommand::CancelCapture {
                 pass_through_caps_lock,
             } => {
+                self.cancel_live_decoder();
                 *self
                     .captured_window
                     .lock()
@@ -461,19 +564,50 @@ impl Orchestrator {
                     .take()
                     .map_or(0, |s| s.elapsed().as_millis() as i64);
                 let kind = *self.last_kind.lock().unwrap_or_else(|e| e.into_inner());
+                let live_decoder = self
+                    .live_decoder
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
 
                 let this = Arc::clone(self);
                 tauri::async_runtime::spawn(async move {
-                    this.finish_pipeline(handle, window, captured_target, kind, audio_ms)
-                        .await;
+                    let worker_this = Arc::clone(&this);
+                    this.run_finish_guarded(async move {
+                        worker_this
+                            .finish_pipeline(
+                                handle,
+                                live_decoder,
+                                window,
+                                captured_target,
+                                kind,
+                                audio_ms,
+                            )
+                            .await;
+                    })
+                    .await;
                 });
             }
+        }
+    }
+
+    async fn run_finish_guarded<F>(self: &Arc<Self>, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Err(join_err) = tokio::spawn(fut).await {
+            tracing::error!("dictation pipeline worker failed unexpectedly: {join_err}");
+            self.finish_cleanup(HudState::Notice {
+                message: "Dictation processing failed unexpectedly; recording was saved.".into(),
+                is_error: true,
+            });
         }
     }
 
     async fn finish_pipeline(
         self: &Arc<Self>,
         handle: Option<Box<dyn CaptureHandle>>,
+        live_decoder: Option<LiveSpillDecoder>,
         window: ActiveWindow,
         captured_target: Option<PasteTarget>,
         kind: RecordingKind,
@@ -488,13 +622,23 @@ impl Orchestrator {
         }
 
         let stop_out = match handle {
-            Some(h) => tokio::task::spawn_blocking(move || h.stop_with_recovery())
-                .await
-                .unwrap_or(CaptureStopOutput {
-                    tail_samples: Vec::new(),
-                    total_samples: 0,
-                    pcm_path: None,
-                }),
+            Some(h) => match tokio::task::spawn_blocking(move || h.stop_with_recovery()).await {
+                Ok(out) => out,
+                Err(join_err) => {
+                    // Capture stop panicked or was cancelled: reset to Idle and show a banner.
+                    tracing::error!("capture stop worker failed: {join_err}");
+                    if let Some(dec) = live_decoder {
+                        dec.cancel_flag.store(true, Ordering::Release);
+                        dec.notify.notify_one();
+                        dec.task.abort();
+                    }
+                    self.finish_cleanup(HudState::Notice {
+                        message: "Recording could not be saved. Check the logs for details.".into(),
+                        is_error: true,
+                    });
+                    return;
+                }
+            },
             None => CaptureStopOutput {
                 tail_samples: Vec::new(),
                 total_samples: 0,
@@ -504,6 +648,11 @@ impl Orchestrator {
 
         let pcm_path = stop_out.pcm_path.clone();
         if stop_out.total_samples < 1_600 {
+            if let Some(dec) = live_decoder {
+                dec.cancel_flag.store(true, Ordering::Release);
+                dec.notify.notify_one();
+                dec.task.abort();
+            }
             if let Some(ref p) = pcm_path {
                 let _ = discard_recovery_file(p);
             }
@@ -533,36 +682,60 @@ impl Orchestrator {
             hotwords,
         };
 
-        let stt_result = if stop_out.total_samples <= CHUNK_THRESHOLD_SAMPLES as u64 {
-            // Short/medium recording (<= 28 s): send entire buffer directly in a single
-            // decode call with safe gain lift and zero VAD speech deletion.
-            let loaded = tokio::task::spawn_blocking(move || stop_out.load_all_f32())
-                .await
-                .map_err(|e| VoiceError::Io(std::io::Error::other(e.to_string())))
-                .and_then(|res| {
-                    res.map_err(|e| VoiceError::Io(std::io::Error::other(e.to_string())))
-                });
-            match loaded {
-                Ok(mut samples) => {
-                    if samples.len() < 1_600 {
-                        if let Some(ref p) = pcm_path {
-                            let _ = discard_recovery_file(p);
-                        }
-                        self.finish_cleanup(HudState::Idle);
-                        return;
-                    }
-                    let stats = normalize_dictation_gain(&mut samples);
-                    let duration_ms =
-                        ((samples.len() as u64) * 1000) / DICTATION_SAMPLE_RATE as u64;
-                    log_dictation_audio_stats(duration_ms, stats, 1);
-                    self.run_stt(&settings, &samples, &stt_req).await
-                }
-                Err(err) => Err(err),
+        // Free capture buffers immediately once STT completes so temporary PCM vectors
+        // never linger during polish/paste.
+        let use_live_decoder = live_decoder.as_ref().is_some_and(|dec| {
+            stop_out.total_samples > CHUNK_THRESHOLD_SAMPLES as u64
+                && stop_out.pcm_path.as_deref() == Some(dec.pcm_path.as_path())
+        });
+        let live_decoder = match live_decoder {
+            Some(dec) if use_live_decoder => Some(dec),
+            Some(dec) => {
+                dec.cancel_flag.store(true, Ordering::Release);
+                dec.notify.notify_one();
+                dec.task.abort();
+                None
             }
-        } else {
-            // Long recording (> 28 s): stream lossless pause-aligned <= 28 s windows from disk.
-            self.run_chunked_stt_from_output(&settings, &stop_out, &stt_req, true)
+            None => None,
+        };
+        let stt_result = if let Some(dec) = live_decoder {
+            drop(stop_out);
+            dec.stop_flag.store(true, Ordering::Release);
+            dec.notify.notify_one();
+            dec.task
                 .await
+                .map_err(|e| VoiceError::Inference(format!("background decode failed: {e}")))
+                .and_then(|r| r)
+        } else {
+            if stop_out.total_samples <= CHUNK_THRESHOLD_SAMPLES as u64 {
+                let loaded = tokio::task::spawn_blocking(move || stop_out.load_all_f32())
+                    .await
+                    .map_err(|e| VoiceError::Io(std::io::Error::other(e.to_string())))
+                    .and_then(|res| {
+                        res.map_err(|e| VoiceError::Io(std::io::Error::other(e.to_string())))
+                    });
+                match loaded {
+                    Ok(mut samples) => {
+                        if samples.len() < 1_600 {
+                            if let Some(ref p) = pcm_path {
+                                let _ = discard_recovery_file(p);
+                            }
+                            self.finish_cleanup(HudState::Idle);
+                            return;
+                        }
+                        let stats = normalize_dictation_gain(&mut samples);
+                        let duration_ms =
+                            ((samples.len() as u64) * 1000) / DICTATION_SAMPLE_RATE as u64;
+                        log_dictation_audio_stats(duration_ms, stats, 1);
+                        self.run_stt(&settings, &samples, &stt_req).await
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                // Long recording (> 25 s): stream lossless pause-aligned windows (about 22 s) from disk.
+                self.run_chunked_stt_from_output(&settings, &stop_out, &stt_req, true)
+                    .await
+            }
         };
 
         let transcript = match stt_result {
@@ -586,7 +759,7 @@ impl Orchestrator {
             return;
         }
 
-        // Stage 2: Exact misspelling + Double Metaphone/Jaro-Winkler pass + deterministic fillers.
+        // Stage 2: exact misspelling + char-safe fuzzy dictionary pass + deterministic fillers.
         let stage2_text =
             apply_dictionary_and_phonetic_passes(&transcript.text, &dict_entries, &self.phonetic);
         let stage2_text = if settings.remove_fillers {
@@ -715,9 +888,33 @@ impl Orchestrator {
         self.dispatch_input(CapsLockInput::ProcessingCompleted);
     }
 
-    /// Transcribes an unfinalized `.pcm` recovery recording in bounded chunks and saves
-    /// it to History without touching the user's clipboard/active window.
-    pub async fn transcribe_recovery_file(&self, pcm_path: &Path) -> Result<HistoryItem, String> {
+    /// Transcribes an unfinalized `.pcm` recovery recording in bounded chunks inside a
+    /// panic-shielded worker task and saves it to History without touching the clipboard.
+    pub async fn transcribe_recovery_file(
+        self: &Arc<Self>,
+        pcm_path: &Path,
+    ) -> Result<HistoryItem, String> {
+        let this = Arc::clone(self);
+        let path = pcm_path.to_path_buf();
+        Self::await_recovery_guarded(tokio::spawn(async move {
+            this.transcribe_recovery_file_inner(&path).await
+        }))
+        .await
+    }
+
+    async fn await_recovery_guarded(
+        handle: tokio::task::JoinHandle<Result<HistoryItem, String>>,
+    ) -> Result<HistoryItem, String> {
+        match handle.await {
+            Ok(res) => res,
+            Err(join_err) => {
+                tracing::error!("recovery transcription worker panicked/failed: {join_err}");
+                Err("Recovery transcription failed unexpectedly. You can still Export WAV or retry.".into())
+            }
+        }
+    }
+
+    async fn transcribe_recovery_file_inner(&self, pcm_path: &Path) -> Result<HistoryItem, String> {
         let samples_count = pcm_sample_count(pcm_path).map_err(|e| e.to_string())?;
         if samples_count < 1_600 {
             let _ = discard_recovery_file(pcm_path);
@@ -1100,6 +1297,290 @@ fn record_post_paste_corrections(
     let _ = Duration::from_secs(1);
 }
 
+fn pcm_linear_to_dbfs(val: f32) -> f32 {
+    if val <= 1e-6 {
+        -120.0
+    } else {
+        20.0 * val.log10()
+    }
+}
+
+/// Incrementally feeds flushed PCM16 bytes from `recovery/active_dictation.pcm` into
+/// `DictationChunker` while recording continues, decoding completed about 22 s windows on a
+/// background task so stopping only waits for the final tail chunk.
+async fn run_live_spill_decoder(
+    runtime: Arc<AppRuntime>,
+    pcm_path: PathBuf,
+    settings: AppSettings,
+    req: SttRequest,
+    stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+) -> Result<TranscriptResult, VoiceError> {
+    let started = Instant::now();
+    let silero = runtime
+        .models
+        .installed_primary_file(core_voice::ModelId::SileroVadV6);
+    let mut vad = FrameVad::new(silero.as_deref());
+    let mut chunker = DictationChunker::new();
+    let is_whisper =
+        settings.cloud_stt.is_none() && !supports_parakeet_language(req.language_hint.as_deref());
+
+    const FRAME_LEN: usize = 512;
+    let mut file_offset_bytes: u64 = 0;
+    let mut leftover_byte: Option<u8> = None;
+    let mut frame_f32: Vec<f32> = Vec::with_capacity(FRAME_LEN);
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    let mut detected_language: Option<String> = None;
+    let mut provider_id = if settings.cloud_stt.is_some() {
+        "cloud".to_owned()
+    } else if is_whisper {
+        "whisper-large-v3-turbo".to_owned()
+    } else {
+        "parakeet-tdt-v3".to_owned()
+    };
+    let mut chunk_index = 0usize;
+    let mut stream_peak = 0.0f32;
+    let mut stream_sq = 0.0f64;
+    let mut processed_samples: u64 = 0;
+    let mut max_gain_db = 0.0f32;
+    let mut raw_buf = vec![0u8; 64 * 1024];
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(VoiceError::Cancelled("capture cancelled".into()));
+        }
+        let stopping = stop_flag.load(Ordering::Acquire);
+        let read_bytes = tokio::task::spawn_blocking({
+            let path = pcm_path.clone();
+            let offset = file_offset_bytes;
+            let mut buf = std::mem::take(&mut raw_buf);
+            move || -> (Vec<u8>, usize, std::io::Result<()>) {
+                use std::io::{Seek, SeekFrom};
+                if buf.is_empty() {
+                    buf.resize(64 * 1024, 0);
+                }
+                let res = (|| -> std::io::Result<usize> {
+                    let mut f = File::open(&path)?;
+                    f.seek(SeekFrom::Start(offset))?;
+                    f.read(&mut buf)
+                })();
+                match res {
+                    Ok(n) => (buf, n, Ok(())),
+                    Err(e) => (buf, 0, Err(e)),
+                }
+            }
+        })
+        .await
+        .map_err(|e| VoiceError::Inference(e.to_string()))?;
+        raw_buf = read_bytes.0;
+        let n = match read_bytes.2 {
+            Ok(()) => read_bytes.1,
+            Err(err) => {
+                if stopping {
+                    return Err(VoiceError::Io(err));
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+                    _ = notify.notified() => {}
+                }
+                continue;
+            }
+        };
+
+        if n > 0 {
+            file_offset_bytes += n as u64;
+            let mut pos = 0usize;
+            if let Some(prev) = leftover_byte.take() {
+                let s = f32::from(i16::from_le_bytes([prev, raw_buf[0]])) / 32768.0;
+                stream_peak = stream_peak.max(s.abs());
+                stream_sq += f64::from(s) * f64::from(s);
+                processed_samples += 1;
+                pos = 1;
+                frame_f32.push(s);
+                if frame_f32.len() == FRAME_LEN {
+                    let speech = vad.is_speech(&frame_f32);
+                    if let Some(win) = chunker.push_frame_window(&frame_f32, speech) {
+                        decode_live_window(
+                            &runtime,
+                            &settings,
+                            &req,
+                            is_whisper,
+                            win,
+                            &mut chunk_index,
+                            &mut parts,
+                            &mut detected_language,
+                            &mut provider_id,
+                            &mut max_gain_db,
+                        )
+                        .await?;
+                    }
+                    frame_f32.clear();
+                }
+            }
+            while pos + 1 < n {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(VoiceError::Cancelled("capture cancelled".into()));
+                }
+                let s = f32::from(i16::from_le_bytes([raw_buf[pos], raw_buf[pos + 1]])) / 32768.0;
+                stream_peak = stream_peak.max(s.abs());
+                stream_sq += f64::from(s) * f64::from(s);
+                processed_samples += 1;
+                pos += 2;
+                frame_f32.push(s);
+                if frame_f32.len() == FRAME_LEN {
+                    let speech = vad.is_speech(&frame_f32);
+                    if let Some(win) = chunker.push_frame_window(&frame_f32, speech) {
+                        decode_live_window(
+                            &runtime,
+                            &settings,
+                            &req,
+                            is_whisper,
+                            win,
+                            &mut chunk_index,
+                            &mut parts,
+                            &mut detected_language,
+                            &mut provider_id,
+                            &mut max_gain_db,
+                        )
+                        .await?;
+                    }
+                    frame_f32.clear();
+                }
+            }
+            if pos < n {
+                leftover_byte = Some(raw_buf[pos]);
+            }
+            continue;
+        }
+
+        if !stopping {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = notify.notified() => {}
+            }
+            continue;
+        }
+
+        if !frame_f32.is_empty() {
+            let rms =
+                (frame_f32.iter().map(|s| s * s).sum::<f32>() / frame_f32.len() as f32).sqrt();
+            if let Some(win) = chunker.push_frame_window(&frame_f32, rms >= 0.015) {
+                decode_live_window(
+                    &runtime,
+                    &settings,
+                    &req,
+                    is_whisper,
+                    win,
+                    &mut chunk_index,
+                    &mut parts,
+                    &mut detected_language,
+                    &mut provider_id,
+                    &mut max_gain_db,
+                )
+                .await?;
+            }
+            frame_f32.clear();
+        }
+        if let Some(last) = chunker.flush_window() {
+            decode_live_window(
+                &runtime,
+                &settings,
+                &req,
+                is_whisper,
+                last,
+                &mut chunk_index,
+                &mut parts,
+                &mut detected_language,
+                &mut provider_id,
+                &mut max_gain_db,
+            )
+            .await?;
+        }
+        break;
+    }
+
+    let rms = if processed_samples > 0 {
+        (stream_sq / processed_samples as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    let duration_ms = (processed_samples * 1000) / DICTATION_SAMPLE_RATE as u64;
+    log_dictation_audio_stats(
+        duration_ms,
+        core_voice::AudioGainStats {
+            peak_dbfs: pcm_linear_to_dbfs(stream_peak),
+            rms_dbfs: pcm_linear_to_dbfs(rms),
+            gain_applied_db: max_gain_db,
+        },
+        chunk_index,
+    );
+
+    Ok(TranscriptResult {
+        text: join_window_transcripts(&parts),
+        detected_language: detected_language.or_else(|| req.language_hint.clone()),
+        provider_id,
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decode_live_window(
+    runtime: &AppRuntime,
+    settings: &AppSettings,
+    req: &SttRequest,
+    is_whisper: bool,
+    win: core_voice::AudioWindow,
+    chunk_index: &mut usize,
+    parts: &mut Vec<(String, bool)>,
+    detected_language: &mut Option<String>,
+    provider_id: &mut String,
+    max_gain_db: &mut f32,
+) -> Result<(), VoiceError> {
+    *chunk_index += 1;
+    let mut audio = if is_whisper {
+        compress_long_dead_silence_for_whisper(&win.samples)
+    } else {
+        win.samples
+    };
+    let stats = normalize_dictation_gain(&mut audio);
+    *max_gain_db = max_gain_db.max(stats.gain_applied_db);
+
+    let res = if let Some(preset) = settings.cloud_stt {
+        let key_name = match preset {
+            core_voice::CloudSttPreset::OpenAiTranscribe => "api_key_openai_stt",
+            core_voice::CloudSttPreset::DeepgramFlux => "api_key_deepgram_stt",
+            core_voice::CloudSttPreset::ElevenLabsScribe => "api_key_elevenlabs_stt",
+        };
+        let key = read_api_key(key_name).unwrap_or_default();
+        CloudStt::new(preset, key)
+            .transcribe_16khz(&audio, req)
+            .await?
+    } else if !is_whisper {
+        let (r, _) = runtime
+            .parakeet
+            .transcribe_16khz_with_diagnostics(&audio, req)
+            .await?;
+        r
+    } else {
+        let (r, _) = runtime
+            .whisper_turbo
+            .transcribe_16khz_with_diagnostics(&audio, req)
+            .await?;
+        r
+    };
+    drop(audio);
+    *provider_id = res.provider_id;
+    if detected_language.is_none() {
+        *detected_language = res.detected_language;
+    }
+    let trimmed = res.text.trim();
+    if !trimmed.is_empty() {
+        parts.push((trimmed.to_owned(), win.split_mid_thought));
+    }
+    Ok(())
+}
+
 pub enum LlmCleanupTarget {
     Skip {
         note: Option<String>,
@@ -1402,6 +1883,48 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("ort build env") || w.contains("Smart-Turn")),
             "unexpected ort/Smart-Turn warnings: {captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::panic)]
+    async fn panicking_dictation_and_recovery_workers_never_hang_ui() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = crate::StorageLayout::new(dir.path().to_path_buf());
+        let runtime = Arc::new(crate::AppRuntime::open(&layout).expect("open runtime"));
+        let orch = Orchestrator::new(runtime);
+
+        // Move CapsLockStateMachine into Processing, then run a panicking finish worker.
+        {
+            let mut sm = orch.machine.lock().expect("lock");
+            let now = Instant::now();
+            let _ = sm.handle(CapsLockInput::HudStartClicked, now);
+            let _ = sm.handle(CapsLockInput::HudStopClicked, now);
+            assert_eq!(sm.phase(), CapsLockPhase::Processing);
+        }
+        orch.run_finish_guarded(async move {
+            panic!("simulated runtime panic inside dictation pipeline");
+        })
+        .await;
+
+        assert_eq!(
+            orch.machine.lock().expect("lock").phase(),
+            CapsLockPhase::Idle,
+            "panicking finish worker MUST reset state machine to Idle"
+        );
+        let hud = orch.runtime.hud_state.lock().expect("hud").clone();
+        assert!(
+            matches!(hud, HudState::Notice { is_error: true, .. }),
+            "panicking finish worker MUST surface an error HUD Notice instead of spinning forever, got {hud:?}"
+        );
+
+        let panic_handle = tokio::spawn(async move {
+            panic!("simulated panic in recovery worker");
+        });
+        let rec_res = Orchestrator::await_recovery_guarded(panic_handle).await;
+        assert!(
+            rec_res.is_err(),
+            "panicking recovery worker MUST return concise Err instead of hanging"
         );
     }
 }

@@ -35,7 +35,7 @@
 | Dynamic FFI | `libloading` | `0.9.1` | crates.io (targeting vendored `sherpa-onnx-v2.0.3-c-api.h`) |
 | Win32 Platform | `windows` | `0.101.0` | crates.io (`2026-11-30`) |
 | macOS Platform | `objc2` `0.6.5` / `objc2-*` `0.3.2` (`macos` 14.2+) | `CGEventTap`, `IOHIDSetModifierLockState`, `NSPanel`, `CALayer`, CoreAudio Process Tap |
-| Text/Phonetics | `rphonetic` / `strsim` | `4.0.2` / `0.11.1` | crates.io |
+| Text/Fuzzy matching | `strsim` | `0.11.1` | crates.io |
 | Frontend | `react` / `vite` / `tailwindcss` / `typescript` | `19.3.1` / `8.4.0` / `4.3.5` / `7.0.2` | npm |
 
 ---

@@ -154,6 +154,21 @@ impl AppRuntime {
             }
             let _ = db.save_settings_json("double_tap_v245", "1");
         }
+        // One-time v2.4.6 migration: turn off the implicit 0.8B Fast local polish default
+        // (keeps Opt-in Balanced/Deep/OpenRouter/Ollama untouched, cuts 600-800 MB RAM + delay).
+        if db
+            .load_settings_json("polish_default_v246")
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            if settings.llm.preset == core_voice::LlmPreset::Local
+                && settings.llm.local_tier == core_voice::LocalLlmTier::Fast
+            {
+                settings.llm.preset = core_voice::LlmPreset::Off;
+            }
+            let _ = db.save_settings_json("polish_default_v246", "1");
+        }
         // Persist the upgraded shape right away and drop the old Anthropic key slot.
         if let Ok(json) = serde_json::to_string(&settings) {
             let _ = db.save_settings_json("app", &json);
@@ -286,12 +301,16 @@ pub fn run() {
             build_tray(app)?;
             apply_native_window_icons(app);
 
-            // Unload the local AI model after the idle TTL so baseline RAM stays low.
-            let reaper = Arc::clone(&runtime.local_llm);
+            // Unload idle local AI and Whisper Turbo models on TTL so baseline RAM stays < 500 MB.
+            let reaper_runtime = Arc::clone(&runtime);
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(30)).await;
-                    reaper.evict_if_idle().await;
+                    reaper_runtime.local_llm.evict_if_idle().await;
+                    reaper_runtime
+                        .whisper_turbo
+                        .evict_if_idle(Duration::from_secs(120))
+                        .await;
                 }
             });
             Ok(())
@@ -446,7 +465,7 @@ mod tests {
             "selectedInputDevice":"Mic 1"}"#;
         let settings = parse_settings_json(json).expect("legacy settings parse");
         assert_eq!(settings.selected_input_device.as_deref(), Some("Mic 1"));
-        assert_eq!(settings.llm.preset, core_voice::LlmPreset::Local);
+        assert_eq!(settings.llm.preset, core_voice::LlmPreset::Off);
         assert!(!settings.onboarding_completed);
         assert!(settings.auto_update_check);
     }

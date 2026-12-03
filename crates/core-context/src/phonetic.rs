@@ -1,19 +1,19 @@
-//! Phonetic + fuzzy replacement pass (Double Metaphone + Jaro-Winkler)
+//! UTF-8-safe phonetic + fuzzy replacement pass (char-safe ASCII folding +
+//! normalized consonant key + Jaro-Winkler + bounded Levenshtein distance)
 //! with 1..3-word n-gram sliding windows and common-word frequency guards.
 
-use rphonetic::{DoubleMetaphone, Encoder};
-use strsim::jaro_winkler;
+use strsim::{jaro_winkler, levenshtein};
 
 use crate::DictionaryEntry;
 
-/// Spelling-only similarity needed when the sound codes differ.
+/// Spelling-only similarity needed when sound keys differ.
 const MIN_JARO_WINKLER: f64 = 0.85;
-/// Spelling similarity needed when the sound codes agree.
+/// Spelling similarity needed when normalized phonetic keys agree.
 const MIN_JARO_WINKLER_PHONETIC: f64 = 0.80;
-/// Minimum shorter/longer length ratio for a spelling-only match.
+/// Minimum shorter/longer char-length ratio for a spelling-only match.
 const MIN_LEN_RATIO_SPELLING: f64 = 0.75;
-/// Minimum shorter/longer length ratio for a sound-code match.
-const MIN_LEN_RATIO_PHONETIC: f64 = 0.6;
+/// Minimum shorter/longer char-length ratio when sound keys agree.
+const MIN_LEN_RATIO_PHONETIC: f64 = 0.65;
 
 pub fn is_common_english_word(word: &str) -> bool {
     matches!(
@@ -554,9 +554,7 @@ const COMMON_WORDS: &[&str] = &[
     "young",
 ];
 
-pub struct PhoneticMatcher {
-    encoder: DoubleMetaphone,
-}
+pub struct PhoneticMatcher;
 
 impl Default for PhoneticMatcher {
     fn default() -> Self {
@@ -564,16 +562,127 @@ impl Default for PhoneticMatcher {
     }
 }
 
-impl PhoneticMatcher {
-    pub fn new() -> Self {
-        Self {
-            encoder: DoubleMetaphone::default(),
+/// Folds common European Latin diacritics/ligatures strictly per `char` into lowercase ASCII.
+fn fold_unicode_to_ascii_lower(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch == ' ' || ch == '-' || ch == '_' || ch == '\'' || ch == '\u{2019}' {
+            continue;
+        }
+        match ch {
+            'À'..='Å' | 'à'..='å' | 'Ā' | 'ā' | 'Ă' | 'ă' | 'Ą' | 'ą' => out.push('a'),
+            'Æ' | 'æ' => out.push_str("ae"),
+            'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => out.push('c'),
+            'Ď' | 'ď' | 'Đ' | 'đ' => out.push('d'),
+            'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ĕ' | 'ĕ' | 'Ė' | 'ė' | 'Ę' | 'ę' | 'Ě' | 'ě' =>
+            {
+                out.push('e');
+            }
+            'Ğ' | 'ğ' | 'Ģ' | 'ģ' => out.push('g'),
+            'Ì'..='Ï' | 'ì'..='ï' | 'İ' | 'ı' | 'Ī' | 'ī' | 'Į' | 'į' => out.push('i'),
+            'Ĳ' | 'ĳ' => out.push_str("ij"),
+            'Ł' | 'ł' => out.push('l'),
+            'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => out.push('n'),
+            'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō' | 'ō' | 'Ő' | 'ő' => out.push('o'),
+            'Œ' | 'œ' => out.push_str("oe"),
+            'Ř' | 'ř' => out.push('r'),
+            'Ś' | 'ś' | 'Š' | 'š' | 'Ş' | 'ş' => out.push('s'),
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'Ť' | 'ť' | 'Ţ' | 'ţ' => out.push('t'),
+            'Ù'..='Ü' | 'ù'..='ü' | 'Ū' | 'ū' | 'Ů' | 'ů' | 'Ű' | 'ű' => out.push('u'),
+            'Ý' | 'ý' | 'Ÿ' | 'ÿ' => out.push('y'),
+            'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => out.push('z'),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    if lc.is_alphanumeric() {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure char-based sound-alike key (`ph->f`, `ck->k`, `qu->kw`, `x->ks`, `ij/y->i`,
+/// collapsed repeats, strip non-initial vowels). Never indexes raw UTF-8 bytes.
+fn ascii_phonetic_key(folded: &str) -> String {
+    let chars: Vec<char> = folded.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut normalized = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match (c, next) {
+            ('p', Some('h')) => {
+                normalized.push('f');
+                i += 2;
+            }
+            ('c', Some('k')) => {
+                normalized.push('k');
+                i += 2;
+            }
+            ('q', Some('u')) => {
+                normalized.push('k');
+                normalized.push('w');
+                i += 2;
+            }
+            ('i', Some('j')) => {
+                normalized.push('i');
+                i += 2;
+            }
+            ('x', _) => {
+                normalized.push('k');
+                normalized.push('s');
+                i += 1;
+            }
+            ('y', _) => {
+                normalized.push('i');
+                i += 1;
+            }
+            ('q', _) => {
+                normalized.push('k');
+                i += 1;
+            }
+            ('z', _) => {
+                normalized.push('s');
+                i += 1;
+            }
+            ('v', _) => {
+                normalized.push('f');
+                i += 1;
+            }
+            _ => {
+                normalized.push(c);
+                i += 1;
+            }
         }
     }
 
+    let mut out = String::with_capacity(normalized.len());
+    for (idx, c) in normalized.iter().copied().enumerate() {
+        let is_vowel = matches!(c, 'a' | 'e' | 'i' | 'o' | 'u');
+        if idx > 0 && is_vowel {
+            continue;
+        }
+        if !out.ends_with(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl PhoneticMatcher {
+    pub fn new() -> Self {
+        Self
+    }
+
     pub fn primary_code(&self, word: &str) -> String {
-        let norm = word.replace([' ', '-'], "");
-        self.encoder.encode(&norm)
+        let folded = fold_unicode_to_ascii_lower(word);
+        ascii_phonetic_key(&folded)
     }
 
     pub fn matches_candidate(
@@ -590,28 +699,30 @@ impl PhoneticMatcher {
         if !spoken.contains(' ') && is_common_word(spoken) {
             return false;
         }
-        let spoken_norm = spoken.replace([' ', '-'], "").to_lowercase();
-        let target_norm = target_term.replace([' ', '-'], "").to_lowercase();
-        if spoken_norm == target_norm {
+        let spoken_folded = fold_unicode_to_ascii_lower(spoken);
+        let target_folded = fold_unicode_to_ascii_lower(target_term);
+        if spoken_folded.is_empty() || target_folded.is_empty() {
+            return false;
+        }
+        if spoken_folded == target_folded {
             return spoken != target_term;
         }
-        // Words of very different length are never the same term ("side" vs "Snijders").
-        let (a, b) = (spoken_norm.chars().count(), target_norm.chars().count());
-        let len_ratio = a.min(b) as f64 / a.max(b).max(1) as f64;
-        let similarity = jaro_winkler(&spoken_norm, &target_norm);
-        if self.codes_overlap(&spoken_norm, &target_norm) {
+        let a = spoken_folded.chars().count();
+        let b = target_folded.chars().count();
+        let max_len = a.max(b).max(1);
+        let len_ratio = a.min(b) as f64 / max_len as f64;
+        let max_edits = (max_len / 3).clamp(1, 3);
+        let edit_dist = levenshtein(&spoken_folded, &target_folded);
+        if edit_dist > max_edits {
+            return false;
+        }
+        let similarity = jaro_winkler(&spoken_folded, &target_folded);
+        let key_a = ascii_phonetic_key(&spoken_folded);
+        let key_b = ascii_phonetic_key(&target_folded);
+        if !key_a.is_empty() && key_a == key_b {
             return len_ratio >= MIN_LEN_RATIO_PHONETIC && similarity >= MIN_JARO_WINKLER_PHONETIC;
         }
         len_ratio >= MIN_LEN_RATIO_SPELLING && similarity >= MIN_JARO_WINKLER
-    }
-
-    /// True when the primary or alternate Double Metaphone codes of both words agree.
-    fn codes_overlap(&self, a: &str, b: &str) -> bool {
-        let a_codes = [self.encoder.encode(a), self.encoder.encode_alternate(a)];
-        let b_codes = [self.encoder.encode(b), self.encoder.encode_alternate(b)];
-        a_codes
-            .iter()
-            .any(|x| !x.is_empty() && b_codes.iter().any(|y| x == y))
     }
 }
 
@@ -720,33 +831,61 @@ fn replace_case_insensitive_whole_phrase(
     needle: &str,
     replacement: &str,
 ) -> String {
-    let lower_hay = haystack.to_lowercase();
-    let lower_ndl = needle.to_lowercase();
-    let mut out = String::with_capacity(haystack.len());
-    let mut pos = 0;
-    while let Some(rel) = lower_hay[pos..].find(&lower_ndl) {
-        let start = pos + rel;
-        let end = start + lower_ndl.len();
-        let before_ok = start == 0
-            || !haystack[..start]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric);
-        let after_ok = end == haystack.len()
-            || !haystack[end..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphanumeric);
-        if before_ok && after_ok {
-            out.push_str(&haystack[pos..start]);
-            out.push_str(replacement);
-            pos = end;
-        } else {
-            out.push_str(&haystack[pos..end]);
-            pos = end;
+    let needle_chars: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_chars.is_empty() {
+        return haystack.to_owned();
+    }
+
+    // Track original UTF-8 byte spans alongside each lowercased `char` so casing
+    // expansions (e.g. 'İ' -> "i\u{307}") never produce mid-char slice panics.
+    let mut hay_lower: Vec<char> = Vec::with_capacity(haystack.len());
+    let mut char_byte_starts: Vec<usize> = Vec::with_capacity(haystack.len());
+    let mut char_byte_ends: Vec<usize> = Vec::with_capacity(haystack.len());
+    for (byte_start, ch) in haystack.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            hay_lower.push(lc);
+            char_byte_starts.push(byte_start);
+            char_byte_ends.push(byte_end);
         }
     }
-    out.push_str(&haystack[pos..]);
+
+    let n_len = needle_chars.len();
+    if hay_lower.len() < n_len {
+        return haystack.to_owned();
+    }
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut last_copied_byte = 0usize;
+    let mut idx = 0usize;
+    while idx + n_len <= hay_lower.len() {
+        if hay_lower[idx..idx + n_len] == needle_chars[..] {
+            let start = char_byte_starts[idx];
+            let end = char_byte_ends[idx + n_len - 1];
+            // Ensure match didn't cut half of a multi-char lowercase expansion (`İ`).
+            let starts_cleanly = idx == 0 || char_byte_starts[idx - 1] != start;
+            let ends_cleanly = idx + n_len == hay_lower.len() || char_byte_ends[idx + n_len] != end;
+            let before_ok = start == 0
+                || !haystack[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            let after_ok = end == haystack.len()
+                || !haystack[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+            if starts_cleanly && ends_cleanly && before_ok && after_ok {
+                out.push_str(&haystack[last_copied_byte..start]);
+                out.push_str(replacement);
+                last_copied_byte = end;
+                idx += n_len;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    out.push_str(&haystack[last_copied_byte..]);
     out
 }
 
@@ -827,5 +966,34 @@ mod tests {
     #[test]
     fn common_word_list_is_sorted() {
         assert!(COMMON_WORDS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn unicode_dutch_and_european_words_never_panic() {
+        let matcher = PhoneticMatcher::new();
+        let dict = vec![
+            entry("België", None),
+            entry("patiënt", None),
+            entry("cliënten", None),
+            entry("ideeën", None),
+            entry("überhaupt", None),
+            entry("café", None),
+            entry("straße", None),
+            entry("Abresch", None),
+            entry("Avancon", None),
+            entry("Snijders", Some("snijders")),
+            entry("İbrahim", Some("ibrahim")),
+        ];
+        let sample = "In België en Ëlke straat überhaupt hebben cliënten en patiënt ideeën \
+                      voor café op de straße bij Abresch, Avancon, Snijders en İbrahim.";
+        let out = apply_dictionary_and_phonetic_passes(sample, &dict, &matcher);
+        assert!(out.contains("België"));
+        assert!(out.contains("überhaupt"));
+        assert!(out.contains("Snijders"));
+        assert!(out.contains("İbrahim"));
+        assert_eq!(matcher.primary_code("cliënten"), "clntn");
+        assert!(matcher.matches_candidate("belgie", "België", is_common_english_word));
+        assert!(matcher.matches_candidate("abresh", "Abresch", is_common_english_word));
+        assert!(matcher.matches_candidate("avancon", "Avancon", is_common_english_word));
     }
 }

@@ -59,17 +59,7 @@ fn detect_wispr_flow() -> bool {
         if dir_present {
             return true;
         }
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(out) = std::process::Command::new("tasklist")
-            .args(["/NH", "/FI", "IMAGENAME eq WisprFlow.exe"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            return stdout.contains("wisprflow.exe");
-        }
-        false
+        core_platform::is_process_running("WisprFlow.exe")
     }
     #[cfg(not(windows))]
     {
@@ -85,11 +75,10 @@ fn open_folder_in_file_manager(dir: &Path) -> Result<(), String> {
     let program = "open";
     #[cfg(not(any(windows, target_os = "macos")))]
     let program = "xdg-open";
-    std::process::Command::new(program)
-        .arg(dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg(dir);
+    core_platform::configure_no_window(&mut cmd);
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// NSIS writes `uninstall.exe` next to the main executable.
@@ -174,6 +163,15 @@ pub async fn acknowledge_crash_report(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<(), String> {
+    dismiss_crash_report(app, runtime).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn dismiss_crash_report(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<(), String> {
     let root = runtime.data_root.clone();
     let version = app.package_info().version.to_string();
     tokio::task::spawn_blocking(move || {
@@ -231,11 +229,7 @@ pub async fn connect_claude_code() -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new("claude");
         cmd.args(["mcp", "add", "--scope", "user", "moustache", "--", &cli, "mcp"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
+        core_platform::configure_no_window(&mut cmd);
         match cmd.output() {
             Ok(out) if out.status.success() => {
                 Ok("Connected Moustache MCP server to Claude Code (user scope). Restart Claude Code to use it.".into())
@@ -334,9 +328,9 @@ pub async fn uninstall_moustache(
         "Uninstaller not found. Use Windows Settings > Apps > Installed apps.".to_owned()
     })?;
     runtime.local_llm.shutdown().await;
-    std::process::Command::new(uninstaller)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(uninstaller);
+    core_platform::configure_no_window(&mut cmd);
+    cmd.spawn().map_err(|e| e.to_string())?;
     app.exit(0);
     Ok(())
 }

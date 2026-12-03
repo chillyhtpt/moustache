@@ -148,9 +148,19 @@ impl PermissionTracker for Win32Backend {
 
     fn open_system_settings(&self, area: &str) -> Result<(), String> {
         if area == "microphone" {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "ms-settings:privacy-microphone"])
-                .spawn();
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::{PCWSTR, w};
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("ms-settings:privacy-microphone"),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
         }
         Ok(())
     }
