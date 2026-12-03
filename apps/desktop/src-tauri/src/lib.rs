@@ -135,12 +135,25 @@ impl AppRuntime {
         hook_sink: HookSink,
     ) -> Result<Self, String> {
         let db = ContextDatabase::open(&layout.db).map_err(|e| e.to_string())?;
-        let settings = db
+        let mut settings = db
             .load_settings_json("app")
             .ok()
             .flatten()
             .and_then(|json| parse_settings_json(&json))
             .unwrap_or_default();
+        // One-time upgrade of the v2.4.4 300 ms double-tap default to 420 ms for reliable Hands-Free lock.
+        if db
+            .load_settings_json("double_tap_v245")
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            if settings.gestures.double_tap_window_ms == 300 {
+                settings.gestures.double_tap_window_ms =
+                    core_platform::gestures::DEFAULT_DOUBLE_TAP_WINDOW_MS;
+            }
+            let _ = db.save_settings_json("double_tap_v245", "1");
+        }
         // Persist the upgraded shape right away and drop the old Anthropic key slot.
         if let Ok(json) = serde_json::to_string(&settings) {
             let _ = db.save_settings_json("app", &json);

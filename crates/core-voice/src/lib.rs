@@ -19,11 +19,11 @@ pub use chunked::{
     AudioGainStats, AudioWindow, CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress,
     ChunkedTranscribeOptions, DICTATION_SAMPLE_RATE, DictationChunker, FrameVad,
     MAX_DECODE_CHUNK_SAMPLES, SAFE_POLISH_MAX_WORDS, SafePolishOutcome,
-    compress_long_dead_silence_for_whisper, join_window_transcripts, log_dictation_audio_stats,
-    normalize_dictation_gain, polish_text_safely, split_16khz_into_chunks,
-    split_16khz_into_windows, split_text_for_polish, transcribe_16khz_chunked,
-    transcribe_16khz_chunked_with_options, transcribe_pcm16_reader_chunked,
-    transcribe_pcm16_reader_chunked_with_options,
+    compress_long_dead_silence_for_whisper, deduplicate_and_smooth_seam, join_window_transcripts,
+    log_dictation_audio_stats, normalize_dictation_gain, polish_text_safely,
+    split_16khz_into_chunks, split_16khz_into_windows, split_text_for_polish,
+    transcribe_16khz_chunked, transcribe_16khz_chunked_with_options,
+    transcribe_pcm16_reader_chunked, transcribe_pcm16_reader_chunked_with_options,
 };
 
 pub use diarization::{

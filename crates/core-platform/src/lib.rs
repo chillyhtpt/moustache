@@ -26,7 +26,12 @@ pub use hooks::{
     HookEvent, HookHealth, HookOptions, KeyDecision, KeyboardFilter, KeyboardHook, MOUSTACHE_TAG,
     RawHookMsg, RawKeyInput, TriggerKey,
 };
-pub use hud::{HudClickAction, HudError, HudPosition, HudState, NativeHud, WaveformMeter};
+pub use hud::{
+    FINISHED_AUTO_DISMISS_MS, FinishedLayout, FinishedToastTimer, HudClickAction, HudError,
+    HudPosition, HudState, NativeHud, RecordingHit, RecordingLayout, RectF, WaveformMeter,
+    compute_finished_layout, compute_recording_layout, hud_is_click_transparent,
+    hud_logical_dimensions, recording_hit_test,
+};
 pub use meetings::{
     CALL_END_DEBOUNCE, CallEndDebouncer, DetectedCall, MicUser, classify_call, probe_active_call,
 };

@@ -50,6 +50,8 @@ pub struct Orchestrator {
     captured_target: Mutex<Option<PasteTarget>>,
     capture_started: Mutex<Option<Instant>>,
     last_kind: Mutex<RecordingKind>,
+    last_transcript: Mutex<Option<String>>,
+    cmd_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<CapsLockCommand>>>,
     phonetic: PhoneticMatcher,
 }
 
@@ -69,19 +71,21 @@ impl Orchestrator {
             captured_target: Mutex::new(None),
             capture_started: Mutex::new(None),
             last_kind: Mutex::new(RecordingKind::PushToTalk),
+            last_transcript: Mutex::new(None),
+            cmd_tx: Mutex::new(None),
             phonetic: PhoneticMatcher::new(),
         });
 
-        // Wire Native HUD Stop/Cancel button clicks back into the Caps Lock state machine.
+        // Wire Native HUD Stop/Cancel/Copy button clicks back into the orchestrator.
         let weak_hud = Arc::downgrade(&orch);
         orch.runtime.platform.on_click(Arc::new(move |action| {
             if let Some(this) = weak_hud.upgrade() {
-                let input = match action {
-                    HudClickAction::Start => CapsLockInput::HudStartClicked,
-                    HudClickAction::Stop => CapsLockInput::HudStopClicked,
-                    HudClickAction::Cancel => CapsLockInput::HudCancelClicked,
-                };
-                this.dispatch_input(input);
+                match action {
+                    HudClickAction::Start => this.dispatch_input(CapsLockInput::HudStartClicked),
+                    HudClickAction::Stop => this.dispatch_input(CapsLockInput::HudStopClicked),
+                    HudClickAction::Cancel => this.dispatch_input(CapsLockInput::HudCancelClicked),
+                    HudClickAction::CopyLast => this.copy_last_transcript(),
+                }
             }
         }));
 
@@ -90,7 +94,42 @@ impl Orchestrator {
 
     pub fn bind_app(self: &Arc<Self>, app: AppHandle) {
         *self.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
+        self.ensure_command_actor();
         self.start_hooks_if_permitted();
+    }
+
+    fn ensure_command_actor(
+        self: &Arc<Self>,
+    ) -> Option<tokio::sync::mpsc::UnboundedSender<CapsLockCommand>> {
+        let mut guard = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard
+            && !tx.is_closed()
+        {
+            return Some(tx.clone());
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CapsLockCommand>();
+        let this = Arc::clone(self);
+        handle.spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                this.execute_command_async(cmd).await;
+            }
+        });
+        *guard = Some(tx.clone());
+        Some(tx)
+    }
+
+    fn copy_last_transcript(&self) {
+        let text = self
+            .last_transcript
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(t) = text
+            && let Err(err) = self.runtime.platform.copy_only(&t)
+        {
+            tracing::warn!("copy_last_transcript failed: {err}");
+        }
     }
 
     pub fn sync_gesture_config(&self) {
@@ -135,12 +174,14 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |ev| {
             if let Some(this) = weak.upgrade() {
                 match ev {
-                    HookEvent::CapsLockDown => this.dispatch_input(CapsLockInput::KeyDown),
-                    HookEvent::CapsLockUp => this.dispatch_input(CapsLockInput::KeyUp),
+                    HookEvent::CapsLockDown(at) => {
+                        this.dispatch_input_at(CapsLockInput::KeyDown, at)
+                    }
+                    HookEvent::CapsLockUp(at) => this.dispatch_input_at(CapsLockInput::KeyUp, at),
                     HookEvent::EscapePressed => {
                         this.dispatch_input(CapsLockInput::HudCancelClicked)
                     }
-                    HookEvent::SessionResumed => {}
+                    HookEvent::SessionResumed => this.dispatch_input(CapsLockInput::SessionResumed),
                 }
             }
         }));
@@ -181,94 +222,156 @@ impl Orchestrator {
     }
 
     pub fn dispatch_input(self: &Arc<Self>, input: CapsLockInput) {
+        self.dispatch_input_at(input, Instant::now());
+    }
+
+    pub fn dispatch_input_at(self: &Arc<Self>, input: CapsLockInput, at: Instant) {
         let commands = {
             let mut sm = self.machine.lock().unwrap_or_else(|e| e.into_inner());
-            sm.handle(input, Instant::now())
+            sm.handle(input, at)
         };
-        for cmd in commands {
-            self.execute_command(cmd);
+        if commands.is_empty() {
+            return;
+        }
+        if let Some(tx) = self.ensure_command_actor() {
+            for cmd in commands {
+                if let Err(err) = tx.send(cmd) {
+                    self.execute_command(err.0);
+                }
+            }
+        } else {
+            for cmd in commands {
+                self.execute_command(cmd);
+            }
+        }
+    }
+
+    async fn execute_command_async(self: &Arc<Self>, cmd: CapsLockCommand) {
+        match cmd {
+            CapsLockCommand::StartCapture(kind) => {
+                let runtime = Arc::clone(&self.runtime);
+                let (window, target) = tokio::task::spawn_blocking(move || {
+                    (
+                        runtime.platform.frontmost(),
+                        runtime.platform.frontmost_target(),
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                let (device_id, spill) = self.prepare_start_capture(kind, window, target);
+                let meter = Arc::clone(&self.runtime.meter);
+                let audio_runtime = Arc::clone(&self.runtime);
+                let capture_res = tokio::task::spawn_blocking(move || {
+                    audio_runtime.audio.start_capture_with_spill(
+                        device_id.as_deref(),
+                        meter,
+                        Some(spill),
+                    )
+                })
+                .await
+                .map_err(|e| core_audio::AudioError::StreamOpen(e.to_string()))
+                .and_then(|r| r);
+                self.finish_start_capture(capture_res);
+            }
+            other => self.execute_command(other),
+        }
+    }
+
+    fn prepare_start_capture(
+        &self,
+        kind: RecordingKind,
+        window: Option<ActiveWindow>,
+        target: Option<PasteTarget>,
+    ) -> (Option<String>, SpillConfig) {
+        *self.last_kind.lock().unwrap_or_else(|e| e.into_inner()) = kind;
+        *self
+            .captured_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = window.clone();
+        *self
+            .captured_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = target;
+        *self
+            .capture_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+
+        let (device_id, llm_cfg, language_hint) = {
+            let settings = self
+                .runtime
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                settings.selected_input_device.clone(),
+                settings.llm.clone(),
+                settings.language_hint.clone(),
+            )
+        };
+        let window_snapshot = window.unwrap_or_default();
+        let spill = SpillConfig {
+            recovery_dir: self.runtime.data_root.join("recovery"),
+            language: language_hint.unwrap_or_else(|| "auto".into()),
+            app_name: window_snapshot.app_name,
+            bundle_or_exe: window_snapshot.bundle_or_exe,
+            mode: match kind {
+                RecordingKind::PushToTalk => "push_to_talk".into(),
+                RecordingKind::HandsFree => "hands_free".into(),
+            },
+        };
+        if llm_cfg.preset == LlmPreset::Local {
+            let engine = Arc::clone(&self.runtime.local_llm);
+            let fut = async move {
+                engine.prewarm(llm_cfg.local_tier).await;
+            };
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn(fut);
+            } else {
+                tauri::async_runtime::spawn(fut);
+            }
+        }
+        let meter: Arc<WaveformMeter> = Arc::clone(&self.runtime.meter);
+        self.runtime.platform.attach_meter(meter);
+        self.set_hud(HudState::Recording {
+            hands_free: kind == RecordingKind::HandsFree,
+        });
+        (device_id, spill)
+    }
+
+    fn finish_start_capture(&self, res: Result<Box<dyn CaptureHandle>, core_audio::AudioError>) {
+        match res {
+            Ok(handle) => {
+                *self
+                    .active_capture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!("microphone activation failed: {err}");
+                self.set_hud(HudState::Notice {
+                    message: format!("Microphone error: {err}"),
+                    is_error: true,
+                });
+                let mut sm = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = sm.handle(CapsLockInput::HudCancelClicked, Instant::now());
+            }
         }
     }
 
     fn execute_command(self: &Arc<Self>, cmd: CapsLockCommand) {
         match cmd {
             CapsLockCommand::StartCapture(kind) => {
-                *self.last_kind.lock().unwrap_or_else(|e| e.into_inner()) = kind;
-                *self
-                    .captured_window
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = self.runtime.platform.frontmost();
-                *self
-                    .captured_target
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = self.runtime.platform.frontmost_target();
-                *self
-                    .capture_started
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-
-                let (device_id, llm_cfg, language_hint) = {
-                    let settings = self
-                        .runtime
-                        .settings
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    (
-                        settings.selected_input_device.clone(),
-                        settings.llm.clone(),
-                        settings.language_hint.clone(),
-                    )
-                };
-                let window_snapshot = self
-                    .captured_window
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .unwrap_or_default();
-                let spill = SpillConfig {
-                    recovery_dir: self.runtime.data_root.join("recovery"),
-                    language: language_hint.unwrap_or_else(|| "auto".into()),
-                    app_name: window_snapshot.app_name,
-                    bundle_or_exe: window_snapshot.bundle_or_exe,
-                    mode: match kind {
-                        RecordingKind::PushToTalk => "push_to_talk".into(),
-                        RecordingKind::HandsFree => "hands_free".into(),
-                    },
-                };
-                // Load the local AI model while the user is still speaking.
-                if llm_cfg.preset == LlmPreset::Local {
-                    let engine = Arc::clone(&self.runtime.local_llm);
-                    tauri::async_runtime::spawn(async move {
-                        engine.prewarm(llm_cfg.local_tier).await;
-                    });
-                }
-                let meter: Arc<WaveformMeter> = Arc::clone(&self.runtime.meter);
-                self.runtime.platform.attach_meter(Arc::clone(&meter));
-                self.set_hud(HudState::Recording {
-                    hands_free: kind == RecordingKind::HandsFree,
-                });
-
-                match self.runtime.audio.start_capture_with_spill(
+                let window = self.runtime.platform.frontmost();
+                let target = self.runtime.platform.frontmost_target();
+                let (device_id, spill) = self.prepare_start_capture(kind, window, target);
+                let meter = Arc::clone(&self.runtime.meter);
+                let res = self.runtime.audio.start_capture_with_spill(
                     device_id.as_deref(),
                     meter,
                     Some(spill),
-                ) {
-                    Ok(handle) => {
-                        *self
-                            .active_capture
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
-                    }
-                    Err(err) => {
-                        tracing::error!("microphone activation failed: {err}");
-                        self.set_hud(HudState::Notice {
-                            message: format!("Microphone error: {err}"),
-                            is_error: true,
-                        });
-                        let mut sm = self.machine.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = sm.handle(CapsLockInput::HudCancelClicked, Instant::now());
-                    }
-                }
+                );
+                self.finish_start_capture(res);
             }
 
             CapsLockCommand::EnterHandsFreeLock => {
@@ -279,7 +382,7 @@ impl Orchestrator {
 
             CapsLockCommand::ArmDoubleTapTimer { token, after } => {
                 let this = Arc::clone(self);
-                tauri::async_runtime::spawn(async move {
+                let fut = async move {
                     tokio::time::sleep(after).await;
                     let phase = this
                         .machine
@@ -290,7 +393,12 @@ impl Orchestrator {
                     {
                         this.dispatch_input(CapsLockInput::DoubleTapTimeout(token));
                     }
-                });
+                };
+                if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    h.spawn(fut);
+                } else {
+                    tauri::async_runtime::spawn(fut);
+                }
             }
 
             CapsLockCommand::CancelCapture {
@@ -372,6 +480,12 @@ impl Orchestrator {
         audio_ms: i64,
     ) {
         self.set_hud(HudState::Processing);
+
+        // Drain the trailing ~220 ms of OS/hardware buffered mic audio before closing capture
+        // so the speaker's final words right at key-release or stop-tap are never clipped.
+        if handle.is_some() {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
 
         let stop_out = match handle {
             Some(h) => tokio::task::spawn_blocking(move || h.stop_with_recovery())
@@ -537,6 +651,11 @@ impl Orchestrator {
             let _ = archive_to_recent_ring(&self.runtime.data_root.join("recovery"), p);
         }
 
+        *self
+            .last_transcript
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(final_text.clone());
+
         let paste_started = Instant::now();
         let paste_res = {
             let platform = &self.runtime.platform;
@@ -553,24 +672,18 @@ impl Orchestrator {
         }
 
         match paste_res {
-            Ok(PasteOutcome::CopiedElevatedTarget) => {
-                self.set_hud(HudState::Notice {
-                    message: "Elevated window: text copied (Ctrl+V manually)".into(),
-                    is_error: false,
-                });
-            }
-            Ok(PasteOutcome::CopiedNoTarget) => {
-                self.set_hud(HudState::Notice {
-                    message: "Copied — press Ctrl+V".into(),
-                    is_error: false,
+            Ok(PasteOutcome::CopiedElevatedTarget) | Ok(PasteOutcome::CopiedNoTarget) => {
+                self.set_hud(HudState::Finished {
+                    label: "Finished".into(),
                 });
             }
             Ok(_) => {
                 if active_rule.as_ref().is_some_and(|r| r.auto_enter) {
                     let _ = self.runtime.platform.send_enter();
                 }
-                self.set_hud(HudState::Idle);
-                let _ = self.runtime.platform.hide();
+                self.set_hud(HudState::Finished {
+                    label: "Pasted".into(),
+                });
             }
             Err(err) => {
                 self.set_hud(HudState::Notice {

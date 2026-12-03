@@ -23,22 +23,23 @@ use core_context::{
     apply_dictionary_and_phonetic_passes, clean_fillers, rank_hotwords,
 };
 use core_voice::{
-    DiarizationTurn, DiarizeOptions, LlmProvider, LocalParakeetStt, LocalWhisperTurboStt,
-    MeetingModels, SileroVadSession, SpeakerMatcher, SttRequest, VadDetector,
+    DiarizationTurn, DiarizeOptions, DictationChunker, FrameVad, LlmProvider, LocalParakeetStt,
+    LocalWhisperTurboStt, MeetingModels, SpeakerMatcher, SttRequest,
+    compress_long_dead_silence_for_whisper, deduplicate_and_smooth_seam, normalize_dictation_gain,
     postprocess_diarization_turns, recommended_cpu_threads, supports_parakeet_language,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::notes::generate_notes_with_metadata;
-use crate::segmenter::{FRAME, Segmenter, energy_is_speech};
+use crate::segmenter::{FRAME, energy_is_speech};
 
 /// Diarization holds the whole recording in RAM (4 bytes per sample).
 pub const MAX_DIARIZE_SECONDS: f64 = 3.0 * 3600.0;
 /// Longest audio piece sent to speech recognition at once (~25 s).
 const MAX_STT_SECONDS: f32 = 25.0;
-/// Same-speaker turns closer than this are joined into one line (improves Dutch context).
-const JOIN_GAP_SECONDS: f32 = 1.5;
+/// Same-speaker turns closer than this are joined into one line so 1–2 s pauses stay intact.
+const JOIN_GAP_SECONDS: f32 = 2.5;
 /// Voiceprint sample length per speaker.
 const VOICEPRINT_SECONDS: usize = 30;
 /// Minimum clean segment duration before enrolling a voiceprint.
@@ -374,7 +375,7 @@ fn plan_pieces(turns: &[DiarizationTurn]) -> Vec<Piece> {
             });
             s += MAX_STT_SECONDS;
         }
-        if p.end_s - s > 0.2 {
+        if p.end_s - s > 0.05 {
             out.push(Piece {
                 start_s: s,
                 end_s: p.end_s,
@@ -410,60 +411,38 @@ pub fn is_non_silent_track(samples_16k: &[f32]) -> bool {
     peak > 0.002 || rms > 0.0005
 }
 
-/// Fallback VAD segmentation when diarization returns 0 turns on a non-silent track.
+/// Fallback lossless windowing when diarization returns 0 turns on a non-silent track.
+/// Covers 100% of the recording timeline in pause-aligned windows; never drops quiet speech.
 /// All returned turns use `speaker: 0` (rendered as `Speaker 1`).
 pub fn vad_fallback_turns(samples_16k: &[f32], vad_model: Option<&Path>) -> Vec<DiarizationTurn> {
     if !is_non_silent_track(samples_16k) {
         return Vec::new();
     }
-    let mut vad = vad_model.and_then(|p| SileroVadSession::load(p, 0.3).ok());
-    let mut seg = Segmenter::new();
+    let mut vad = FrameVad::new(vad_model);
+    let mut chunker = DictationChunker::new();
     let mut turns = Vec::new();
-    let mut pos = 0usize;
-    while samples_16k.len() - pos >= FRAME {
-        let frame = &samples_16k[pos..pos + FRAME];
-        pos += FRAME;
-        let speech = match vad.as_mut() {
-            Some(v) => {
-                let s = v
-                    .process_512_samples(frame)
-                    .map(|d| d.is_speech)
-                    .unwrap_or_else(|_| energy_is_speech(frame));
-                v.discard_pending_segments();
-                s
-            }
-            None => energy_is_speech(frame),
+    for frame in samples_16k.chunks(FRAME) {
+        let speech = if frame.len() == FRAME {
+            vad.is_speech(frame)
+        } else {
+            energy_is_speech(frame)
         };
-        if let Some(s) = seg.push(frame, speech) {
+        if let Some((_win, start_sample, next_advance_sample)) =
+            chunker.push_frame_timed_window(frame, speech)
+        {
             turns.push(DiarizationTurn {
-                start_s: s.start_ms as f32 / 1000.0,
-                end_s: s.end_ms as f32 / 1000.0,
+                start_s: start_sample as f32 / 16_000.0,
+                end_s: next_advance_sample as f32 / 16_000.0,
                 speaker: 0,
             });
         }
     }
-    if let Some(s) = seg.flush() {
+    if let Some((_win, start_sample, end_sample)) = chunker.flush_timed_window() {
         turns.push(DiarizationTurn {
-            start_s: s.start_ms as f32 / 1000.0,
-            end_s: s.end_ms as f32 / 1000.0,
+            start_s: start_sample as f32 / 16_000.0,
+            end_s: end_sample as f32 / 16_000.0,
             speaker: 0,
         });
-    }
-    // If VAD/energy missed quiet speech on a clearly non-silent track, split into STT chunks.
-    if turns.is_empty() {
-        let total_s = samples_16k.len() as f32 / 16_000.0;
-        let mut s = 0.0f32;
-        while s < total_s {
-            let e = (s + MAX_STT_SECONDS).min(total_s);
-            if e - s > 0.2 {
-                turns.push(DiarizationTurn {
-                    start_s: s,
-                    end_s: e,
-                    speaker: 0,
-                });
-            }
-            s = e;
-        }
     }
     turns
 }
@@ -694,10 +673,16 @@ async fn run_inner(
             let total = pieces.len().max(1);
             for (i, p) in pieces.iter().enumerate() {
                 check(cancel)?;
-                let audio = slice_seconds(&samples, p.start_s, p.end_s);
+                let raw = slice_seconds(&samples, p.start_s, p.end_s);
+                let mut audio = if model == SttModelChoice::Whisper {
+                    compress_long_dead_silence_for_whisper(raw)
+                } else {
+                    raw.to_vec()
+                };
+                normalize_dictation_gain(&mut audio);
                 let text = ctx
                     .transcriber
-                    .transcribe(audio, model, &stt_req)
+                    .transcribe(&audio, model, &stt_req)
                     .await
                     .map_err(ImportError::Failed)?;
                 let text = clean_text(&text, &dict, &matcher);
@@ -716,13 +701,16 @@ async fn run_inner(
         ImportMode::Memo => {
             speakers.push(("Speaker".into(), None, None));
             speaker_confidences.push("high".into());
-            let mut vad = ctx
-                .vad_model
-                .as_deref()
-                .and_then(|p| SileroVadSession::load(p, 0.4).ok());
-            let mut seg = Segmenter::new();
+            let mut vad = FrameVad::new(ctx.vad_model.as_deref());
+            let mut chunker = DictationChunker::new();
             let mut pending: Vec<f32> = Vec::new();
-            let mut pieces = Vec::new();
+            struct TimedWindow {
+                samples: Vec<f32>,
+                start_ms: i64,
+                end_ms: i64,
+                split_mid_thought: bool,
+            }
+            let mut pieces: Vec<TimedWindow> = Vec::new();
             let mut stop = false;
             for_each_chunk(&pcm, 16_000 * 30, |_, chunk| {
                 if cancel.load(Ordering::Relaxed) {
@@ -734,19 +722,17 @@ async fn run_inner(
                 while pending.len() - used >= FRAME {
                     let frame = &pending[used..used + FRAME];
                     used += FRAME;
-                    let speech = match vad.as_mut() {
-                        Some(v) => {
-                            let s = v
-                                .process_512_samples(frame)
-                                .map(|d| d.is_speech)
-                                .unwrap_or_else(|_| energy_is_speech(frame));
-                            v.discard_pending_segments();
-                            s
-                        }
-                        None => energy_is_speech(frame),
-                    };
-                    if let Some(s) = seg.push(frame, speech) {
-                        pieces.push(s);
+                    let speech = vad.is_speech(frame);
+                    if let Some((win, start_sample, _)) =
+                        chunker.push_frame_timed_window(frame, speech)
+                    {
+                        let end_sample = start_sample + win.samples.len() as u64;
+                        pieces.push(TimedWindow {
+                            samples: win.samples,
+                            start_ms: (start_sample * 1000 / 16_000) as i64,
+                            end_ms: (end_sample * 1000 / 16_000) as i64,
+                            split_mid_thought: win.split_mid_thought,
+                        });
                     }
                 }
                 pending.drain(..used);
@@ -756,19 +742,61 @@ async fn run_inner(
             if stop {
                 return Err(ImportError::Cancelled);
             }
-            pieces.extend(seg.flush());
+            if !pending.is_empty() {
+                let speech = energy_is_speech(&pending);
+                if let Some((win, start_sample, _)) =
+                    chunker.push_frame_timed_window(&pending, speech)
+                {
+                    let end_sample = start_sample + win.samples.len() as u64;
+                    pieces.push(TimedWindow {
+                        samples: win.samples,
+                        start_ms: (start_sample * 1000 / 16_000) as i64,
+                        end_ms: (end_sample * 1000 / 16_000) as i64,
+                        split_mid_thought: win.split_mid_thought,
+                    });
+                }
+            }
+            if let Some((win, start_sample, end_sample)) = chunker.flush_timed_window() {
+                pieces.push(TimedWindow {
+                    samples: win.samples,
+                    start_ms: (start_sample * 1000 / 16_000) as i64,
+                    end_ms: (end_sample * 1000 / 16_000) as i64,
+                    split_mid_thought: win.split_mid_thought,
+                });
+            }
+
             let stt_started = Instant::now();
             let total = pieces.len().max(1);
-            for (i, p) in pieces.iter().enumerate() {
+            let mut prev_mid_thought = false;
+            for (i, p) in pieces.into_iter().enumerate() {
                 check(cancel)?;
+                let mut audio = if model == SttModelChoice::Whisper {
+                    compress_long_dead_silence_for_whisper(&p.samples)
+                } else {
+                    p.samples
+                };
+                normalize_dictation_gain(&mut audio);
                 let text = ctx
                     .transcriber
-                    .transcribe(&p.samples, model, &stt_req)
+                    .transcribe(&audio, model, &stt_req)
                     .await
                     .map_err(ImportError::Failed)?;
                 let text = clean_text(&text, &dict, &matcher);
-                if !text.trim().is_empty() {
-                    segments.push((0, p.start_ms, p.end_ms, text));
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if let Some(prev) = segments.last_mut() {
+                        match deduplicate_and_smooth_seam(&mut prev.3, trimmed, prev_mid_thought) {
+                            Some(cleaned) => {
+                                segments.push((0, p.start_ms, p.end_ms, cleaned));
+                            }
+                            None => {
+                                prev.2 = p.end_ms;
+                            }
+                        }
+                    } else {
+                        segments.push((0, p.start_ms, p.end_ms, trimmed.to_owned()));
+                    }
+                    prev_mid_thought = p.split_mid_thought;
                 }
                 rep.report(ImportStage::Transcribing, (i + 1) as f32 / total as f32);
             }

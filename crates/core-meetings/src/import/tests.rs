@@ -236,7 +236,7 @@ async fn recorded_meeting_is_diarized_matched_saved_and_searchable() {
 }
 
 #[tokio::test]
-async fn voice_memo_splits_on_pauses_without_diarization() {
+async fn voice_memo_uses_lossless_single_window_under_28s_and_routes_zh_to_whisper() {
     let dir = tempfile::tempdir().expect("dir");
     let file = dir.path().join("memo.wav");
     let mut audio = tone(1.5, 0.3);
@@ -263,9 +263,11 @@ async fn voice_memo_splits_on_pauses_without_diarization() {
     let result = run_file_import("job-2", &req, &ctx, &AtomicBool::new(false), &mut |_| {})
         .await
         .expect("memo");
-    assert_eq!(result.lines.len(), 2);
+    // 5.5 s <= 28 s threshold must stay intact as 1 lossless window covering all pauses.
+    assert_eq!(result.lines.len(), 1);
     assert_eq!(result.speakers, vec!["Speaker"]);
-    assert!(result.lines[1].start_ms >= 3_000);
+    assert_eq!(result.lines[0].start_ms, 0);
+    assert!(result.lines[0].end_ms >= 5_400);
     assert_eq!(result.title, "Lecture");
     assert!(result.notes.is_none());
     // Chinese routes Auto to Whisper.
@@ -280,11 +282,61 @@ async fn voice_memo_splits_on_pauses_without_diarization() {
 }
 
 #[tokio::test]
+async fn voice_memo_137s_produces_around_6_lossless_windows_covering_100_percent() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("memo-2m17s.wav");
+    // 137 s timeline: quiet opening (-26 dBFS / 0.07 amplitude) followed by alternating
+    // active segments and 1.2 s pauses so zero pauses drop speech.
+    let mut audio = tone(13.0, 0.07);
+    let mut remaining_s = 124.0f32;
+    while remaining_s > 0.0 {
+        audio.extend(vec![0.0; 16_000]); // 1.0 s pause
+        let speech_s = (remaining_s - 1.0).clamp(0.0, 9.0);
+        if speech_s > 0.0 {
+            audio.extend(tone(speech_s, 0.12));
+        }
+        remaining_s -= 1.0 + speech_s;
+    }
+    audio.truncate(16_000 * 137);
+    write_wav(&file, &audio);
+
+    let db = ContextDatabase::open_in_memory().expect("db");
+    let stt = FakeStt::new();
+    let speakers = FakeSpeakers {
+        installed: false,
+        turns: Vec::new(),
+    };
+    let ctx = ImportContext {
+        db: &db,
+        transcriber: &stt,
+        speakers: &speakers,
+        notes: None,
+        vad_model: None,
+        scratch_dir: dir.path().join("scratch"),
+    };
+    let req = request(&file, ImportMode::Memo);
+    let result = run_file_import("job-137s", &req, &ctx, &AtomicBool::new(false), &mut |_| {})
+        .await
+        .expect("137s memo");
+    assert!(
+        (5..=7).contains(&result.lines.len()),
+        "2m17s memo should yield ~6 lossless windows, got {}",
+        result.lines.len()
+    );
+    assert_eq!(result.lines[0].start_ms, 0);
+    assert!(
+        result.lines.last().map(|l| l.end_ms).unwrap_or(0) >= 136_500,
+        "final window must cover through the end of 137s clip"
+    );
+}
+
+#[tokio::test]
 async fn cancel_mid_job_saves_nothing_and_cleans_scratch() {
     let dir = tempfile::tempdir().expect("dir");
     let file = dir.path().join("long.wav");
+    // 64 s > 28 s guarantees at least 3 lossless windows so cancelling after chunk 2 aborts early.
     let mut audio = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..32 {
         audio.extend(tone(1.0, 0.3));
         audio.extend(vec![0.0; 16_000]);
     }

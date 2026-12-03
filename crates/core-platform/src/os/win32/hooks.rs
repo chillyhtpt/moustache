@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
@@ -56,8 +56,14 @@ const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 static HOOK_FILTER: KeyboardFilter = KeyboardFilter::new();
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
+#[derive(Debug, Clone, Copy)]
+struct StampedHookMsg {
+    msg: RawHookMsg,
+    at: Instant,
+}
+
 struct HookProducerSlot {
-    prod: HeapProd<RawHookMsg>,
+    prod: HeapProd<StampedHookMsg>,
     worker: Thread,
 }
 
@@ -137,7 +143,7 @@ impl Win32Hook {
         }
 
         let callback: Arc<dyn Fn(HookEvent) + Send + Sync> = Arc::from(on_event);
-        let rb = HeapRb::<RawHookMsg>::new(HOOK_QUEUE_CAPACITY);
+        let rb = HeapRb::<StampedHookMsg>::new(HOOK_QUEUE_CAPACITY);
         let (prod, cons) = rb.split();
 
         self.running.store(true, Ordering::SeqCst);
@@ -309,22 +315,22 @@ fn install_keyboard_hook() -> Result<HHOOK, String> {
 }
 
 fn worker_loop(
-    mut cons: HeapCons<RawHookMsg>,
+    mut cons: HeapCons<StampedHookMsg>,
     on_event: Arc<dyn Fn(HookEvent) + Send + Sync>,
     running: Arc<AtomicBool>,
 ) {
     loop {
         let mut drained_any = false;
-        while let Some(msg) = cons.try_pop() {
+        while let Some(stamped) = cons.try_pop() {
             drained_any = true;
-            match msg {
+            match stamped.msg {
                 RawHookMsg::TriggerDown { send_menu_mask } => {
                     if send_menu_mask {
                         send_inert_menu_mask();
                     }
-                    on_event(HookEvent::CapsLockDown);
+                    on_event(HookEvent::CapsLockDown(stamped.at));
                 }
-                RawHookMsg::TriggerUp => on_event(HookEvent::CapsLockUp),
+                RawHookMsg::TriggerUp => on_event(HookEvent::CapsLockUp(stamped.at)),
                 RawHookMsg::EscapePressed => on_event(HookEvent::EscapePressed),
                 RawHookMsg::SessionResumed => on_event(HookEvent::SessionResumed),
             }
@@ -339,7 +345,7 @@ fn worker_loop(
 }
 
 fn hook_loop(
-    prod: HeapProd<RawHookMsg>,
+    prod: HeapProd<StampedHookMsg>,
     worker_thread: Thread,
     running: Arc<AtomicBool>,
     health: Arc<HealthState>,
@@ -404,11 +410,15 @@ fn hook_loop(
 
 #[inline]
 fn push_to_worker(msg: RawHookMsg) {
+    let stamped = StampedHookMsg {
+        msg,
+        at: Instant::now(),
+    };
     HOOK_PRODUCER.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut()
             && let Some(entry) = slot.as_mut()
         {
-            let _ = entry.prod.try_push(msg);
+            let _ = entry.prod.try_push(stamped);
             entry.worker.unpark();
         }
     });

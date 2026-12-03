@@ -3,6 +3,7 @@
 //! atomic key filter shared with the Win32 `WH_KEYBOARD_LL` callback.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -51,8 +52,8 @@ impl TriggerKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEvent {
-    CapsLockDown,
-    CapsLockUp,
+    CapsLockDown(Instant),
+    CapsLockUp(Instant),
     EscapePressed,
     /// Reported when Windows hooks detect re-connect / resume so state resets cleanly.
     SessionResumed,
@@ -459,5 +460,30 @@ mod tests {
                 send_menu_mask: true
             })
         );
+    }
+
+    #[test]
+    fn key_repeat_flood_emits_exactly_one_down_and_one_up_and_swallows_all_caps() {
+        let filter = KeyboardFilter::new();
+        filter.configure(HookOptions::default());
+
+        let first = filter.process(key_ev(VK_CAPITAL_U16, true), || false);
+        assert!(first.swallow);
+        assert_eq!(
+            first.message,
+            Some(RawHookMsg::TriggerDown {
+                send_menu_mask: false
+            })
+        );
+
+        for _ in 0..30 {
+            let rep = filter.process(key_ev(VK_CAPITAL_U16, true), || false);
+            assert!(rep.swallow);
+            assert_eq!(rep.message, None);
+        }
+
+        let up = filter.process(key_ev(VK_CAPITAL_U16, false), || false);
+        assert!(up.swallow);
+        assert_eq!(up.message, Some(RawHookMsg::TriggerUp));
     }
 }
