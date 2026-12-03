@@ -67,6 +67,8 @@ export function MeetingsPage({
   const [enrollingSelf, setEnrollingSelf] = useState(false);
   const [hasSelfVoice, setHasSelfVoice] = useState(false);
   const [lastTelemetry, setLastTelemetry] = useState<ImportTelemetry | null>(null);
+  // True when the user navigated away from the live view while a meeting records.
+  const [browsing, setBrowsing] = useState(false);
 
   useEffect(() => {
     void commands.getActiveMeeting().then(setActive);
@@ -83,6 +85,7 @@ export function MeetingsPage({
 
   const start = async (mode: MeetingMode) => {
     setChoosing(false);
+    setBrowsing(false);
     try {
       setActive(await commands.startMeeting(mode, null));
     } catch (e) {
@@ -94,29 +97,60 @@ export function MeetingsPage({
     try {
       const id = await commands.stopMeeting();
       setActive(null);
+      setBrowsing(false);
       if (id !== null) setOpenId(id);
     } catch (e) {
       toast(formatError(e));
     }
   };
 
-  if (active) return <LiveMeeting info={active} onStop={stop} />;
+  if (active && !browsing && openId === null) {
+    return <LiveMeeting info={active} onStop={stop} onBrowse={() => setBrowsing(true)} />;
+  }
+
+  // While recording, every other Meetings view keeps a banner with Stop and a way back.
+  const banner = active ? (
+    <div className="banner recording-banner" role="status">
+      <span className="rec-dot" aria-hidden="true" />
+      <span>Recording in progress</span>
+      <span aria-hidden="true">&bull;</span>
+      <button type="button" className="btn btn-sm" onClick={() => void stop()}>
+        Stop
+      </button>
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        onClick={() => {
+          setOpenId(null);
+          setBrowsing(false);
+        }}
+      >
+        View recording
+      </button>
+    </div>
+  ) : null;
+
   if (openId !== null) {
     return (
-      <MeetingDetail
-        id={openId}
-        telemetry={lastTelemetry}
-        onDismissTelemetry={() => setLastTelemetry(null)}
-        onOpenSettings={onOpenSettings}
-        onBack={() => {
-          setLastTelemetry(null);
-          setOpenId(null);
-        }}
-      />
+      <>
+        {banner}
+        <MeetingDetail
+          id={openId}
+          telemetry={lastTelemetry}
+          onDismissTelemetry={() => setLastTelemetry(null)}
+          onOpenSettings={onOpenSettings}
+          onBack={() => {
+            setLastTelemetry(null);
+            setOpenId(null);
+          }}
+        />
+      </>
     );
   }
 
   return (
+    <>
+    {banner}
     <div className="page">
       <div className="page-head row-between" style={{ alignItems: "flex-end", flexWrap: "wrap", gap: 16 }}>
         <div style={{ flex: "1 1 260px", minWidth: 0 }}>
@@ -218,6 +252,7 @@ export function MeetingsPage({
         />
       )}
     </div>
+    </>
   );
 }
 
@@ -314,7 +349,15 @@ function MeetingList({ onOpen }: { onOpen: (id: number) => void }) {
   );
 }
 
-function LiveMeeting({ info, onStop }: { info: ActiveMeetingInfo_Serialize; onStop: () => void }) {
+function LiveMeeting({
+  info,
+  onStop,
+  onBrowse,
+}: {
+  info: ActiveMeetingInfo_Serialize;
+  onStop: () => void;
+  onBrowse: () => void;
+}) {
   const [segments, setSegments] = useState<{ seg: MeetingSegment_Serialize; label: string; self: boolean }[]>([]);
   const [notes, setNotes] = useState("");
   const [now, setNow] = useState(Date.now());
@@ -367,10 +410,15 @@ function LiveMeeting({ info, onStop }: { info: ActiveMeetingInfo_Serialize; onSt
           </h1>
           <p className="page-sub">{modeLabel(info.mode)}. Write your own quick notes; Moustache adds the details.</p>
         </div>
-        <button type="button" className="btn btn-primary" onClick={onStop}>
-          <Icon name="stop" size={16} />
-          Stop and write notes
-        </button>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <button type="button" className="btn" onClick={onBrowse}>
+            All meetings
+          </button>
+          <button type="button" className="btn btn-primary" onClick={onStop}>
+            <Icon name="stop" size={16} />
+            Stop and write notes
+          </button>
+        </div>
       </div>
       <div className="meeting-live">
         <div className="card">
@@ -429,6 +477,7 @@ export function MeetingDetail({
   const [tab, setTab] = useState<"notes" | "transcript">("notes");
   const [title, setTitle] = useState("");
   const [notes, setNotes] = useState("");
+  const [notesOpen, setNotesOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -537,6 +586,8 @@ export function MeetingDetail({
 
   const isFastTier = settings.llm.preset === "local" && settings.llm.localTier === "fast";
   const showFastTierHint = isFastTier && (!detail.aiNotes || wordCount > 500);
+  // Manual notes stay collapsed only when both user notes and AI notes are empty.
+  const notesVisible = notesOpen || notes.trim() !== "" || detail.aiNotes !== null;
   const durationMinutes = m.durationMs
     ? Math.max(1, Math.round(m.durationMs / 60000))
     : m.endedAt && m.createdAt
@@ -643,19 +694,33 @@ export function MeetingDetail({
             )}
           </div>
           <div className="card">
-            <label className="label" htmlFor="my-notes">
-              My notes
-            </label>
-            <textarea
-              id="my-notes"
-              className="textarea"
-              style={{ minHeight: 140 }}
-              value={notes}
-              onChange={(e) => {
-                setNotes(e.target.value);
-                saveNotes(e.target.value);
-              }}
-            />
+            {notesVisible ? (
+              <>
+                <label className="label" htmlFor="my-notes">
+                  My notes
+                </label>
+                <textarea
+                  id="my-notes"
+                  className="textarea"
+                  style={{ minHeight: 140 }}
+                  value={notes}
+                  onChange={(e) => {
+                    setNotes(e.target.value);
+                    saveNotes(e.target.value);
+                  }}
+                />
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm notes-toggle"
+                aria-expanded={false}
+                aria-controls="my-notes"
+                onClick={() => setNotesOpen(true)}
+              >
+                + Add notes
+              </button>
+            )}
           </div>
         </div>
       ) : (
@@ -766,7 +831,7 @@ function Transcript({ detail, onChanged }: { detail: MeetingDetail_Serialize; on
         </div>
         <p className="hint">Click any speaker badge or turn label to fix one turn or rename everyone cleanly.</p>
       </div>
-      <div className="card transcript">
+      <div className="card transcript transcript-primary">
         {detail.segments.map((seg) => {
           const sp = detail.speakers.find((s) => s.id === seg.speakerId);
           return (

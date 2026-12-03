@@ -1,8 +1,11 @@
 //! Exact `k2-fsa/sherpa-onnx` v2.0.3 C-API ABI mirror & dynamic loader (`libloading`).
 //!
 //! Layout mirrors [sherpa-onnx-v2.0.3-c-api.h](../../sherpa-onnx-v2.0.3-c-api.h)
-//! byte-for-byte so `Parakeet TDT v3` (`modified_beam_search` + `hotwords_buf`)
-//! and `Whisper Large v3 Turbo` run without depending on lagging `sherpa-rs`.
+//! byte-for-byte so `Parakeet TDT v3` (`greedy_search`) and `Whisper Large v3 Turbo`
+//! (`greedy_search`) run without depending on lagging `sherpa-rs`. Parakeet uses
+//! greedy decoding without sherpa hotwords on CPU (`modified_beam_search` was about
+//! 3.5x slower); custom words are applied by the post-STT dictionary matching in
+//! `core-context::phonetic`.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -855,6 +858,25 @@ impl HotwordVocab {
     }
 }
 
+/// Decoding settings for the Parakeet TDT v3 recognizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParakeetDecodingPlan {
+    /// Value for the sherpa `decoding_method` field.
+    pub decoding_method: &'static str,
+    /// Whether custom hotwords are encoded and passed to sherpa.
+    pub hotwords_enabled: bool,
+}
+
+impl ParakeetDecodingPlan {
+    /// Default CPU plan: greedy search, no sherpa hotwords (dictionary matching runs after STT).
+    pub const fn default_cpu() -> Self {
+        Self {
+            decoding_method: "greedy_search",
+            hotwords_enabled: false,
+        }
+    }
+}
+
 pub struct SherpaOfflineRecognizer {
     api: SherpaOfflineApi,
     handle: *const SherpaOnnxOfflineRecognizer,
@@ -891,16 +913,21 @@ impl SherpaOfflineRecognizer {
         let tok = cstr(tokens)?;
         let prov = CString::new(provider).map_err(|e| VoiceError::Inference(e.to_string()))?;
         let model_type = CString::new("nemo_transducer").expect("valid cstr");
-        let decoding = CString::new("modified_beam_search").expect("valid cstr");
+        let plan = ParakeetDecodingPlan::default_cpu();
+        let decoding = CString::new(plan.decoding_method).expect("valid cstr");
         let threads = recommended_cpu_threads();
 
-        let hotword_vocab = match HotwordVocab::from_tokens_file(tokens) {
-            Ok(v) if !v.tokens.is_empty() => Some(v),
-            Ok(_) => None,
-            Err(err) => {
-                tracing::warn!(%err, "sherpa-onnx: failed to read Parakeet tokens.txt for hotword encoding");
-                None
+        let hotword_vocab = if plan.hotwords_enabled {
+            match HotwordVocab::from_tokens_file(tokens) {
+                Ok(v) if !v.tokens.is_empty() => Some(v),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(%err, "sherpa-onnx: failed to read Parakeet tokens.txt for hotword encoding");
+                    None
+                }
             }
+        } else {
+            None
         };
 
         let mut cfg: SherpaOnnxOfflineRecognizerConfig = unsafe { std::mem::zeroed() };
@@ -915,7 +942,6 @@ impl SherpaOfflineRecognizer {
         cfg.model_config.model_type = model_type.as_ptr();
         cfg.decoding_method = decoding.as_ptr();
         cfg.max_active_paths = 4;
-        cfg.hotwords_score = 1.5;
 
         tracing::info!(
             provider,
@@ -1078,6 +1104,13 @@ mod tests {
 
         let fallback = resolve_runtime_library_in_exe_dir(Some(dir.path()), "missing.dll");
         assert_eq!(fallback, PathBuf::from("missing.dll"));
+    }
+
+    #[test]
+    fn parakeet_default_cpu_plan_uses_greedy_search_without_hotwords() {
+        let plan = ParakeetDecodingPlan::default_cpu();
+        assert_eq!(plan.decoding_method, "greedy_search");
+        assert!(!plan.hotwords_enabled);
     }
 
     #[test]

@@ -114,6 +114,8 @@ struct DetectorState {
     prompted_for: Option<String>,
     misses: u32,
     call_end: CallEndDebouncer,
+    /// Last seen remote-audio activity count of the running meeting.
+    last_remote_activity: u64,
 }
 
 impl Default for DetectorState {
@@ -122,6 +124,7 @@ impl Default for DetectorState {
             prompted_for: None,
             misses: 0,
             call_end: CallEndDebouncer::new(CALL_END_DEBOUNCE),
+            last_remote_activity: 0,
         }
     }
 }
@@ -424,6 +427,7 @@ impl MeetingEngine {
         {
             let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
             st.call_end.reset();
+            st.last_remote_activity = 0;
         }
         *guard = Some(ActiveMeeting {
             info: info.clone(),
@@ -1190,7 +1194,7 @@ impl MeetingEngine {
     }
 
     async fn on_probe(self: &Arc<Self>, found: Option<DetectedCall>, allow_prompt: bool) {
-        let (tracked_app, active) = {
+        let (tracked_app, active, remote_activity) = {
             let guard = self.active.lock().await;
             (
                 guard
@@ -1198,13 +1202,25 @@ impl MeetingEngine {
                     .filter(|a| a.auto_stop)
                     .and_then(|a| a.tracked_app.clone()),
                 guard.is_some(),
+                guard.as_ref().map(|a| a.capture.remote_activity()),
             )
         };
         if let Some(tracked) = tracked_app {
             let should_stop = {
                 let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
-                st.call_end
-                    .poll_at(&tracked, found.as_ref(), Instant::now())
+                // Remote audio still flowing means the call is alive, even when the local
+                // mic is muted and its session goes quiet. Such a probe restarts the debounce.
+                let remote_moved = remote_activity.is_some_and(|n| n != st.last_remote_activity);
+                if let Some(n) = remote_activity {
+                    st.last_remote_activity = n;
+                }
+                if remote_moved {
+                    st.call_end.reset();
+                    false
+                } else {
+                    st.call_end
+                        .poll_at(&tracked, found.as_ref(), Instant::now())
+                }
             };
             if should_stop {
                 tracing::info!(

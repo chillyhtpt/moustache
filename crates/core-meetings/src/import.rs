@@ -23,10 +23,11 @@ use core_context::{
     apply_dictionary_and_phonetic_passes, clean_fillers, rank_hotwords,
 };
 use core_voice::{
-    DiarizationTurn, DiarizeOptions, DictationChunker, FrameVad, LlmProvider, LocalParakeetStt,
-    LocalWhisperTurboStt, MeetingModels, SpeakerMatcher, SttRequest,
-    compress_long_dead_silence_for_whisper, deduplicate_and_smooth_seam, normalize_dictation_gain,
-    postprocess_diarization_turns, recommended_cpu_threads, supports_parakeet_language,
+    DiarizationTurn, DiarizeOptions, DictationChunker, FrameFeature, FrameVad, LlmProvider,
+    LocalParakeetStt, LocalWhisperTurboStt, MeetingModels, PLAN_FRAME_SAMPLES, SpeakerMatcher,
+    SttRequest, compress_long_dead_silence_for_whisper, deduplicate_and_smooth_seam, feature_of,
+    normalize_dictation_gain, plan_decode_windows, postprocess_diarization_turns,
+    recommended_cpu_threads, supports_parakeet_language,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -364,21 +365,31 @@ fn plan_pieces(turns: &[DiarizationTurn]) -> Vec<Piece> {
             }),
         }
     }
-    let mut out = Vec::with_capacity(joined.len());
-    for p in joined {
-        let mut s = p.start_s;
-        while p.end_s - s > MAX_STT_SECONDS {
+    joined
+}
+
+/// Splits each speaker piece into planner windows: dead-air interiors are skipped,
+/// every window is at most 25 s and cuts prefer pauses.
+fn split_pieces_by_plan(pieces: &[Piece], samples: &[f32], vad: &mut FrameVad) -> Vec<Piece> {
+    let mut out = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        let base = ((p.start_s.max(0.0) * 16_000.0) as usize).min(samples.len());
+        let slice = slice_seconds(samples, p.start_s, p.end_s);
+        let features: Vec<FrameFeature> = slice
+            .chunks(PLAN_FRAME_SAMPLES)
+            .map(|frame| {
+                let speech = if frame.len() == PLAN_FRAME_SAMPLES {
+                    vad.is_speech(frame)
+                } else {
+                    energy_is_speech(frame)
+                };
+                feature_of(frame, speech)
+            })
+            .collect();
+        for w in plan_decode_windows(&features, slice.len()) {
             out.push(Piece {
-                start_s: s,
-                end_s: s + MAX_STT_SECONDS,
-                cluster: p.cluster,
-            });
-            s += MAX_STT_SECONDS;
-        }
-        if p.end_s - s > 0.05 {
-            out.push(Piece {
-                start_s: s,
-                end_s: p.end_s,
+                start_s: (base + w.start_sample) as f32 / 16_000.0,
+                end_s: (base + w.end_sample) as f32 / 16_000.0,
                 cluster: p.cluster,
             });
         }
@@ -669,7 +680,8 @@ async fn run_inner(
             rep.report(ImportStage::DetectingSpeakers, 1.0);
 
             let stt_started = Instant::now();
-            let pieces = plan_pieces(&turns);
+            let mut piece_vad = FrameVad::new(ctx.vad_model.as_deref());
+            let pieces = split_pieces_by_plan(&plan_pieces(&turns), &samples, &mut piece_vad);
             let total = pieces.len().max(1);
             for (i, p) in pieces.iter().enumerate() {
                 check(cancel)?;
@@ -701,16 +713,11 @@ async fn run_inner(
         ImportMode::Memo => {
             speakers.push(("Speaker".into(), None, None));
             speaker_confidences.push("high".into());
+            let total = pcm.samples() as usize;
             let mut vad = FrameVad::new(ctx.vad_model.as_deref());
-            let mut chunker = DictationChunker::new();
+            // Pass 1: per-frame features for the whole file (small, no audio kept).
+            let mut features: Vec<FrameFeature> = Vec::new();
             let mut pending: Vec<f32> = Vec::new();
-            struct TimedWindow {
-                samples: Vec<f32>,
-                start_ms: i64,
-                end_ms: i64,
-                split_mid_thought: bool,
-            }
-            let mut pieces: Vec<TimedWindow> = Vec::new();
             let mut stop = false;
             for_each_chunk(&pcm, 16_000 * 30, |_, chunk| {
                 if cancel.load(Ordering::Relaxed) {
@@ -719,21 +726,10 @@ async fn run_inner(
                 }
                 pending.extend_from_slice(chunk);
                 let mut used = 0;
-                while pending.len() - used >= FRAME {
-                    let frame = &pending[used..used + FRAME];
-                    used += FRAME;
-                    let speech = vad.is_speech(frame);
-                    if let Some((win, start_sample, _)) =
-                        chunker.push_frame_timed_window(frame, speech)
-                    {
-                        let end_sample = start_sample + win.samples.len() as u64;
-                        pieces.push(TimedWindow {
-                            samples: win.samples,
-                            start_ms: (start_sample * 1000 / 16_000) as i64,
-                            end_ms: (end_sample * 1000 / 16_000) as i64,
-                            split_mid_thought: win.split_mid_thought,
-                        });
-                    }
+                while pending.len() - used >= PLAN_FRAME_SAMPLES {
+                    let frame = &pending[used..used + PLAN_FRAME_SAMPLES];
+                    used += PLAN_FRAME_SAMPLES;
+                    features.push(feature_of(frame, vad.is_speech(frame)));
                 }
                 pending.drain(..used);
                 true
@@ -743,37 +739,23 @@ async fn run_inner(
                 return Err(ImportError::Cancelled);
             }
             if !pending.is_empty() {
-                let speech = energy_is_speech(&pending);
-                if let Some((win, start_sample, _)) =
-                    chunker.push_frame_timed_window(&pending, speech)
-                {
-                    let end_sample = start_sample + win.samples.len() as u64;
-                    pieces.push(TimedWindow {
-                        samples: win.samples,
-                        start_ms: (start_sample * 1000 / 16_000) as i64,
-                        end_ms: (end_sample * 1000 / 16_000) as i64,
-                        split_mid_thought: win.split_mid_thought,
-                    });
-                }
+                features.push(feature_of(&pending, energy_is_speech(&pending)));
             }
-            if let Some((win, start_sample, end_sample)) = chunker.flush_timed_window() {
-                pieces.push(TimedWindow {
-                    samples: win.samples,
-                    start_ms: (start_sample * 1000 / 16_000) as i64,
-                    end_ms: (end_sample * 1000 / 16_000) as i64,
-                    split_mid_thought: win.split_mid_thought,
-                });
-            }
+            let planned = plan_decode_windows(&features, total);
 
+            // Pass 2: read each planned window and transcribe it with its own gain.
             let stt_started = Instant::now();
-            let total = pieces.len().max(1);
+            let total_windows = planned.len().max(1);
             let mut prev_mid_thought = false;
-            for (i, p) in pieces.into_iter().enumerate() {
+            for (i, w) in planned.iter().enumerate() {
                 check(cancel)?;
+                let raw = pcm
+                    .read_range(w.start_sample as u64, w.end_sample - w.start_sample)
+                    .map_err(|e| ImportError::Failed(e.to_string()))?;
                 let mut audio = if model == SttModelChoice::Whisper {
-                    compress_long_dead_silence_for_whisper(&p.samples)
+                    compress_long_dead_silence_for_whisper(&raw)
                 } else {
-                    p.samples
+                    raw
                 };
                 normalize_dictation_gain(&mut audio);
                 let text = ctx
@@ -783,22 +765,27 @@ async fn run_inner(
                     .map_err(ImportError::Failed)?;
                 let text = clean_text(&text, &dict, &matcher);
                 let trimmed = text.trim();
+                let start_ms = (w.start_sample * 1000 / 16_000) as i64;
+                let end_ms = (w.end_sample * 1000 / 16_000) as i64;
                 if !trimmed.is_empty() {
                     if let Some(prev) = segments.last_mut() {
                         match deduplicate_and_smooth_seam(&mut prev.3, trimmed, prev_mid_thought) {
                             Some(cleaned) => {
-                                segments.push((0, p.start_ms, p.end_ms, cleaned));
+                                segments.push((0, start_ms, end_ms, cleaned));
                             }
                             None => {
-                                prev.2 = p.end_ms;
+                                prev.2 = end_ms;
                             }
                         }
                     } else {
-                        segments.push((0, p.start_ms, p.end_ms, trimmed.to_owned()));
+                        segments.push((0, start_ms, end_ms, trimmed.to_owned()));
                     }
-                    prev_mid_thought = p.split_mid_thought;
+                    prev_mid_thought = w.split_mid_thought;
                 }
-                rep.report(ImportStage::Transcribing, (i + 1) as f32 / total as f32);
+                rep.report(
+                    ImportStage::Transcribing,
+                    (i + 1) as f32 / total_windows as f32,
+                );
             }
             stt_started.elapsed().as_millis() as i64
         }

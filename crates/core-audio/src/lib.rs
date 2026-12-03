@@ -9,6 +9,8 @@ pub mod aec;
 pub mod audio_inspect;
 pub mod capture;
 pub mod config;
+#[cfg(feature = "phase3-meetings")]
+pub mod device_events;
 pub mod file_decode;
 #[cfg(all(windows, feature = "media-foundation"))]
 mod file_decode_mf;

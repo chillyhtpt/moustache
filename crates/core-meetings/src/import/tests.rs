@@ -41,6 +41,8 @@ struct FakeStt {
     calls: AtomicUsize,
     cancel_after: Option<(usize, Arc<AtomicBool>)>,
     models: Mutex<Vec<SttModelChoice>>,
+    /// (sample count, RMS dBFS) of every window handed to the engine.
+    inputs: Mutex<Vec<(usize, f32)>>,
 }
 
 impl FakeStt {
@@ -49,6 +51,7 @@ impl FakeStt {
             calls: AtomicUsize::new(0),
             cancel_after: None,
             models: Mutex::new(Vec::new()),
+            inputs: Mutex::new(Vec::new()),
         }
     }
 }
@@ -63,6 +66,11 @@ impl Transcriber for FakeStt {
     ) -> Result<String, String> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.models.lock().expect("lock").push(model);
+        let ms = samples_16k.iter().map(|s| s * s).sum::<f32>() / samples_16k.len().max(1) as f32;
+        self.inputs
+            .lock()
+            .expect("lock")
+            .push((samples_16k.len(), 10.0 * ms.max(1e-12).log10()));
         if let Some((at, flag)) = &self.cancel_after
             && n >= *at
         {
@@ -282,6 +290,73 @@ async fn voice_memo_uses_lossless_single_window_under_28s_and_routes_zh_to_whisp
 }
 
 #[tokio::test]
+async fn sparse_ten_minute_memo_skips_dead_air_and_keeps_utterances_padded() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("sparse-10min.wav");
+    // 10 min timeline: dead air except five quiet 1.5 s utterances (about -37 to -43 dBFS).
+    let mut audio = vec![0.0f32; 16_000 * 600];
+    let starts = [20.0f32, 150.0, 300.0, 450.0, 560.0];
+    let amps = [0.02f32, 0.01, 0.02, 0.012, 0.015];
+    for (s, a) in starts.iter().zip(amps) {
+        let off = (*s * 16_000.0) as usize;
+        let utt = tone(1.5, a);
+        audio[off..off + utt.len()].copy_from_slice(&utt);
+    }
+    write_wav(&file, &audio);
+    let db = ContextDatabase::open_in_memory().expect("db");
+    let stt = FakeStt::new();
+    let speakers = FakeSpeakers {
+        installed: false,
+        turns: Vec::new(),
+    };
+    let ctx = ImportContext {
+        db: &db,
+        transcriber: &stt,
+        speakers: &speakers,
+        notes: None,
+        vad_model: None,
+        scratch_dir: dir.path().join("scratch"),
+    };
+    let req = request(&file, ImportMode::Memo);
+    let result = run_file_import(
+        "job-sparse",
+        &req,
+        &ctx,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .await
+    .expect("sparse memo");
+    let inputs = stt.inputs.lock().expect("lock").clone();
+    assert!(
+        inputs.len() <= 6,
+        "expected <= 6 windows, got {}",
+        inputs.len()
+    );
+    assert!(
+        inputs.iter().all(|(len, _)| *len <= 16_000 * 25),
+        "every window must be <= 25 s"
+    );
+    // Each window is gain-normalized on its own: quiet utterances are lifted (not left at -37 dBFS).
+    assert!(
+        inputs.iter().all(|(_, rms)| *rms > -32.0),
+        "windows: {inputs:?}"
+    );
+    for s in starts {
+        let a = (s * 1000.0) as i64;
+        let b = a + 1_500;
+        let covered = result
+            .lines
+            .iter()
+            .any(|l| l.start_ms <= a - 600 && l.end_ms >= b + 600);
+        assert!(
+            covered,
+            "utterance at {s} s lacks 600 ms padding in any line"
+        );
+    }
+}
+
+#[tokio::test]
 async fn voice_memo_137s_produces_around_6_lossless_windows_covering_100_percent() {
     let dir = tempfile::tempdir().expect("dir");
     let file = dir.path().join("memo-2m17s.wav");
@@ -425,11 +500,8 @@ fn pieces_join_short_gaps_and_split_long_turns() {
         }
     );
     assert_eq!(p[1].cluster, 1);
-    assert!(
-        p[2..]
-            .iter()
-            .all(|x| x.end_s - x.start_s <= MAX_STT_SECONDS + 0.001)
-    );
+    // Long turns are split later by the window planner, not here.
+    assert_eq!(p.len(), 3);
     assert_eq!(p.last().map(|x| x.end_s), Some(70.0));
 }
 

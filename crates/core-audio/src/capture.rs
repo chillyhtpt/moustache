@@ -92,7 +92,7 @@ struct ActiveWorkerState {
     spill: Option<PcmSpillWriter>,
     total_16k_samples: u64,
     phase: f32,
-    stream_errors: Arc<AtomicU64>,
+    stream_errors: Arc<StreamHealth>,
     last_logged_errors: u64,
 }
 
@@ -432,7 +432,7 @@ fn audio_worker_inner(
 
         if let Some(st) = active.as_mut() {
             drain_ring_into_state(&mut cons, &mut scratch, st);
-            let err_total = st.stream_errors.load(Ordering::Relaxed);
+            let err_total = st.stream_errors.errors.load(Ordering::Relaxed);
             if err_total > st.last_logged_errors {
                 let delta = err_total - st.last_logged_errors;
                 if st.last_logged_errors == 0 || delta >= 10 {
@@ -505,11 +505,20 @@ pub(crate) fn push_meter_levels(meter: &WaveformMeter, slice: &[f32], phase: &mu
 /// (default input device when `None` or not found) that pushes raw interleaved
 /// samples into `prod`. Returns the stream, a resampler for its native format,
 /// and a lock-free atomic stream-error counter (zero logging/blocking in callback).
+/// Error counters and rebuild requests reported by a cpal input stream.
+#[derive(Debug, Default)]
+pub(crate) struct StreamHealth {
+    /// Every stream error reported by cpal (overruns, underruns, device loss).
+    pub(crate) errors: AtomicU64,
+    /// Set when the stream lost its device or configuration and must be rebuilt.
+    pub(crate) rebuild_requested: AtomicBool,
+}
+
 pub(crate) fn open_cpal_stream(
     device_id: Option<&str>,
     mut prod: RingProducer,
     _meter: Arc<WaveformMeter>,
-) -> Result<(Stream, StreamingResampler, Arc<AtomicU64>), AudioError> {
+) -> Result<(Stream, StreamingResampler, Arc<StreamHealth>), AudioError> {
     let host = cpal::default_host();
     let device = if let Some(wanted) = device_id {
         host.input_devices()
@@ -531,10 +540,18 @@ pub(crate) fn open_cpal_stream(
     let resampler = StreamingResampler::new(config.sample_rate, usize::from(config.channels))?;
 
     // Never lock, allocate, or flush log files inside the real-time cpal audio thread.
-    let error_count = Arc::new(AtomicU64::new(0));
-    let err_counter = Arc::clone(&error_count);
-    let err_fn = move |_err: cpal::Error| {
-        err_counter.fetch_add(1, Ordering::Relaxed);
+    let health = Arc::new(StreamHealth::default());
+    let err_health = Arc::clone(&health);
+    let err_fn = move |err: cpal::Error| {
+        err_health.errors.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            err.kind(),
+            cpal::ErrorKind::DeviceNotAvailable
+                | cpal::ErrorKind::StreamInvalidated
+                | cpal::ErrorKind::DeviceChanged
+        ) {
+            err_health.rebuild_requested.store(true, Ordering::Release);
+        }
     };
 
     // Zero heap allocations inside every audio callback variant: push directly to pre-allocated ring.
@@ -586,7 +603,7 @@ pub(crate) fn open_cpal_stream(
     stream
         .play()
         .map_err(|e| AudioError::StreamOpen(e.to_string()))?;
-    Ok((stream, resampler, error_count))
+    Ok((stream, resampler, health))
 }
 
 #[cfg(test)]

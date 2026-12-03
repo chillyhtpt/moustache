@@ -7,7 +7,7 @@
 //!   mono, pushes the HUD meter, aligns mic and loopback into 10 ms pairs and runs
 //!   the echo canceller.
 //! - `moustache-meeting-loopback` (Windows, [`MeetingCaptureMode::OnlineCall`]
-//!   only): WASAPI process loopback, see [`crate::loopback`].
+//!   only): WASAPI endpoint loopback, see [`crate::loopback`].
 //! - `moustache-meeting-delivery`: calls `on_frame` from a bounded queue, so a slow
 //!   consumer never stalls capture. When the queue is full the oldest frames are
 //!   dropped with a `tracing::warn`.
@@ -31,9 +31,13 @@ use std::time::Duration;
 use core_platform::WaveformMeter;
 
 use crate::aec::{AEC_FRAME_SAMPLES, SonoraAec};
-use crate::capture::{RING_CAPACITY_SAMPLES, open_cpal_stream, push_meter_levels};
-use crate::loopback::spawn_process_loopback;
-use crate::{AecProcessor, AudioError, PreallocatedAudioRing, RingConsumer, TARGET_SAMPLE_RATE};
+use crate::capture::{RING_CAPACITY_SAMPLES, StreamHealth, open_cpal_stream, push_meter_levels};
+use crate::device_events::{DeviceChangeSignal, DeviceEventGuard, register_device_events};
+use crate::loopback::{SilenceClock, spawn_process_loopback};
+use crate::{
+    AecProcessor, AudioError, PreallocatedAudioRing, RingConsumer, StreamingResampler,
+    TARGET_SAMPLE_RATE,
+};
 
 /// Samples in one emitted frame (10 ms at 16 kHz).
 pub const MEETING_FRAME_SAMPLES: usize = AEC_FRAME_SAMPLES;
@@ -49,6 +53,12 @@ const MAX_PENDING_FRAMES: usize = 300;
 const LOOPBACK_RING_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 5;
 const WORKER_TICK: Duration = Duration::from_millis(5);
 const WORKER_DRAIN_SLICE: usize = 2048;
+/// Wait before retrying a microphone reopen that failed.
+const MIC_REOPEN_RETRY: Duration = Duration::from_secs(1);
+/// A loopback frame with a peak above this linear level (-50 dBFS) counts as remote audio.
+const REMOTE_ACTIVE_PEAK: f32 = 0.003;
+/// Mic samples may trail wall-clock time by this much before zero frames are added.
+const MIC_SILENCE_SLACK: Duration = Duration::from_millis(60);
 
 /// Where the meeting happens, which decides the opened streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,12 +92,23 @@ pub struct MeetingFrame {
 pub struct MeetingCaptureHandle {
     stop: Arc<AtomicBool>,
     remote_segments: Arc<AtomicU64>,
+    remote_activity: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     loopback: Option<JoinHandle<()>>,
     delivery: Option<JoinHandle<()>>,
     delivery_thread: Option<ThreadId>,
     queue: Arc<FrameQueue>,
+    /// Keeps the OS device notification client registered until the capture stops.
+    _device_events: Option<DeviceEventGuard>,
 }
+
+// Compile-time guard: the handle is moved into `spawn_blocking` and async Tauri
+// commands, so it must stay `Send + Sync`. Any non-thread-safe field fails the build here.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MeetingCaptureHandle>();
+    assert_send_sync::<DeviceEventGuard>();
+};
 
 impl MeetingCaptureHandle {
     /// Records one detected remote speech segment for loopback telemetry.
@@ -98,6 +119,13 @@ impl MeetingCaptureHandle {
     /// Returns a clonable handle to the remote-segment telemetry counter.
     pub fn remote_segments_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.remote_segments)
+    }
+
+    /// Number of loopback frames so far that carried audible remote sound.
+    /// It only grows. A change between two reads means remote audio is still flowing,
+    /// whatever the local microphone does (for example when the user is muted).
+    pub fn remote_activity(&self) -> u64 {
+        self.remote_activity.load(Ordering::Relaxed)
     }
 
     /// Stops and closes every OS stream and joins all capture threads.
@@ -136,8 +164,8 @@ impl Drop for MeetingCaptureHandle {
 
 /// Starts meeting capture and calls `on_frame` for every aligned 10 ms frame.
 ///
-/// Opens the mic (and in `OnlineCall` mode the process loopback) only now. Returns
-/// [`AudioError::StreamOpen`] for `OnlineCall` on platforms without process loopback,
+/// Opens the mic (and in `OnlineCall` mode the system-audio loopback) only now. Returns
+/// [`AudioError::StreamOpen`] for `OnlineCall` on platforms without loopback,
 /// without opening any stream.
 pub fn start_meeting_capture(
     config: MeetingCaptureConfig,
@@ -152,27 +180,36 @@ pub fn start_meeting_capture(
     };
     let stop = Arc::new(AtomicBool::new(false));
     let remote_segments = Arc::new(AtomicU64::new(0));
+    let signal = DeviceChangeSignal::new();
+    let device_events = register_device_events(Arc::clone(&signal));
 
     // Loopback first: on unsupported platforms this fails before the mic opens.
     let (loopback, lb_cons) = if online {
         let (lb_prod, lb_cons) =
             PreallocatedAudioRing::with_capacity_samples(LOOPBACK_RING_SAMPLES);
-        let handle =
-            spawn_process_loopback(lb_prod, Arc::clone(&stop), Arc::clone(&remote_segments))?;
+        let handle = spawn_process_loopback(
+            lb_prod,
+            Arc::clone(&stop),
+            Arc::clone(&remote_segments),
+            Arc::clone(&signal),
+        )?;
         (Some(handle), Some(lb_cons))
     } else {
         (None, None)
     };
 
     let queue = Arc::new(FrameQueue::new(MAX_PENDING_FRAMES));
+    let remote_activity = Arc::new(AtomicU64::new(0));
     let mut handle = MeetingCaptureHandle {
         stop: Arc::clone(&stop),
         remote_segments,
+        remote_activity: Arc::clone(&remote_activity),
         worker: None,
         loopback,
         delivery: None,
         delivery_thread: None,
         queue: Arc::clone(&queue),
+        _device_events: device_events,
     };
 
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), AudioError>>();
@@ -184,6 +221,8 @@ pub fn start_meeting_capture(
         aligner: FrameAligner::new(online),
         queue: Arc::clone(&queue),
         stop: Arc::clone(&stop),
+        signal,
+        remote_activity,
     };
     let worker = std::thread::Builder::new()
         .name("moustache-meeting-worker".into())
@@ -224,6 +263,27 @@ struct WorkerCtx {
     aligner: FrameAligner,
     queue: Arc<FrameQueue>,
     stop: Arc<AtomicBool>,
+    signal: Arc<DeviceChangeSignal>,
+    remote_activity: Arc<AtomicU64>,
+}
+
+/// An open microphone stream with its own ring and resampler.
+struct MicStream {
+    stream: cpal::Stream,
+    resampler: StreamingResampler,
+    health: Arc<StreamHealth>,
+    cons: RingConsumer,
+}
+
+fn open_mic(device_id: Option<&str>, meter: &Arc<WaveformMeter>) -> Result<MicStream, AudioError> {
+    let (prod, cons) = PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
+    let (stream, resampler, health) = open_cpal_stream(device_id, prod, Arc::clone(meter))?;
+    Ok(MicStream {
+        stream,
+        resampler,
+        health,
+        cons,
+    })
 }
 
 impl WorkerCtx {
@@ -241,16 +301,13 @@ impl WorkerCtx {
     }
 
     fn run_inner(&mut self, ready: mpsc::Sender<Result<(), AudioError>>) {
-        let (mic_prod, mut mic_cons) =
-            PreallocatedAudioRing::with_capacity_samples(RING_CAPACITY_SAMPLES);
-        let (stream, mut resampler, stream_errors) =
-            match open_cpal_stream(self.device_id.as_deref(), mic_prod, Arc::clone(&self.meter)) {
-                Ok(opened) => opened,
-                Err(err) => {
-                    let _ = ready.send(Err(err));
-                    return;
-                }
-            };
+        let mut mic: Option<MicStream> = match open_mic(self.device_id.as_deref(), &self.meter) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                let _ = ready.send(Err(err));
+                return;
+            }
+        };
         let _ = ready.send(Ok(()));
         tracing::info!(
             loopback = self.lb_cons.is_some(),
@@ -258,6 +315,10 @@ impl WorkerCtx {
             "meeting capture started"
         );
 
+        let started = std::time::Instant::now();
+        // Keeps the mic clock on wall time while no microphone stream is open.
+        let mut mic_clock = SilenceClock::new(TARGET_SAMPLE_RATE, MIC_SILENCE_SLACK);
+        let mut reopen_at = started;
         let mut scratch = vec![0.0f32; WORKER_DRAIN_SLICE];
         let mut mic_16k: Vec<f32> = Vec::with_capacity(WORKER_DRAIN_SLICE);
         let mut phase = 0.0f32;
@@ -266,23 +327,86 @@ impl WorkerCtx {
         let mut last_logged_errors = 0u64;
 
         while !self.stop.load(Ordering::Acquire) {
-            loop {
-                let n = mic_cons.pop_into(&mut scratch);
-                if n == 0 {
-                    break;
+            let mut mic_lost = self.signal.take_capture_changed();
+            let mut reopened = false;
+            if let Some(m) = mic.as_mut() {
+                loop {
+                    let n = m.cons.pop_into(&mut scratch);
+                    if n == 0 {
+                        break;
+                    }
+                    push_meter_levels(&self.meter, &scratch[..n], &mut phase);
+                    mic_16k.clear();
+                    m.resampler
+                        .downmix_and_resample(&scratch[..n], &mut mic_16k);
+                    self.push_mic_samples(&mut mic_started, &mic_16k, &mut mic_clock);
                 }
-                if !mic_started {
-                    mic_started = true;
-                    // Discard loopback samples buffered before the mic stream delivered its first frame.
-                    if let Some(lb) = self.lb_cons.as_mut() {
-                        lb.clear();
+                if m.health.rebuild_requested.swap(false, Ordering::AcqRel) {
+                    mic_lost = true;
+                }
+                let err_total = m.health.errors.load(Ordering::Relaxed);
+                if err_total > last_logged_errors {
+                    let delta = err_total - last_logged_errors;
+                    if last_logged_errors == 0 || delta >= 10 {
+                        tracing::warn!(
+                            new_errors = delta,
+                            total_errors = err_total,
+                            "meeting cpal input stream reported buffer underrun/overrun"
+                        );
+                        last_logged_errors = err_total;
                     }
                 }
-                push_meter_levels(&self.meter, &scratch[..n], &mut phase);
-                mic_16k.clear();
-                resampler.downmix_and_resample(&scratch[..n], &mut mic_16k);
-                self.aligner.push_mic(&mic_16k);
             }
+
+            if mic_lost && mic.is_some() {
+                // Drain what the old stream still holds, then close it.
+                if let Some(mut old) = mic.take() {
+                    loop {
+                        let n = old.cons.pop_into(&mut scratch);
+                        if n == 0 {
+                            break;
+                        }
+                        mic_16k.clear();
+                        old.resampler
+                            .downmix_and_resample(&scratch[..n], &mut mic_16k);
+                        self.push_mic_samples(&mut mic_started, &mic_16k, &mut mic_clock);
+                    }
+                    mic_16k.clear();
+                    old.resampler.flush(&mut mic_16k);
+                    self.push_mic_samples(&mut mic_started, &mic_16k, &mut mic_clock);
+                    drop(old.stream);
+                }
+                tracing::warn!("microphone stream lost; reopening on the current default device");
+                reopen_at = std::time::Instant::now();
+            }
+
+            if mic.is_none() && std::time::Instant::now() >= reopen_at {
+                match open_mic(self.device_id.as_deref(), &self.meter) {
+                    Ok(m) => {
+                        tracing::info!(
+                            device = self.device_id.as_deref().unwrap_or("default"),
+                            "audio device hot-swap: microphone reopened, meeting audio continues"
+                        );
+                        mic = Some(m);
+                        reopened = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "audio device hot-swap: microphone reopen failed, retrying: {err}"
+                        );
+                        reopen_at = std::time::Instant::now() + MIC_REOPEN_RETRY;
+                    }
+                }
+            }
+            if mic.is_none() || reopened {
+                // No microphone, or a gap while it reopened: fill the mic clock with zeros.
+                let due = mic_clock.zero_frames_due(started.elapsed());
+                if due > 0 {
+                    let zeros = vec![0.0f32; usize::try_from(due).unwrap_or(usize::MAX)];
+                    self.aligner.push_mic(&zeros);
+                }
+            }
+
             if let Some(lb) = self.lb_cons.as_mut() {
                 if mic_started {
                     loop {
@@ -294,18 +418,6 @@ impl WorkerCtx {
                     }
                 } else {
                     lb.clear();
-                }
-            }
-            let err_total = stream_errors.load(Ordering::Relaxed);
-            if err_total > last_logged_errors {
-                let delta = err_total - last_logged_errors;
-                if last_logged_errors == 0 || delta >= 10 {
-                    tracing::warn!(
-                        new_errors = delta,
-                        total_errors = err_total,
-                        "meeting cpal input stream reported buffer underrun/overrun"
-                    );
-                    last_logged_errors = err_total;
                 }
             }
             while let Some(mut frame) = self.aligner.next_frame() {
@@ -328,15 +440,39 @@ impl WorkerCtx {
                         aec_warned = true;
                     }
                 }
+                if frame.loopback.iter().any(|s| s.abs() > REMOTE_ACTIVE_PEAK) {
+                    self.remote_activity.fetch_add(1, Ordering::Relaxed);
+                }
                 self.queue.push(frame);
             }
             std::thread::sleep(WORKER_TICK);
         }
 
         // Close the OS mic stream at once so the mic indicator disappears.
-        drop(stream);
+        drop(mic);
         self.meter.reset();
         tracing::info!("meeting capture stopped");
+    }
+
+    /// Feeds 16 kHz mic samples to the aligner. The first mic samples clear stale loopback.
+    fn push_mic_samples(
+        &mut self,
+        mic_started: &mut bool,
+        mic_16k: &[f32],
+        clock: &mut SilenceClock,
+    ) {
+        if mic_16k.is_empty() {
+            return;
+        }
+        if !*mic_started {
+            *mic_started = true;
+            // Discard loopback samples buffered before the mic stream delivered its first frame.
+            if let Some(lb) = self.lb_cons.as_mut() {
+                lb.clear();
+            }
+        }
+        clock.record(mic_16k.len() as u64);
+        self.aligner.push_mic(mic_16k);
     }
 }
 
@@ -654,6 +790,65 @@ mod tests {
         assert_eq!(a.queued(), (1_000, 0));
         let f = a.next_frame().expect("frame");
         assert_eq!(f.mic, ramp(4_000, 160));
+    }
+
+    #[test]
+    fn mic_mute_zeros_keep_remote_frames_flowing() {
+        // A muted mic delivers zeros. Remote (loopback) frames must keep coming.
+        let mut a = FrameAligner::new(true);
+        let mut frames = 0usize;
+        for _ in 0..1_000 {
+            a.push_mic(&[0.0; 160]);
+            a.push_loopback(&[0.2; 160]);
+            while let Some(f) = a.next_frame() {
+                assert!(f.loopback.iter().all(|&x| x == 0.2));
+                frames += 1;
+            }
+        }
+        assert_eq!(
+            frames, 1_000,
+            "10 s of muted mic must not stall remote frames"
+        );
+    }
+
+    #[test]
+    fn mic_hot_swap_from_48k_stereo_to_16k_mono_keeps_frames_continuous() {
+        let mut a = FrameAligner::new(true);
+        // Before the swap: 1 s of 48 kHz stereo mic through its own resampler.
+        let mut before = StreamingResampler::new(48_000, 2).expect("resampler");
+        let stereo: Vec<f32> = (0..48_000)
+            .flat_map(|i| {
+                let v = 0.1 * (std::f32::consts::TAU * 300.0 * i as f32 / 48_000.0).sin();
+                [v, v]
+            })
+            .collect();
+        let mut out = Vec::new();
+        before.downmix_and_resample(&stereo, &mut out);
+        before.flush(&mut out);
+        let before_len = out.len();
+        a.push_mic(&out);
+        a.push_loopback(&[0.2; 40_000]);
+        // The worker zero-fills the swap gap (0.3 s) on the mic clock.
+        a.push_mic(&[0.0; 4_800]);
+        // After the swap: 1 s of 16 kHz mono mic through a re-initialized resampler.
+        let mut after = StreamingResampler::new(16_000, 1).expect("resampler");
+        let mono: Vec<f32> = (0..16_000)
+            .map(|i| 0.1 * (std::f32::consts::TAU * 300.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let mut out2 = Vec::new();
+        after.downmix_and_resample(&mono, &mut out2);
+        after.flush(&mut out2);
+        a.push_mic(&out2);
+        let mut frames = 0usize;
+        while a.next_frame().is_some() {
+            frames += 1;
+        }
+        let expected_mic = before_len + 4_800 + out2.len();
+        assert!(
+            frames + 2 >= expected_mic / MEETING_FRAME_SAMPLES,
+            "frames {frames} vs mic samples {expected_mic}"
+        );
+        assert!(frames <= 40_000 / MEETING_FRAME_SAMPLES);
     }
 
     #[test]
