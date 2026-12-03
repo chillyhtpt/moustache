@@ -21,7 +21,10 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSTimer};
 use objc2_quartz_core::{CALayer, CATransaction};
 
-use crate::hud::{HudEdge, WAVEFORM_BARS};
+use crate::hud::{
+    HudEdge, WAVEFORM_BARS, compute_recording_layout, hud_is_click_transparent,
+    hud_logical_dimensions,
+};
 use crate::{HudClickAction, HudError, HudPosition, HudState, WaveformMeter};
 
 const NS_FLOATING_WINDOW_LEVEL: NSWindowLevel = 25; // NSStatusWindowLevel
@@ -53,9 +56,10 @@ define_class!(
             let (action, cb) = {
                 let guard = self.ivars().shared.lock().unwrap_or_else(|e| e.into_inner());
                 let action = match guard.state {
-                    HudState::Idle => Some(HudClickAction::Start),
+                    HudState::Idle => None,
                     HudState::Recording { .. } => Some(HudClickAction::Stop),
                     HudState::Processing => Some(HudClickAction::Cancel),
+                    HudState::Finished { .. } => Some(HudClickAction::CopyLast),
                     HudState::Notice { .. } => None,
                 };
                 (action, guard.on_click.clone())
@@ -76,6 +80,7 @@ struct HudUi {
     phase: f32,
     cur_w: f64,
     cur_h: f64,
+    finished_at: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -166,13 +171,12 @@ impl MacOsHud {
 }
 
 fn target_size(state: &HudState, always_visible: bool) -> (f64, f64, bool) {
-    match state {
-        HudState::Idle if always_visible => (54.0, 10.0, true),
-        HudState::Idle => (54.0, 10.0, false),
-        HudState::Recording { .. } => (186.0, 38.0, true),
-        HudState::Processing => (118.0, 32.0, true),
-        HudState::Notice { .. } => (220.0, 34.0, true),
-    }
+    let (lw, lh) = hud_logical_dimensions(state);
+    let show = match state {
+        HudState::Idle => always_visible,
+        _ => true,
+    };
+    (f64::from(lw), f64::from(lh), show)
 }
 
 fn compute_origin(pos: HudPosition, w: f64, h: f64, screen: CGRect) -> CGPoint {
@@ -226,16 +230,45 @@ fn ensure_and_sync_ui(shared: &Arc<Mutex<SharedHud>>) {
             .unwrap_or_else(|| CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1440.0, 900.0)));
         let origin = compute_origin(position, tw, th, screen);
         ui.panel
+            .setIgnoresMouseEvents(hud_is_click_transparent(&state));
+        ui.panel
             .setFrame_display(CGRect::new(origin, CGSize::new(tw, th)), true);
         ui.panel.orderFrontRegardless();
         render_frame(ui, shared);
 
-        let needs_anim = matches!(state, HudState::Recording { .. } | HudState::Processing);
+        let needs_anim = matches!(
+            state,
+            HudState::Recording { .. } | HudState::Processing | HudState::Finished { .. }
+        );
+        if matches!(state, HudState::Finished { .. }) {
+            if ui.finished_at.is_none() {
+                ui.finished_at = Some(std::time::Instant::now());
+            }
+        } else {
+            ui.finished_at = None;
+        }
         if needs_anim && ui.timer.is_none() {
             let shared_tick = Arc::clone(shared);
             let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
                 HUD_UI.with_borrow_mut(|slot| {
                     if let Some(ui) = slot.as_mut() {
+                        if let Some(started) = ui.finished_at
+                            && started.elapsed() >= std::time::Duration::from_millis(2_500)
+                        {
+                            ui.finished_at = None;
+                            {
+                                let mut g = shared_tick.lock().unwrap_or_else(|e| e.into_inner());
+                                if matches!(g.state, HudState::Finished { .. }) {
+                                    g.state = HudState::Idle;
+                                    g.visible = false;
+                                }
+                            }
+                            ui.panel.orderOut(None);
+                            if let Some(t) = ui.timer.take() {
+                                t.invalidate();
+                            }
+                            return;
+                        }
                         render_frame(ui, &shared_tick);
                     }
                 });
@@ -312,6 +345,7 @@ fn create_ui(mtm: MainThreadMarker, shared: &Arc<Mutex<SharedHud>>) -> Option<Hu
         phase: 0.0,
         cur_w: 54.0,
         cur_h: 10.0,
+        finished_at: None,
     })
 }
 
@@ -340,16 +374,17 @@ fn render_frame(ui: &mut HudUi, shared: &Arc<Mutex<SharedHud>>) {
             }
         }
         HudState::Recording { .. } => {
-            let pad_x = 18.0;
-            let usable = (w - pad_x * 2.0).max(16.0);
-            let step = usable / (WAVEFORM_BARS as f64);
-            let bar_w = (step * 0.52).clamp(2.5, 4.5);
+            let mut norm_bars = [0.0f32; WAVEFORM_BARS];
+            for (i, slot) in norm_bars.iter_mut().enumerate() {
+                *slot = (bands[i] * 0.8 + rms * 0.35).clamp(0.08, 1.0);
+            }
+            let layout = compute_recording_layout(w as f32, h as f32, 1.0, &norm_bars);
             for (i, bar) in ui.bars.iter().enumerate() {
-                let amp = (bands[i] * 0.8 + rms * 0.35).clamp(0.08, 1.0) as f64;
-                let bh = (h - 14.0) * amp;
-                let bx = pad_x + (i as f64) * step + (step - bar_w) * 0.5;
-                let by = (h - bh) * 0.5;
-                bar.setFrame(CGRect::new(CGPoint::new(bx, by), CGSize::new(bar_w, bh)));
+                let r = layout.bars[i];
+                bar.setFrame(CGRect::new(
+                    CGPoint::new(f64::from(r.left), f64::from(r.top)),
+                    CGSize::new(f64::from(r.width()), f64::from(r.height())),
+                ));
             }
         }
         HudState::Processing => {
@@ -363,6 +398,13 @@ fn render_frame(ui: &mut HudUi, shared: &Arc<Mutex<SharedHud>>) {
                 let bx = pad_x + (i as f64) * step + (step - bar_w) * 0.5;
                 let by = (h - bh) * 0.5;
                 bar.setFrame(CGRect::new(CGPoint::new(bx, by), CGSize::new(bar_w, bh)));
+            }
+        }
+        HudState::Finished { .. } => {
+            let green = NSColor::colorWithSRGBRed_green_blue_alpha(0.498, 0.714, 0.522, 1.0);
+            ui.bg_layer.setBorderColor(Some(&green.CGColor()));
+            for bar in &ui.bars {
+                bar.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0)));
             }
         }
         HudState::Notice { is_error, .. } => {

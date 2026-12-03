@@ -6,6 +6,7 @@
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_float, c_int};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -709,9 +710,155 @@ pub(crate) fn validate_model_file(path: &Path, label: &str) -> Result<(), VoiceE
     Ok(())
 }
 
+/// SentencePiece (`▁`) vocabulary loaded from a recognizer's `tokens.txt` so
+/// plain Custom Dictionary words can be tokenized into valid subword pieces before
+/// calling `SherpaOnnxCreateOfflineStreamWithHotwords`.
+#[derive(Debug, Clone)]
+pub struct HotwordVocab {
+    tokens: HashSet<String>,
+    max_token_chars: usize,
+}
+
+impl HotwordVocab {
+    /// Parses a sherpa-onnx `tokens.txt` file (`<piece> <id>` per line).
+    pub fn from_tokens_file(path: &Path) -> Result<Self, VoiceError> {
+        let content = std::fs::read_to_string(path)?;
+        Ok(Self::from_tokens_str(&content))
+    }
+
+    /// Parses `tokens.txt` text content (`<piece> <id>` per line).
+    pub fn from_tokens_str(content: &str) -> Self {
+        let mut tokens = HashSet::new();
+        let mut max_token_chars = 0usize;
+        for raw_line in content.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let Some((tok, _id)) = line.rsplit_once(' ') else {
+                continue;
+            };
+            if tok.is_empty()
+                || matches!(tok, "<blk>" | "<unk>" | "<s>" | "</s>" | "<pad>")
+                || (tok.starts_with('<') && tok.ends_with('>') && tok.len() > 2)
+            {
+                continue;
+            }
+            max_token_chars = max_token_chars.max(tok.chars().count());
+            tokens.insert(tok.to_owned());
+        }
+        Self {
+            tokens,
+            max_token_chars,
+        }
+    }
+
+    /// Encodes one whitespace-delimited word with SentencePiece `\u{2581}` prefix into the
+    /// shortest sequence of valid `tokens.txt` subwords (breaking ties by longest prefix).
+    fn encode_word_exact(&self, prefixed_word: &str) -> Option<Vec<String>> {
+        if self.tokens.is_empty() || self.max_token_chars == 0 || prefixed_word.is_empty() {
+            return None;
+        }
+        let boundaries: Vec<usize> = prefixed_word
+            .char_indices()
+            .map(|(idx, _)| idx)
+            .chain(std::iter::once(prefixed_word.len()))
+            .collect();
+        let n = boundaries.len() - 1;
+        // dp[i] = Some((piece_count, next_char_idx)) for best suffix &prefixed_word[boundaries[i]..]
+        let mut dp: Vec<Option<(usize, usize)>> = vec![None; n + 1];
+        dp[n] = Some((0, n));
+
+        for i in (0..n).rev() {
+            let max_j = (i + self.max_token_chars).min(n);
+            let mut best: Option<(usize, usize)> = None;
+            // Iterate longest candidate first so ties prefer the longest leading piece.
+            for j in (i + 1..=max_j).rev() {
+                let Some((rest_len, _)) = dp[j] else {
+                    continue;
+                };
+                let slice = &prefixed_word[boundaries[i]..boundaries[j]];
+                if self.tokens.contains(slice) {
+                    let cand_len = 1 + rest_len;
+                    if best.is_none_or(|(best_len, _)| cand_len < best_len) {
+                        best = Some((cand_len, j));
+                    }
+                }
+            }
+            dp[i] = best;
+        }
+
+        dp[0]?;
+        let mut pieces = Vec::new();
+        let mut idx = 0usize;
+        while idx < n {
+            let (_, next_idx) = dp[idx]?;
+            pieces.push(prefixed_word[boundaries[idx]..boundaries[next_idx]].to_owned());
+            idx = next_idx;
+        }
+        Some(pieces)
+    }
+
+    fn encode_word(&self, word: &str) -> Option<Vec<String>> {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let exact = format!("\u{2581}{trimmed}");
+        if let Some(pieces) = self.encode_word_exact(&exact) {
+            return Some(pieces);
+        }
+        let mut chars = trimmed.chars();
+        if let Some(first) = chars.next() {
+            let rest: String = chars.collect();
+            let first_lower: String = first.to_lowercase().chain(rest.chars()).collect();
+            let cand = format!("\u{2581}{first_lower}");
+            if let Some(pieces) = self.encode_word_exact(&cand) {
+                return Some(pieces);
+            }
+        }
+        let all_lower = format!("\u{2581}{}", trimmed.to_lowercase());
+        self.encode_word_exact(&all_lower)
+    }
+
+    /// Encodes a single custom dictionary phrase into space-separated `tokens.txt` subwords.
+    /// Returns `None` if any word cannot be cleanly represented by `tokens.txt`.
+    pub fn encode_phrase(&self, phrase: &str) -> Option<String> {
+        let cleaned = phrase.replace(['\r', '\n'], " ");
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        if words.is_empty() {
+            return None;
+        }
+        let mut tokens = Vec::new();
+        for w in words {
+            tokens.extend(self.encode_word(w)?);
+        }
+        (!tokens.is_empty()).then(|| tokens.join(" "))
+    }
+
+    /// Encodes a list of custom dictionary hotwords into newline-separated BPE token lines.
+    /// Unencodable/OOV entries are skipped cleanly rather than aborting the whole list.
+    /// Returns `None` when zero hotwords could be encoded.
+    pub fn encode_hotwords(&self, phrases: &[String]) -> Option<String> {
+        let mut encoded = Vec::new();
+        for phrase in phrases {
+            if let Some(line) = self.encode_phrase(phrase) {
+                encoded.push(line);
+            } else if !phrase.trim().is_empty() {
+                tracing::debug!(
+                    hotword = phrase.trim(),
+                    "sherpa-onnx: skipping unencodable hotword not representable in tokens.txt"
+                );
+            }
+        }
+        (!encoded.is_empty()).then(|| encoded.join("\n"))
+    }
+}
+
 pub struct SherpaOfflineRecognizer {
     api: SherpaOfflineApi,
     handle: *const SherpaOnnxOfflineRecognizer,
+    hotword_vocab: Option<HotwordVocab>,
 }
 
 unsafe impl Send for SherpaOfflineRecognizer {}
@@ -747,6 +894,15 @@ impl SherpaOfflineRecognizer {
         let decoding = CString::new("modified_beam_search").expect("valid cstr");
         let threads = recommended_cpu_threads();
 
+        let hotword_vocab = match HotwordVocab::from_tokens_file(tokens) {
+            Ok(v) if !v.tokens.is_empty() => Some(v),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(%err, "sherpa-onnx: failed to read Parakeet tokens.txt for hotword encoding");
+                None
+            }
+        };
+
         let mut cfg: SherpaOnnxOfflineRecognizerConfig = unsafe { std::mem::zeroed() };
         cfg.feat_config.sample_rate = 16_000;
         cfg.feat_config.feature_dim = 80;
@@ -772,7 +928,11 @@ impl SherpaOfflineRecognizer {
                 "SherpaOnnxCreateOfflineRecognizer returned NULL for Parakeet TDT v3".into(),
             ));
         }
-        Ok(Self { api, handle })
+        Ok(Self {
+            api,
+            handle,
+            hotword_vocab,
+        })
     }
 
     pub fn open_whisper_turbo(
@@ -819,7 +979,12 @@ impl SherpaOfflineRecognizer {
                 "SherpaOnnxCreateOfflineRecognizer returned NULL for Whisper Turbo".into(),
             ));
         }
-        Ok(Self { api, handle })
+        Ok(Self {
+            api,
+            handle,
+            // Whisper Turbo runs greedy_search; hotwords are unsupported in sherpa-onnx.
+            hotword_vocab: None,
+        })
     }
 
     pub fn decode_16khz(
@@ -827,12 +992,19 @@ impl SherpaOfflineRecognizer {
         samples_16k: &[f32],
         hotwords: &[String],
     ) -> Result<(String, Option<String>), VoiceError> {
-        let stream_ptr = if hotwords.is_empty() {
-            unsafe { (self.api.create_stream)(self.handle) }
+        let encoded_hotwords = if hotwords.is_empty() {
+            None
         } else {
-            let joined = hotwords.join("\n");
+            self.hotword_vocab
+                .as_ref()
+                .and_then(|v| v.encode_hotwords(hotwords))
+        };
+
+        let stream_ptr = if let Some(joined) = encoded_hotwords {
             let hw = CString::new(joined).map_err(|e| VoiceError::Inference(e.to_string()))?;
             unsafe { (self.api.create_stream_with_hotwords)(self.handle, hw.as_ptr()) }
+        } else {
+            unsafe { (self.api.create_stream)(self.handle) }
         };
         if stream_ptr.is_null() {
             return Err(VoiceError::Inference(
@@ -906,5 +1078,67 @@ mod tests {
 
         let fallback = resolve_runtime_library_in_exe_dir(Some(dir.path()), "missing.dll");
         assert_eq!(fallback, PathBuf::from("missing.dll"));
+    }
+
+    #[test]
+    fn bpe_hotword_vocab_encodes_custom_dictionary_words_and_skips_oov() {
+        let tokens_txt = concat!(
+            "<unk> 0\n",
+            "<blk> 1\n",
+            "\u{2581}A 10\n",
+            "\u{2581}Av 11\n",
+            "\u{2581}v 12\n",
+            "b 20\n",
+            "re 21\n",
+            "sch 22\n",
+            "an 23\n",
+            "con 24\n",
+            "nij 25\n",
+            "ders 26\n",
+            "er 32\n",
+            "\u{2581}Da 27\n",
+            "ifu 28\n",
+            "ku 29\n",
+            "\u{2581}S 30\n",
+            "SL 31\n",
+        );
+        let vocab = HotwordVocab::from_tokens_str(tokens_txt);
+        assert_eq!(
+            vocab.encode_phrase("Abresch").as_deref(),
+            Some("\u{2581}A b re sch")
+        );
+        assert_eq!(
+            vocab.encode_phrase("Avancon").as_deref(),
+            Some("\u{2581}Av an con")
+        );
+        assert_eq!(
+            vocab.encode_phrase("Snijders").as_deref(),
+            Some("\u{2581}S nij ders")
+        );
+        // Falls back cleanly to lowercase initial `▁v` when `▁V` is absent:
+        assert_eq!(
+            vocab.encode_phrase("Vaner").as_deref(),
+            Some("\u{2581}v an er")
+        );
+        // Multi-word phrase:
+        assert_eq!(
+            vocab.encode_phrase("Daifuku SSL").as_deref(),
+            Some("\u{2581}Da ifu ku \u{2581}S SL")
+        );
+
+        // One unencodable word ("Zyzzyva") is cleanly skipped without failing the rest.
+        let encoded = vocab
+            .encode_hotwords(&[
+                "Abresch".into(),
+                "Zyzzyva".into(),
+                "Avancon".into(),
+                "Snijders".into(),
+            ])
+            .expect("valid hotwords");
+        assert_eq!(
+            encoded,
+            "\u{2581}A b re sch\n\u{2581}Av an con\n\u{2581}S nij ders"
+        );
+        assert_eq!(vocab.encode_hotwords(&["Zyzzyva".into()]), None);
     }
 }

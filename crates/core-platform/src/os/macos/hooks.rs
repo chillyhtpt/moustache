@@ -354,8 +354,12 @@ fn worker_loop(
             drained = true;
             match msg {
                 MacWorkerMsg::Hook(raw) => match raw {
-                    RawHookMsg::TriggerDown { .. } => on_event(HookEvent::CapsLockDown),
-                    RawHookMsg::TriggerUp => on_event(HookEvent::CapsLockUp),
+                    RawHookMsg::TriggerDown { .. } => {
+                        on_event(HookEvent::CapsLockDown(std::time::Instant::now()))
+                    }
+                    RawHookMsg::TriggerUp => {
+                        on_event(HookEvent::CapsLockUp(std::time::Instant::now()))
+                    }
                     RawHookMsg::EscapePressed => on_event(HookEvent::EscapePressed),
                     RawHookMsg::SessionResumed => on_event(HookEvent::SessionResumed),
                 },

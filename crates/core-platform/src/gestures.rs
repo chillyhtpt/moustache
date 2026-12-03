@@ -2,8 +2,8 @@
 //!
 //! Zero arbitrary RMS silence cutoffs:
 //! - Hold (>250 ms) => Push-to-Talk, finalizes on release.
-//! - Quick Double-Tap (second press within 300 ms) => toggles Hands-Free Lock,
-//!   ending only on explicit tap, HUD stop click, or Smart-Turn completion.
+//! - Quick Double-Tap (second press within 420 ms) => toggles Hands-Free Lock,
+//!   ending only on explicit tap or HUD stop click.
 //! - Single accidental short tap (<250 ms) => silently cancels pending capture
 //!   on timeout (never locks hands-free), optionally forwarding native Caps Lock.
 
@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 pub const DEFAULT_HOLD_THRESHOLD_MS: u32 = 250;
-pub const DEFAULT_DOUBLE_TAP_WINDOW_MS: u32 = 300;
+pub const DEFAULT_DOUBLE_TAP_WINDOW_MS: u32 = 420;
 
 /// Controls what happens when the user performs a single brief (<250 ms)
-/// Caps Lock tap and does not follow it with a second tap within 300 ms.
+/// Caps Lock tap and does not follow it with a second tap within the double-tap window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum SingleTapPolicy {
@@ -56,6 +56,8 @@ pub enum CapsLockInput {
     HudCancelClicked,
     SemanticTurnCompleted,
     ProcessingCompleted,
+    /// OS session lock/resume reset so physical key-down tracking cannot get stuck.
+    SessionResumed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +72,7 @@ pub enum CapsLockCommand {
     StartCapture(RecordingKind),
     /// Promote an active pending capture into Hands-Free Lock.
     EnterHandsFreeLock,
-    /// Arm the 300 ms timer to detect a double-tap vs single short tap.
+    /// Arm the double-tap timeout timer.
     ArmDoubleTapTimer { token: u64, after: Duration },
     /// Finish capture and run transcription + paste pipeline.
     FinishCapture,
@@ -87,12 +89,13 @@ pub enum CapsLockPhase {
     Processing,
 }
 
-/// Deterministic, clock-free Caps Lock gesture state machine.
+/// Deterministic, clock-free Caps Lock gesture state machine with OS key-repeat immunity.
 #[derive(Debug)]
 pub struct CapsLockStateMachine {
     phase: CapsLockPhase,
     config: GestureConfig,
     next_token: u64,
+    is_key_down: bool,
 }
 
 impl Default for CapsLockStateMachine {
@@ -107,6 +110,7 @@ impl CapsLockStateMachine {
             phase: CapsLockPhase::Idle,
             config,
             next_token: 0,
+            is_key_down: false,
         }
     }
 
@@ -122,6 +126,19 @@ impl CapsLockStateMachine {
         use CapsLockCommand as Cmd;
         use CapsLockInput as In;
         use CapsLockPhase as Ph;
+
+        // Ignore OS auto-repeat KeyDown events while the trigger key is already physically down.
+        if matches!(input, In::KeyDown) {
+            if self.is_key_down {
+                return Vec::new();
+            }
+            self.is_key_down = true;
+        } else if matches!(input, In::KeyUp) {
+            if !self.is_key_down {
+                return Vec::new();
+            }
+            self.is_key_down = false;
+        }
 
         match (self.phase, input) {
             (Ph::Idle, In::KeyDown) => {
@@ -174,9 +191,23 @@ impl CapsLockStateMachine {
                 In::HudCancelClicked,
             ) => {
                 self.phase = Ph::Idle;
+                self.is_key_down = false;
                 vec![Cmd::CancelCapture {
                     pass_through_caps_lock: false,
                 }]
+            }
+
+            (Ph::Holding { .. } | Ph::AwaitingSecondTap { .. }, In::SessionResumed) => {
+                self.phase = Ph::Idle;
+                self.is_key_down = false;
+                vec![Cmd::CancelCapture {
+                    pass_through_caps_lock: false,
+                }]
+            }
+
+            (_, In::SessionResumed) => {
+                self.is_key_down = false;
+                Vec::new()
             }
 
             (Ph::Processing, In::ProcessingCompleted) => {
@@ -202,13 +233,13 @@ mod tests {
     }
 
     #[test]
-    fn hold_over_250ms_runs_push_to_talk_and_finishes_on_release() {
+    fn hold_600ms_runs_push_to_talk_and_finishes_on_release() {
         let (mut sm, t0) = machine(SingleTapPolicy::Ignore);
         assert_eq!(
             sm.handle(CapsLockInput::KeyDown, t0),
             vec![CapsLockCommand::StartCapture(RecordingKind::PushToTalk)]
         );
-        let t1 = t0 + Duration::from_millis(260);
+        let t1 = t0 + Duration::from_millis(600);
         assert_eq!(
             sm.handle(CapsLockInput::KeyUp, t1),
             vec![CapsLockCommand::FinishCapture]
@@ -230,11 +261,14 @@ mod tests {
         let CapsLockCommand::ArmDoubleTapTimer { token, after } = cmds[0] else {
             unreachable!("expected ArmDoubleTapTimer, got {cmds:?}");
         };
-        assert_eq!(after, Duration::from_millis(300));
+        assert_eq!(
+            after,
+            Duration::from_millis(u64::from(DEFAULT_DOUBLE_TAP_WINDOW_MS))
+        );
         assert_eq!(
             sm.handle(
                 CapsLockInput::DoubleTapTimeout(token),
-                t0 + Duration::from_millis(385)
+                t0 + Duration::from_millis(520)
             ),
             vec![CapsLockCommand::CancelCapture {
                 pass_through_caps_lock: false
@@ -255,7 +289,7 @@ mod tests {
         assert_eq!(
             sm.handle(
                 CapsLockInput::DoubleTapTimeout(token),
-                t0 + Duration::from_millis(400)
+                t0 + Duration::from_millis(520)
             ),
             vec![CapsLockCommand::CancelCapture {
                 pass_through_caps_lock: true
@@ -264,31 +298,96 @@ mod tests {
     }
 
     #[test]
-    fn quick_double_tap_locks_hands_free_and_stops_on_tap_hud_or_smart_turn() {
-        for stop_event in [
-            CapsLockInput::KeyDown,
-            CapsLockInput::HudStopClicked,
-            CapsLockInput::SemanticTurnCompleted,
-        ] {
-            let (mut sm, t0) = machine(SingleTapPolicy::Ignore);
-            sm.handle(CapsLockInput::KeyDown, t0);
-            sm.handle(CapsLockInput::KeyUp, t0 + Duration::from_millis(70));
-            assert_eq!(
-                sm.handle(CapsLockInput::KeyDown, t0 + Duration::from_millis(180)),
-                vec![CapsLockCommand::EnterHandsFreeLock]
-            );
-            assert_eq!(sm.phase(), CapsLockPhase::HandsFreeLocked);
-            // Ignore KeyUp from the second tap while locked.
+    fn fast_and_medium_double_taps_lock_hands_free_reliably() {
+        // Fast double-tap (120 ms gap) and medium double-tap (350 ms gap).
+        for gap_ms in [120u64, 350u64] {
+            for stop_event in [
+                CapsLockInput::KeyDown,
+                CapsLockInput::HudStopClicked,
+                CapsLockInput::SemanticTurnCompleted,
+            ] {
+                let (mut sm, t0) = machine(SingleTapPolicy::Ignore);
+                assert_eq!(
+                    sm.handle(CapsLockInput::KeyDown, t0),
+                    vec![CapsLockCommand::StartCapture(RecordingKind::PushToTalk)]
+                );
+                let up1 = t0 + Duration::from_millis(70);
+                let cmds = sm.handle(CapsLockInput::KeyUp, up1);
+                assert!(matches!(
+                    cmds.as_slice(),
+                    [CapsLockCommand::ArmDoubleTapTimer { .. }]
+                ));
+
+                let down2 = up1 + Duration::from_millis(gap_ms);
+                assert_eq!(
+                    sm.handle(CapsLockInput::KeyDown, down2),
+                    vec![CapsLockCommand::EnterHandsFreeLock],
+                    "gap_ms={gap_ms} must lock hands-free"
+                );
+                assert_eq!(sm.phase(), CapsLockPhase::HandsFreeLocked);
+
+                // Ignore KeyUp from the second tap while locked.
+                assert!(
+                    sm.handle(CapsLockInput::KeyUp, down2 + Duration::from_millis(50))
+                        .is_empty()
+                );
+                assert_eq!(
+                    sm.handle(stop_event, down2 + Duration::from_secs(4)),
+                    vec![CapsLockCommand::FinishCapture]
+                );
+                assert_eq!(sm.phase(), CapsLockPhase::Processing);
+            }
+        }
+    }
+
+    #[test]
+    fn os_key_repeat_floods_never_corrupt_hold_or_double_tap_lock() {
+        let (mut sm, t0) = machine(SingleTapPolicy::Ignore);
+        assert_eq!(
+            sm.handle(CapsLockInput::KeyDown, t0),
+            vec![CapsLockCommand::StartCapture(RecordingKind::PushToTalk)]
+        );
+        // Simulate 20 OS auto-repeat KeyDown events over 150 ms while first tap is down.
+        for i in 1..=20 {
             assert!(
-                sm.handle(CapsLockInput::KeyUp, t0 + Duration::from_millis(220))
+                sm.handle(CapsLockInput::KeyDown, t0 + Duration::from_millis(i * 7))
                     .is_empty()
             );
-            assert_eq!(
-                sm.handle(stop_event, t0 + Duration::from_secs(4)),
-                vec![CapsLockCommand::FinishCapture]
-            );
-            assert_eq!(sm.phase(), CapsLockPhase::Processing);
         }
+        // Release at 160 ms (< 250 ms hold threshold): must still enter AwaitingSecondTap!
+        let up1 = t0 + Duration::from_millis(160);
+        let cmds = sm.handle(CapsLockInput::KeyUp, up1);
+        assert!(matches!(
+            cmds.as_slice(),
+            [CapsLockCommand::ArmDoubleTapTimer { .. }]
+        ));
+
+        // Second tap at +200 ms, followed by OS auto-repeats while second tap is held.
+        let down2 = up1 + Duration::from_millis(200);
+        assert_eq!(
+            sm.handle(CapsLockInput::KeyDown, down2),
+            vec![CapsLockCommand::EnterHandsFreeLock]
+        );
+        for i in 1..=10 {
+            assert!(
+                sm.handle(
+                    CapsLockInput::KeyDown,
+                    down2 + Duration::from_millis(i * 10)
+                )
+                .is_empty(),
+                "repeat KeyDown while second tap is held must NOT prematurely stop HandsFreeLocked"
+            );
+        }
+        assert_eq!(sm.phase(), CapsLockPhase::HandsFreeLocked);
+        assert!(
+            sm.handle(CapsLockInput::KeyUp, down2 + Duration::from_millis(120))
+                .is_empty()
+        );
+        // Physical 3rd press stops cleanly.
+        assert_eq!(
+            sm.handle(CapsLockInput::KeyDown, down2 + Duration::from_secs(2)),
+            vec![CapsLockCommand::FinishCapture]
+        );
     }
 
     #[test]
@@ -299,7 +398,6 @@ mod tests {
             vec![CapsLockCommand::StartCapture(RecordingKind::HandsFree)]
         );
         assert_eq!(sm.phase(), CapsLockPhase::HandsFreeLocked);
-        // A start click while busy does nothing.
         assert!(sm.handle(CapsLockInput::HudStartClicked, t0).is_empty());
         assert_eq!(
             sm.handle(CapsLockInput::HudStopClicked, t0 + Duration::from_secs(2)),

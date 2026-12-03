@@ -517,7 +517,7 @@ export type HudPosition = {
 	anchor: number | null,
 };
 
-export type HudState = { kind: "idle" } | { kind: "recording"; hands_free: boolean } | { kind: "processing" } | { kind: "notice"; message: string; is_error: boolean };
+export type HudState = { kind: "idle" } | { kind: "recording"; hands_free: boolean } | { kind: "processing" } | { kind: "finished"; label: string } | { kind: "notice"; message: string; is_error: boolean };
 
 export type HudStateChangedEvent = HudState;
 
@@ -840,7 +840,7 @@ export type SettingsUpdatedEvent_Serialize = AppSettings_Serialize;
 
 /**
  *  Controls what happens when the user performs a single brief (<250 ms)
- *  Caps Lock tap and does not follow it with a second tap within 300 ms.
+ *  Caps Lock tap and does not follow it with a second tap within the double-tap window.
  */
 export type SingleTapPolicy = 
 /**  Cancel pending capture quietly and ignore the accidental tap. */

@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "core-meetings"
-version = "2.4.3"
+version = "2.4.4"
 dependencies = [
  "async-trait",
  "core-audio",
@@ -2788,7 +2788,7 @@ dependencies = [
 
 [[package]]
 name = "moustache-cli"
-version = "2.4.3"
+version = "2.4.4"
 dependencies = [
  "clap",
  "core-audio",
