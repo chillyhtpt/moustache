@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AppSettings_Serialize,
@@ -119,9 +119,13 @@ function installTauriMock(handler: InvokeHandler) {
 
 describe("MeetingsPage & ErrorBoundary", () => {
   const loggedFrontendErrors: Array<Record<string, unknown>> = [];
+  let activeMeeting: unknown = null;
 
   beforeEach(() => {
     loggedFrontendErrors.length = 0;
+    activeMeeting = null;
+    // jsdom does not implement scrolling; the live transcript scrolls to its end.
+    Element.prototype.scrollIntoView = vi.fn();
     installTauriMock((cmd, args) => {
       switch (cmd) {
         case "list_models":
@@ -133,7 +137,7 @@ describe("MeetingsPage & ErrorBoundary", () => {
         case "get_hud_state":
           return { kind: "idle" };
         case "get_active_meeting":
-          return null;
+          return activeMeeting;
         case "meeting_pack_installed":
           return true;
         case "list_speaker_profiles":
@@ -207,6 +211,66 @@ describe("MeetingsPage & ErrorBoundary", () => {
     fireEvent.click(rows[1]);
     await screen.findByText(/Discussed quarterly roadmap and rollout steps/i);
     expect(screen.getByRole("button", { name: /Write again/i })).toBeTruthy();
+  });
+
+  it("lets you browse previous meetings while recording, with the recording banner", async () => {
+    activeMeeting = {
+      id: 42,
+      mode: "online_call",
+      startedAt: Math.floor(Date.now() / 1000),
+      sourceApp: "Microsoft Teams",
+      title: "Live call",
+    };
+    render(
+      <AppProvider initial={BASE_SETTINGS}>
+        <MeetingsPage onOpenSettings={() => {}} onImport={() => {}} />
+      </AppProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "All meetings" }));
+    const banner = await screen.findByRole("status");
+    expect(within(banner).getByText("Recording in progress")).toBeTruthy();
+    expect(within(banner).getByRole("button", { name: "Stop" })).toBeTruthy();
+
+    const rows = await screen.findAllByRole("button", { name: /Microsoft Teams call/i });
+    expect(rows.length).toBe(2);
+    fireEvent.click(rows[1]);
+    await screen.findByText(/Discussed quarterly roadmap and rollout steps/i);
+    expect(screen.getByText("Recording in progress")).toBeTruthy();
+  });
+
+  it("collapses empty manual notes behind + Add notes and keeps them open when notes exist", async () => {
+    const { unmount } = render(
+      <AppProvider initial={BASE_SETTINGS}>
+        <MeetingDetail
+          id={8}
+          telemetry={null}
+          onDismissTelemetry={() => {}}
+          onOpenSettings={() => {}}
+          onBack={() => {}}
+        />
+      </AppProvider>,
+    );
+    await screen.findByDisplayValue("Microsoft Teams call");
+    expect(screen.queryByLabelText("My notes")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "+ Add notes" }));
+    expect(screen.getByLabelText("My notes")).toBeTruthy();
+    unmount();
+
+    render(
+      <AppProvider initial={BASE_SETTINGS}>
+        <MeetingDetail
+          id={9}
+          telemetry={null}
+          onDismissTelemetry={() => {}}
+          onOpenSettings={() => {}}
+          onBack={() => {}}
+        />
+      </AppProvider>,
+    );
+    await screen.findByText(/Discussed quarterly roadmap and rollout steps/i);
+    expect(screen.queryByRole("button", { name: "+ Add notes" })).toBeNull();
+    expect(screen.getByLabelText("My notes")).toBeTruthy();
   });
 
   it("ErrorBoundary catches render errors, forwards to log_frontend_error, and recovers on Reload View", async () => {

@@ -929,6 +929,20 @@ details.advanced .advanced-body {
   max-height: 62vh;
   overflow-y: auto;
 }
+/* Meeting detail: the transcript is the primary content and takes the page height. */
+.transcript.transcript-primary {
+  max-height: none;
+  height: max(360px, calc(100vh - 230px));
+  width: 100%;
+}
+.recording-banner {
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+.notes-toggle {
+  justify-self: start;
+}
 .transcript .line {
   display: grid;
   grid-template-columns: auto 1fr;

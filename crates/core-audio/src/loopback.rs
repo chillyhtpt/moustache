@@ -3,12 +3,11 @@
 //! - [`AecProcessor`]: per-10 ms echo canceller interface. The `phase3-meetings`
 //!   feature provides the `sonora` (pure-Rust WebRTC AEC3) implementation in
 //!   [`crate::aec`].
-//! - Windows 10 2004+ (feature `phase3-meetings`): WASAPI *process loopback*
-//!   with `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`, so the stream
-//!   carries all system playback except Moustache's own process tree. It runs on
-//!   its own COM (MTA) thread, is opened only by
-//!   [`crate::meeting::start_meeting_capture`] and is closed when the meeting
-//!   capture handle stops.
+//! - Windows (feature `phase3-meetings`): WASAPI *endpoint loopback* on the
+//!   default render device (communications role, console role as fallback). It
+//!   carries all playback on that device, including New Teams. It runs on its own
+//!   COM (MTA) thread, is opened only by [`crate::meeting::start_meeting_capture`]
+//!   and is closed when the meeting capture handle stops.
 //! - Other platforms: loopback capture is not available. Opening it returns
 //!   [`AudioError::StreamOpen`].
 
@@ -37,47 +36,6 @@ pub(crate) fn decode_pcm16_bytes_to_f32(bytes: &[u8], out: &mut Vec<f32>) {
     out.reserve(aligned_len / 2);
     for pair in bytes[..aligned_len].as_chunks::<2>().0 {
         out.push(f32::from(i16::from_le_bytes(*pair)) / 32_768.0);
-    }
-}
-
-/// Helper deciding whether process-exclude loopback should fall back to default render loopback.
-#[cfg(any(windows, test))]
-pub(crate) fn fallback_on_process_loopback_error<T, F>(
-    primary: Result<T, AudioError>,
-    fallback: F,
-) -> Result<(T, bool), AudioError>
-where
-    F: FnOnce() -> Result<T, AudioError>,
-{
-    match primary {
-        Ok(client) => Ok((client, false)),
-        Err(primary_err) => {
-            tracing::warn!(
-                error = %primary_err,
-                "process-exclude loopback unavailable; falling back to default render endpoint loopback"
-            );
-            fallback().map(|c| (c, true))
-        }
-    }
-}
-
-/// Active Windows loopback capture strategy.
-#[cfg(any(windows, test))]
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoopbackCaptureMode {
-    ProcessLoopback,
-    EndpointLoopback,
-}
-
-#[cfg(any(windows, test))]
-#[allow(dead_code)]
-impl LoopbackCaptureMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::ProcessLoopback => "process_loopback",
-            Self::EndpointLoopback => "endpoint_loopback",
-        }
     }
 }
 
@@ -151,59 +109,116 @@ impl LoopbackTelemetry {
             linear_to_dbfs(rms)
         }
     }
-
-    pub(crate) fn is_digital_silence(&self) -> bool {
-        self.peak_abs <= 1e-6
-            || (self.total_packets > 0 && self.silent_packets == self.total_packets)
-    }
 }
 
-/// Triggers automatic fallback from `process_loopback` to `endpoint_loopback` if
-/// the first 6-8 seconds of an active call yield 100% digital silence.
+/// Block length used by [`SilenceWatchdog`] (100 ms).
+#[cfg(any(windows, test))]
+const WATCHDOG_BLOCK_MS: usize = 100;
+/// A block is quiet when its RMS is below this level (dBFS). 1-LSB dither is about -90 dBFS.
+#[cfg(any(windows, test))]
+pub(crate) const QUIET_RMS_DBFS: f32 = -65.0;
+/// A block is also quiet when its peak is below this level (dBFS).
+#[cfg(any(windows, test))]
+pub(crate) const QUIET_PEAK_DBFS: f32 = -55.0;
+/// Minimum non-quiet time inside a full window. Shorter bursts (chimes) do not count as activity.
+#[cfg(any(windows, test))]
+const MIN_ACTIVE_BLOCKS: usize = 10;
+
+/// Detects a render endpoint that carries no real call audio.
+///
+/// Audio is split into 100 ms blocks. A block is *active* when it is not quiet
+/// (see [`QUIET_RMS_DBFS`] and [`QUIET_PEAK_DBFS`]). A window of `window` length is
+/// *silent* when it holds fewer than one second of active blocks. Isolated chimes
+/// therefore do not reset the verdict, and real speech does.
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone)]
 pub(crate) struct SilenceWatchdog {
-    window: std::time::Duration,
-    triggered: bool,
+    block_samples: usize,
+    window_blocks: usize,
+    blocks: std::collections::VecDeque<bool>,
+    active_blocks: usize,
+    acc_sum_sq: f64,
+    acc_peak: f32,
+    acc_len: usize,
 }
 
 #[cfg(any(windows, test))]
 impl SilenceWatchdog {
-    pub(crate) fn new(window: std::time::Duration) -> Self {
+    /// `sample_rate` and `channels` describe the interleaved samples passed to [`Self::push`].
+    pub(crate) fn new(sample_rate: u32, channels: u16, window: std::time::Duration) -> Self {
+        let block_samples =
+            (sample_rate as usize * usize::from(channels) * WATCHDOG_BLOCK_MS / 1000).max(1);
+        let window_blocks = (window.as_millis() as usize / WATCHDOG_BLOCK_MS).max(1);
         Self {
-            window,
-            triggered: false,
+            block_samples,
+            window_blocks,
+            blocks: std::collections::VecDeque::with_capacity(window_blocks + 1),
+            active_blocks: 0,
+            acc_sum_sq: 0.0,
+            acc_peak: 0.0,
+            acc_len: 0,
         }
     }
 
-    pub(crate) fn should_fallback(
-        &mut self,
-        mode: LoopbackCaptureMode,
-        elapsed: std::time::Duration,
-        telemetry: &LoopbackTelemetry,
-    ) -> bool {
-        if self.triggered || mode != LoopbackCaptureMode::ProcessLoopback {
+    /// Feeds interleaved samples. Returns `true` once per full window in which the
+    /// endpoint was silent. The window restarts after every `true` result.
+    pub(crate) fn push(&mut self, samples: &[f32]) -> bool {
+        let mut silent = false;
+        for &s in samples {
+            self.acc_sum_sq += f64::from(s) * f64::from(s);
+            self.acc_peak = self.acc_peak.max(s.abs());
+            self.acc_len += 1;
+            if self.acc_len == self.block_samples {
+                silent |= self.finish_block();
+            }
+        }
+        silent
+    }
+
+    /// Forgets all history, for example after the endpoint was rebound.
+    pub(crate) fn reset(&mut self) {
+        self.blocks.clear();
+        self.active_blocks = 0;
+        self.acc_sum_sq = 0.0;
+        self.acc_peak = 0.0;
+        self.acc_len = 0;
+    }
+
+    fn finish_block(&mut self) -> bool {
+        let rms = (self.acc_sum_sq / self.acc_len as f64).sqrt() as f32;
+        let quiet =
+            linear_to_dbfs(rms) < QUIET_RMS_DBFS || linear_to_dbfs(self.acc_peak) < QUIET_PEAK_DBFS;
+        self.acc_sum_sq = 0.0;
+        self.acc_peak = 0.0;
+        self.acc_len = 0;
+
+        let active = !quiet;
+        self.blocks.push_back(active);
+        if active {
+            self.active_blocks += 1;
+        }
+        if self.blocks.len() < self.window_blocks {
             return false;
         }
-        if elapsed >= self.window && telemetry.is_digital_silence() {
-            self.triggered = true;
-            return true;
-        }
-        false
+        let silent = self.active_blocks < MIN_ACTIVE_BLOCKS;
+        // Restart the window so a verdict is given at most once per window.
+        self.blocks.clear();
+        self.active_blocks = 0;
+        silent
     }
 }
 
 // Used by the Windows and macOS loopback threads; platform-independent so it is unit tested everywhere.
-#[cfg(all(feature = "phase3-meetings", any(windows, target_os = "macos")))]
+#[cfg(feature = "phase3-meetings")]
 pub(crate) use clock::SilenceClock;
 
-#[cfg(all(feature = "phase3-meetings", any(windows, target_os = "macos", test)))]
+#[cfg(feature = "phase3-meetings")]
 mod clock {
     use std::time::Duration;
 
     /// Keeps a capture stream at wall-clock time when the OS delivers no packets.
     ///
-    /// WASAPI process loopback can stop delivering packets while nothing plays.
+    /// WASAPI loopback can stop delivering packets while nothing plays.
     /// The capture thread records every delivered frame and asks this clock how many
     /// zero frames it must insert so the stream does not fall behind real time by
     /// more than `slack`. Frames delivered late after a zero fill make the stream
@@ -247,7 +262,6 @@ mod clock {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::AudioError;
 
         #[test]
         fn fills_zero_frames_only_beyond_slack() {
@@ -270,7 +284,7 @@ mod clock {
         }
 
         #[test]
-        fn decodes_unaligned_pcm16_bytes_and_handles_fallback_cleanly() {
+        fn decodes_unaligned_pcm16_bytes_without_ub() {
             // Unaligned offset (starts at index 1 in buffer) safely decodes without UB.
             let raw = [0x99u8, 0x00, 0x40, 0xff, 0x7f, 0x01];
             let mut out = Vec::new();
@@ -278,14 +292,6 @@ mod clock {
             assert_eq!(out.len(), 2);
             assert!((out[0] - (16384.0 / 32768.0)).abs() < 1e-4);
             assert!((out[1] - (32767.0 / 32768.0)).abs() < 1e-4);
-
-            let (val, used_fallback) = super::super::fallback_on_process_loopback_error(
-                Err(AudioError::StreamOpen("E_NOTIMPL".into())),
-                || Ok(42usize),
-            )
-            .expect("fallback succeeds");
-            assert_eq!(val, 42);
-            assert!(used_fallback);
         }
 
         #[test]
@@ -303,44 +309,78 @@ mod clock {
             assert_eq!(stats.total_packets, 2);
             assert_eq!(stats.silent_packets, 1);
             assert!((stats.silent_percent() - 50.0).abs() < 1e-3);
-            assert!(!stats.is_digital_silence());
             assert!(stats.peak_dbfs() > -10.0);
             assert!(stats.rms_dbfs() > -20.0);
         }
+    }
+}
 
-        #[test]
-        fn silence_watchdog_triggers_fallback_only_on_sustained_process_silence() {
-            use super::super::{LoopbackCaptureMode, LoopbackTelemetry, SilenceWatchdog};
-            let mut wd = SilenceWatchdog::new(Duration::from_secs(7));
-            let mut silent = LoopbackTelemetry::default();
-            silent.record_packet(true, &[]);
-            assert!(!wd.should_fallback(
-                LoopbackCaptureMode::ProcessLoopback,
-                Duration::from_secs(5),
-                &silent
-            ));
-            assert!(wd.should_fallback(
-                LoopbackCaptureMode::ProcessLoopback,
-                Duration::from_secs(7),
-                &silent
-            ));
-            // Fires only once.
-            assert!(!wd.should_fallback(
-                LoopbackCaptureMode::ProcessLoopback,
-                Duration::from_secs(10),
-                &silent
-            ));
+#[cfg(test)]
+mod watchdog_tests {
+    use std::time::Duration;
 
-            // Non-silent audio never triggers fallback.
-            let mut active = LoopbackTelemetry::default();
-            active.record_packet(false, &[0.05, -0.05]);
-            let mut wd2 = SilenceWatchdog::new(Duration::from_secs(7));
-            assert!(!wd2.should_fallback(
-                LoopbackCaptureMode::ProcessLoopback,
-                Duration::from_secs(8),
-                &active
-            ));
+    use super::SilenceWatchdog;
+
+    const RATE: u32 = 48_000;
+
+    /// Interleaved stereo at `secs` seconds of a sine with the given peak amplitude.
+    fn sine_stereo(secs: f32, amp: f32) -> Vec<f32> {
+        let frames = (RATE as f32 * secs) as usize;
+        (0..frames)
+            .flat_map(|i| {
+                let v = amp * (std::f32::consts::TAU * 440.0 * i as f32 / RATE as f32).sin();
+                [v, v]
+            })
+            .collect()
+    }
+
+    /// Feeds `samples` and returns how many times the watchdog reported silence.
+    fn feed(wd: &mut SilenceWatchdog, samples: &[f32]) -> usize {
+        samples.chunks(960).filter(|c| wd.push(c)).count()
+    }
+
+    #[test]
+    fn one_lsb_dither_is_silence() {
+        // 1 LSB of 16-bit audio is about -90.3 dBFS.
+        let lsb = 1.0 / 32_768.0;
+        let dither: Vec<f32> = (0..RATE as usize * 2 * 25)
+            .map(|i| if i % 3 == 0 { lsb } else { -lsb })
+            .collect();
+        let mut wd = SilenceWatchdog::new(RATE, 2, Duration::from_secs(10));
+        assert_eq!(feed(&mut wd, &dither), 2, "two full 10 s windows of dither");
+    }
+
+    #[test]
+    fn isolated_sub_second_chimes_are_silence() {
+        // A 0.4 s chime at -9.8 dBFS every 5 s on top of nothing.
+        let chime = sine_stereo(0.4, 0.32);
+        let mut audio = Vec::new();
+        for _ in 0..5 {
+            audio.extend(&chime);
+            audio.extend(vec![0.0; RATE as usize * 2 * 5 - chime.len()]);
         }
+        let mut wd = SilenceWatchdog::new(RATE, 2, Duration::from_secs(10));
+        assert!(
+            feed(&mut wd, &audio) >= 1,
+            "chimes must not count as activity"
+        );
+    }
+
+    #[test]
+    fn real_speech_is_not_silence() {
+        let speech = sine_stereo(25.0, 0.1);
+        let mut wd = SilenceWatchdog::new(RATE, 2, Duration::from_secs(10));
+        assert_eq!(feed(&mut wd, &speech), 0);
+    }
+
+    #[test]
+    fn reset_restarts_the_window() {
+        let silent = vec![0.0f32; RATE as usize * 2 * 8];
+        let mut wd = SilenceWatchdog::new(RATE, 2, Duration::from_secs(10));
+        assert_eq!(feed(&mut wd, &silent), 0);
+        // Without the reset, 16 s of silence would give one verdict at 10 s.
+        wd.reset();
+        assert_eq!(feed(&mut wd, &silent), 0, "window starts over after reset");
     }
 }
 
@@ -353,13 +393,15 @@ mod platform {
     use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::thread::JoinHandle;
 
+    use crate::device_events::DeviceChangeSignal;
     use crate::{AudioError, RingProducer};
 
-    /// Process loopback capture exists on Windows 10 2004+ and macOS 14.2+.
+    /// System-audio loopback exists on Windows and macOS 14.2+.
     pub(crate) fn spawn_process_loopback(
         _prod: RingProducer,
         _stop: Arc<AtomicBool>,
         _remote_segments: Arc<AtomicU64>,
+        _signal: Arc<DeviceChangeSignal>,
     ) -> Result<JoinHandle<()>, AudioError> {
         Err(AudioError::StreamOpen(
             "system audio capture needs Windows 10 2004+ or macOS 14.2+".into(),

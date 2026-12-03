@@ -14,6 +14,7 @@ pub mod speaker;
 pub mod stt;
 pub mod vad;
 pub mod vbx;
+pub mod window_plan;
 
 pub use chunked::{
     AudioGainStats, AudioWindow, CHUNK_THRESHOLD_SAMPLES, ChunkTranscodeProgress,
@@ -54,6 +55,10 @@ pub use stt::{
 };
 pub use vad::{SileroVadSession, VadDecision, VadDetector};
 pub use vbx::{VbxParams, vbx_refine};
+pub use window_plan::{
+    FrameFeature, PLAN_FRAME_SAMPLES, PlannedWindow, feature_of, frame_features,
+    plan_decode_windows,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]

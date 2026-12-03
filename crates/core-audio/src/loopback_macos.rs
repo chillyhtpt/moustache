@@ -204,6 +204,7 @@ pub(crate) fn spawn_process_loopback(
     prod: RingProducer,
     stop: Arc<AtomicBool>,
     _remote_segments: Arc<AtomicU64>,
+    _signal: Arc<crate::device_events::DeviceChangeSignal>,
 ) -> Result<JoinHandle<()>, AudioError> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), AudioError>>();
     let handle = std::thread::Builder::new()

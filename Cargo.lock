@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "core-audio"
-version = "2.4.6"
+version = "2.4.7"
 dependencies = [
  "chrono",
  "core-platform",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "core-context"
-version = "2.4.6"
+version = "2.4.7"
 dependencies = [
  "chrono",
  "core-platform",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "core-meetings"
-version = "2.4.6"
+version = "2.4.7"
 dependencies = [
  "async-trait",
  "core-audio",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "core-platform"
-version = "2.4.6"
+version = "2.4.7"
 dependencies = [
  "block2",
  "chrono",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "core-voice"
-version = "2.4.6"
+version = "2.4.7"
 dependencies = [
  "async-trait",
  "core-platform",
@@ -2747,7 +2747,7 @@ dependencies = [
 
 [[package]]
 name = "moustache-cli"
-version = "2.4.6"
+version = "2.4.7"
 dependencies = [
  "clap",
  "core-audio",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "moustache-desktop"
-version = "2.4.6"
+version = "2.4.7"
 dependencies = [
  "chrono",
  "core-audio",
