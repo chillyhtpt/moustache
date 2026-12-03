@@ -73,16 +73,18 @@ pub fn register_device_events(signal: Arc<DeviceChangeSignal>) -> Option<DeviceE
 #[cfg(windows)]
 mod windows_impl {
     use std::sync::Arc;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread::JoinHandle;
 
-    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Foundation::{E_FAIL, PROPERTYKEY};
     use windows::Win32::Media::Audio::{
         DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
         IMMNotificationClient_Impl, MMDeviceEnumerator, eRender,
     };
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
-    use windows::core::{PCWSTR, implement};
+    use windows::core::{HRESULT, PCWSTR, implement};
 
     use super::DeviceChangeSignal;
 
@@ -131,36 +133,94 @@ mod windows_impl {
         }
     }
 
-    /// Unregisters the notification client on drop.
+    /// Owns the thread that holds the COM notification objects. The COM objects
+    /// are not `Send`, so they never leave that thread. This struct holds only
+    /// `Send + Sync` parts.
     pub(super) struct Registration {
-        enumerator: IMMDeviceEnumerator,
-        client: IMMNotificationClient,
+        stop: Option<Sender<()>>,
+        thread: Option<JoinHandle<()>>,
     }
 
     impl Registration {
         pub(super) fn new(signal: Arc<DeviceChangeSignal>) -> windows::core::Result<Self> {
-            // Initialize COM on this thread. An existing STA or MTA setting is kept
-            // (`RPC_E_CHANGED_MODE`), and the free-threaded enumerator works in both.
-            // SAFETY: balanced by the process lifetime; COM is never uninitialized here.
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            // SAFETY: COM is initialized on this thread (see above).
-            let enumerator: IMMDeviceEnumerator =
-                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-            let client: IMMNotificationClient = NotificationSink { signal }.into();
-            // SAFETY: `client` stays alive until `Drop` unregisters it.
-            unsafe { enumerator.RegisterEndpointNotificationCallback(&client)? };
-            Ok(Self { enumerator, client })
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            // The HRESULT code is sent back, not `Error`, which is not `Send`.
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<(), i32>>();
+            let thread = std::thread::Builder::new()
+                .name("audio-device-events".into())
+                .spawn(move || run_registration(signal, ready_tx, stop_rx))
+                .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
+            match ready_rx.recv() {
+                Ok(Ok(())) => Ok(Self {
+                    stop: Some(stop_tx),
+                    thread: Some(thread),
+                }),
+                Ok(Err(code)) => {
+                    let _ = thread.join();
+                    Err(windows::core::Error::from_hresult(HRESULT(code)))
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    Err(windows::core::Error::from_hresult(E_FAIL))
+                }
+            }
         }
     }
 
     impl Drop for Registration {
         fn drop(&mut self) {
-            // SAFETY: paired with the successful registration in `new`.
-            let _ = unsafe {
-                self.enumerator
-                    .UnregisterEndpointNotificationCallback(&self.client)
-            };
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
         }
+    }
+
+    /// Body of the `audio-device-events` thread. Creates and registers the COM
+    /// objects, reports the result, then waits until the stop signal arrives.
+    fn run_registration(
+        signal: Arc<DeviceChangeSignal>,
+        ready: Sender<Result<(), i32>>,
+        stop: Receiver<()>,
+    ) {
+        // Initialize COM on this thread. An existing STA or MTA setting is kept
+        // (`RPC_E_CHANGED_MODE`), and the free-threaded enumerator works in both.
+        // SAFETY: balanced by `CoUninitialize` below, only when this call succeeded.
+        let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        match setup(signal) {
+            Ok((enumerator, client)) => {
+                let _ = ready.send(Ok(()));
+                // Returns when `Registration` sends the stop signal or drops the sender.
+                let _ = stop.recv();
+                // SAFETY: paired with the successful registration in `setup`.
+                let _ = unsafe { enumerator.UnregisterEndpointNotificationCallback(&client) };
+                drop(client);
+                drop(enumerator);
+            }
+            Err(err) => {
+                let _ = ready.send(Err(err.code().0));
+            }
+        }
+        if com_initialized {
+            // SAFETY: COM was initialized on this thread, and all COM objects
+            // created here were dropped above.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    /// Creates the enumerator and registers the notification client on this thread.
+    fn setup(
+        signal: Arc<DeviceChangeSignal>,
+    ) -> windows::core::Result<(IMMDeviceEnumerator, IMMNotificationClient)> {
+        // SAFETY: COM is initialized on this thread by `run_registration`.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let client: IMMNotificationClient = NotificationSink { signal }.into();
+        // SAFETY: `client` is returned to the caller, which unregisters it before drop.
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&client)? };
+        Ok((enumerator, client))
     }
 }
 

@@ -102,6 +102,14 @@ pub struct MeetingCaptureHandle {
     _device_events: Option<DeviceEventGuard>,
 }
 
+// Compile-time guard: the handle is moved into `spawn_blocking` and async Tauri
+// commands, so it must stay `Send + Sync`. Any non-thread-safe field fails the build here.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MeetingCaptureHandle>();
+    assert_send_sync::<DeviceEventGuard>();
+};
+
 impl MeetingCaptureHandle {
     /// Records one detected remote speech segment for loopback telemetry.
     pub fn record_remote_segment(&self) {
