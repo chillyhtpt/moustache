@@ -597,39 +597,105 @@ pub fn parse_wer_event_output(raw: &str) -> Vec<WerCrashEntry> {
 fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) {
     #[cfg(windows)]
     {
-        let lookback_unix = since_unix.saturating_sub(300);
-        let cmd = format!(
-            "$since = [DateTimeOffset]::FromUnixTimeSeconds({lookback_unix}).LocalDateTime; \
-             Get-WinEvent -FilterHashtable @{{LogName='Application'; Id=1000,1001; StartTime=$since}} -MaxEvents 12 -ErrorAction SilentlyContinue | \
-             ForEach-Object {{ Write-Output '---EVENT---'; Write-Output ('Id: ' + $_.Id); Write-Output ('TimeCreated: ' + $_.TimeCreated.ToString('o')); Write-Output $_.Message }}"
-        );
-        if let Ok(output) = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &cmd,
-            ])
-            .output()
-            && output.status.success()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let entries = parse_wer_events_output_checked(&text);
-            if !entries.is_empty() {
-                let mut report = format!(
-                    "Moustache Windows Event Log Crash Harvest (Event ID 1000/1001)\nHarvested: {}\n\n",
-                    Utc::now().to_rfc3339()
-                );
-                for entry in entries {
-                    let _ = writeln!(report, "[Event ID {}] {}", entry.event_id, entry.timestamp);
-                    report.push_str(&entry.raw_redacted);
-                    report.push_str("\n\n");
+        use windows::Win32::System::EventLog::{
+            EVT_HANDLE, EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection,
+            EvtRender, EvtRenderEventXml,
+        };
+        use windows::core::{PCWSTR, w};
+
+        struct EvtGuard(EVT_HANDLE);
+        impl Drop for EvtGuard {
+            fn drop(&mut self) {
+                if self.0.0 != 0 {
+                    unsafe {
+                        let _ = EvtClose(self.0);
+                    }
                 }
-                let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
-                let _ = fs::write(logs_dir.join(format!("crash_wer_{stamp}.txt")), report);
             }
+        }
+
+        let lookback_unix = since_unix.saturating_sub(300);
+        let since_iso = chrono::DateTime::<chrono::Utc>::from_timestamp(lookback_unix, 0)
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
+        let query = format!(
+            "*[System[(EventID=1000 or EventID=1001) and TimeCreated[@SystemTime>='{since_iso}']]]"
+        );
+        let query_utf16: Vec<u16> = query.encode_utf16().chain(std::iter::once(0)).collect();
+        let Ok(raw_handle) = (unsafe {
+            EvtQuery(
+                None,
+                w!("Application"),
+                PCWSTR(query_utf16.as_ptr()),
+                EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
+            )
+        }) else {
+            return;
+        };
+        let query_handle = EvtGuard(raw_handle);
+
+        let mut events = [0isize; 12];
+        let mut returned = 0u32;
+        if unsafe { EvtNext(query_handle.0, &mut events, 1000, 0, &mut returned) }.is_err()
+            || returned == 0
+        {
+            return;
+        }
+
+        let mut entries = Vec::new();
+        for &raw_ev in events.iter().take(returned as usize) {
+            let ev_guard = EvtGuard(EVT_HANDLE(raw_ev));
+            let mut needed = 0u32;
+            let mut prop_count = 0u32;
+            let _ = unsafe {
+                EvtRender(
+                    None,
+                    ev_guard.0,
+                    EvtRenderEventXml.0,
+                    0,
+                    None,
+                    &mut needed,
+                    &mut prop_count,
+                )
+            };
+            if needed < 2 {
+                continue;
+            }
+            let wchar_len = (needed as usize).div_ceil(2);
+            let mut buf = vec![0u16; wchar_len];
+            if unsafe {
+                EvtRender(
+                    None,
+                    ev_guard.0,
+                    EvtRenderEventXml.0,
+                    (buf.len() * 2) as u32,
+                    Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut needed,
+                    &mut prop_count,
+                )
+            }
+            .is_ok()
+            {
+                let used_wchars = ((needed as usize) / 2).min(buf.len());
+                let xml = String::from_utf16_lossy(&buf[..used_wchars]);
+                if let Some(entry) = parse_wer_xml_event(&xml) {
+                    entries.push(entry);
+                }
+            }
+        }
+
+        if !entries.is_empty() {
+            let mut report = format!(
+                "Moustache Windows Event Log Crash Harvest (Event ID 1000/1001)\nHarvested: {}\n\n",
+                Utc::now().to_rfc3339()
+            );
+            for entry in entries {
+                let _ = writeln!(report, "[Event ID {}] {}", entry.event_id, entry.timestamp);
+                report.push_str(&entry.raw_redacted);
+                report.push_str("\n\n");
+            }
+            let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+            let _ = fs::write(logs_dir.join(format!("crash_wer_{stamp}.txt")), report);
         }
     }
     #[cfg(not(windows))]
@@ -638,9 +704,95 @@ fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) {
     }
 }
 
-#[cfg(windows)]
-fn parse_wer_events_output_checked(raw: &str) -> Vec<WerCrashEntry> {
-    parse_wer_event_output(raw)
+/// Parses one raw XML event returned by native Win32 `EvtRenderEventXml`.
+pub fn parse_wer_xml_event(xml: &str) -> Option<WerCrashEntry> {
+    let lower = xml.to_ascii_lowercase();
+    if !lower.contains("moustache-desktop.exe") && !lower.contains("moustache-cli.exe") {
+        return None;
+    }
+    let extract_tag = |tag: &str| -> Option<String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let a = xml.find(&open)? + open.len();
+        let b = xml[a..].find(&close)? + a;
+        Some(xml[a..b].trim().to_owned())
+    };
+    let event_id: u32 = extract_tag("EventID")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let timestamp = xml
+        .find("SystemTime='")
+        .or_else(|| xml.find("SystemTime=\""))
+        .and_then(|pos| {
+            let quote = xml.as_bytes()[pos + "SystemTime=".len()] as char;
+            let start = pos + "SystemTime=".len() + 1;
+            let end = xml[start..].find(quote)? + start;
+            Some(xml[start..end].to_owned())
+        })
+        .unwrap_or_default();
+    if !matches!(event_id, 1000 | 1001) {
+        return None;
+    }
+    Some(WerCrashEntry {
+        event_id,
+        timestamp,
+        faulting_app: None,
+        faulting_module: None,
+        exception_code: None,
+        fault_offset: None,
+        raw_redacted: redact_sensitive_text(xml.trim()),
+    })
+}
+
+/// Extracts a concise single-line reason from a multi-line crash summary for UI banners.
+pub fn extract_short_crash_reason(summary: &str) -> String {
+    let mut message_line: Option<String> = None;
+    let mut location_line: Option<String> = None;
+    let mut exception_line: Option<String> = None;
+
+    for raw in summary.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("Moustache ")
+            || line.starts_with("Timestamp:")
+            || line.starts_with("App:")
+            || line.starts_with("OS:")
+            || line.starts_with("Thread:")
+            || line.starts_with("Backtrace:")
+        {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Message:") {
+            message_line = Some(rest.trim().to_owned());
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("Location:") {
+            location_line = Some(rest.trim().to_owned());
+        } else if line.starts_with("ExceptionCode:") || line.starts_with("Exception code:") {
+            exception_line = Some(line.to_owned());
+        }
+    }
+
+    let chosen = message_line
+        .or(exception_line)
+        .or(location_line)
+        .unwrap_or_else(|| {
+            summary
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("Moustache "))
+                .unwrap_or("A crash log was saved for troubleshooting.")
+                .to_owned()
+        });
+    let mut out = String::new();
+    for (idx, ch) in chosen.chars().enumerate() {
+        if idx >= 140 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Collects sanitized recent logs and crash summaries. Never includes user transcripts or keys.
@@ -680,8 +832,8 @@ pub fn collect_diagnostics_report(
         }
     }
 
-    crash_files.sort_by_key(|c| std::cmp::Reverse(c.0));
-    log_files.sort_by_key(|l| std::cmp::Reverse(l.0));
+    crash_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    log_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
     let latest_txt = crash_files.iter().find(|(_, n, _)| n.ends_with(".txt"));
     let latest_crash_file = latest_txt.map(|(_, n, _)| n.clone());
@@ -689,11 +841,25 @@ pub fn collect_diagnostics_report(
         .and_then(|(_, _, p)| fs::read_to_string(p).ok())
         .map(|s| redact_sensitive_text(&s));
 
-    let acked = fs::read_to_string(logs_dir.join(ACK_MARKER_FILE)).ok();
-    let has_unacknowledged_crash = match (&latest_crash_file, previous_unclean_exit) {
-        (Some(name), true) => acked.as_deref().map(str::trim) != Some(name.as_str()),
-        (None, true) => acked.as_deref().map(str::trim) != Some("unclean_exit"),
-        _ => false,
+    let ack_set: std::collections::HashSet<String> =
+        fs::read_to_string(logs_dir.join(ACK_MARKER_FILE))
+            .map(|raw| {
+                raw.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+    let has_unacknowledged_crash = if !previous_unclean_exit {
+        false
+    } else if crash_files.iter().any(|(_, n, _)| n.ends_with(".txt")) {
+        crash_files
+            .iter()
+            .filter(|(_, n, _)| n.ends_with(".txt"))
+            .any(|(_, n, _)| !ack_set.contains(n))
+    } else {
+        !ack_set.contains("unclean_exit")
     };
 
     let mut recent_log_lines = Vec::new();
@@ -718,15 +884,30 @@ pub fn collect_diagnostics_report(
     }
 }
 
-/// Marks the latest startup crash banner as dismissed by the user.
+/// Marks all currently present crash files + unclean exit banner as dismissed on disk
+/// (leaving the crash files intact in `logs/` for diagnostic bundles).
 pub fn acknowledge_crash_banner(data_root: &Path, report: &DiagnosticsReport) {
     let logs_dir = data_root.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
-    let marker = report
-        .latest_crash_file
-        .as_deref()
-        .unwrap_or("unclean_exit");
-    let _ = fs::write(logs_dir.join(ACK_MARKER_FILE), marker);
+    let mut acks: std::collections::BTreeSet<String> =
+        fs::read_to_string(logs_dir.join(ACK_MARKER_FILE))
+            .map(|raw| {
+                raw.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+    acks.insert("unclean_exit".to_owned());
+    if let Some(ref latest) = report.latest_crash_file {
+        acks.insert(latest.clone());
+    }
+    for name in &report.crash_files {
+        acks.insert(name.clone());
+    }
+    let content = acks.into_iter().collect::<Vec<_>>().join("\n");
+    let _ = fs::write(logs_dir.join(ACK_MARKER_FILE), content);
 }
 
 /// Exports a sanitized diagnostic ZIP bundle (`logs/*.log`, crash/WER reports, `status.json`).
@@ -920,5 +1101,59 @@ Response: Not available
             "core_voice::local_llm",
             &tracing::Level::DEBUG
         ));
+    }
+
+    #[test]
+    fn extract_short_crash_reason_keeps_single_concise_line() {
+        let wall = "Moustache Crash Report (Rust Panic)\n\
+                    Timestamp: 2026-12-03T10:00:00Z\n\
+                    App: moustache-desktop v2.4.6\n\
+                    Thread: tokio-rt-worker\n\
+                    Location: dictionary.rs:234:38\n\
+                    Message: end byte index 6 is not a char boundary\n\n\
+                    Backtrace:\n0: std::panicking::begin_panic\n1: huge_stack\n";
+        let short = extract_short_crash_reason(wall);
+        assert_eq!(short, "end byte index 6 is not a char boundary");
+        assert!(!short.contains("Backtrace"));
+    }
+
+    #[test]
+    fn parse_wer_xml_extracts_moustache_crash_events_only() {
+        let xml = "<Event><System><EventID>1000</EventID><TimeCreated SystemTime='2026-12-03T10:00:00.000Z'/></System><EventData><Data>moustache-desktop.exe</Data></EventData></Event>";
+        let entry = parse_wer_xml_event(xml).expect("moustache WER XML");
+        assert_eq!(entry.event_id, 1000);
+        assert_eq!(entry.timestamp, "2026-12-03T10:00:00.000Z");
+
+        let other = "<Event><System><EventID>1000</EventID><TimeCreated SystemTime='2026-12-03T10:00:00.000Z'/></System><EventData><Data>notepad.exe</Data></EventData></Event>";
+        assert!(parse_wer_xml_event(other).is_none());
+    }
+
+    #[test]
+    fn acknowledge_crash_banner_persists_across_repeated_collect_reports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).expect("logs");
+        fs::write(
+            logs.join("crash_20261203T100000Z.txt"),
+            "Message: simulated crash\n",
+        )
+        .expect("crash 1");
+        fs::write(
+            logs.join("crash_wer_20261203T100000Z.txt"),
+            "[Event ID 1000]\n",
+        )
+        .expect("crash 2");
+
+        let report = collect_diagnostics_report(dir.path(), "2.4.6", 20);
+        assert_eq!(report.crash_files.len(), 2);
+        acknowledge_crash_banner(dir.path(), &report);
+
+        let acked = fs::read_to_string(logs.join(ACK_MARKER_FILE)).expect("ack marker");
+        assert!(acked.contains("crash_20261203T100000Z.txt"));
+        assert!(acked.contains("crash_wer_20261203T100000Z.txt"));
+        // Original crash files remain in logs/ for diagnostic bundles.
+        let report_after = collect_diagnostics_report(dir.path(), "2.4.6", 20);
+        assert_eq!(report_after.crash_files.len(), 2);
+        assert!(!report_after.has_unacknowledged_crash);
     }
 }

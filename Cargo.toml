@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.4.5"
+version = "2.4.6"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -58,7 +58,6 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "m
 sha2 = "0.11.3"
 keyring = "4.2.0"
 strsim = "0.11.1"
-rphonetic = "4.0.2"
 
 # SQLite (bundled + FTS5)
 rusqlite = { version = "0.43.0", features = ["bundled"] }

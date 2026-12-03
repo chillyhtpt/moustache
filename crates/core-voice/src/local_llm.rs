@@ -34,6 +34,8 @@ use crate::{ModelId, ResidencyTier, VoiceError};
 
 /// Default idle time before the local model is unloaded from RAM.
 pub const DEFAULT_LOCAL_LLM_IDLE_TTL: Duration = Duration::from_secs(7 * 60);
+/// Windows priority class for the bundled llama-server child process.
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 /// Maximum time allowed for a model to load before the start is abandoned.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Time one dictation waits for a cold model load before it uses the raw text.
@@ -467,14 +469,9 @@ impl LocalLlmEngine {
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
-        }
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        // Shared helper applies CREATE_NO_WINDOW (0x08000000) on Windows so llama-server
+        // never opens a console window, plus BELOW_NORMAL priority so it yields to the UI.
+        core_platform::configure_no_window_flags(&mut cmd, BELOW_NORMAL_PRIORITY_CLASS);
         let mut child = cmd.spawn()?;
 
         let stderr_tail = StderrRing::default();

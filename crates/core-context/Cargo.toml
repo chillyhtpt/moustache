@@ -12,7 +12,6 @@ workspace = true
 chrono = { workspace = true }
 core-platform = { workspace = true }
 core-voice = { workspace = true }
-rphonetic = { workspace = true }
 rusqlite = { workspace = true }
 rusqlite_migration = { workspace = true }
 serde = { workspace = true }

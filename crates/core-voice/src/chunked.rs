@@ -17,10 +17,10 @@ use crate::{
 
 pub const DICTATION_SAMPLE_RATE: usize = 16_000;
 pub const VAD_FRAME_SAMPLES: usize = 512;
-/// Recordings `<= 28 s` are sent as a single chunk with zero splitting.
-pub const CHUNK_THRESHOLD_SAMPLES: usize = DICTATION_SAMPLE_RATE * 28;
-/// Hard ceiling guaranteed below 30 s (`<= 28 s`) for any single `decode_16khz` call.
-pub const MAX_DECODE_CHUNK_SAMPLES: usize = DICTATION_SAMPLE_RATE * 28;
+/// Recordings `<= 25 s` are sent as a single chunk with zero splitting.
+pub const CHUNK_THRESHOLD_SAMPLES: usize = DICTATION_SAMPLE_RATE * 25;
+/// Hard ceiling (24 s) for any single `decode_16khz` call, below the 30 s model limit.
+pub const MAX_DECODE_CHUNK_SAMPLES: usize = DICTATION_SAMPLE_RATE * 24;
 /// Word count above which single-pass local LLM cleanup splits or falls back cleanly.
 pub const SAFE_POLISH_MAX_WORDS: usize = 400;
 /// Maximum word budget per LLM cleanup chunk (~320 words).
@@ -29,9 +29,9 @@ const POLISH_CHUNK_TARGET_WORDS: usize = 320;
 const MAX_LOCAL_POLISH_CHUNKS: usize = 4;
 
 // Lossless pause-aligned windowing parameters (all in 512-sample = 32 ms frames).
-const MIN_SPLIT_FRAMES: usize = (16 * DICTATION_SAMPLE_RATE) / VAD_FRAME_SAMPLES; // 500 frames = 16.0 s
-const MAX_SPLIT_FRAMES: usize = (26 * DICTATION_SAMPLE_RATE) / VAD_FRAME_SAMPLES; // 812 frames = 25.984 s
-const HARD_WINDOW_FRAMES: usize = MAX_DECODE_CHUNK_SAMPLES / VAD_FRAME_SAMPLES; // 875 frames = 28.0 s
+const MIN_SPLIT_FRAMES: usize = (14 * DICTATION_SAMPLE_RATE) / VAD_FRAME_SAMPLES; // 437 frames = 13.98 s
+const MAX_SPLIT_FRAMES: usize = (22 * DICTATION_SAMPLE_RATE) / VAD_FRAME_SAMPLES; // 687 frames = 21.98 s (~22 s target window)
+const HARD_WINDOW_FRAMES: usize = MAX_DECODE_CHUNK_SAMPLES / VAD_FRAME_SAMPLES; // 750 frames = 24.0 s
 /// 3 frames (~96 ms) on each side of the split point -> 192 ms overlap margin.
 const BOUNDARY_MARGIN_FRAMES: usize = 3;
 const SMOOTH_RADIUS_FRAMES: usize = 4; // +/- 128 ms smoothing window
@@ -181,6 +181,7 @@ pub fn normalize_dictation_gain(samples: &mut [f32]) -> AudioGainStats {
 
     let active_rms = (active_sq / active_count as f64).sqrt() as f32;
     let target_rms = 10f32.powf(TARGET_RMS_DBFS / 20.0);
+    let p995_abs = percentile_995_abs(samples);
 
     // If audio is already loud enough AND within peak ceiling, leave it untouched.
     if active_rms >= target_rms && peak <= peak_ceiling {
@@ -191,9 +192,16 @@ pub fn normalize_dictation_gain(samples: &mut [f32]) -> AudioGainStats {
         };
     }
 
+    // Use 99.5th-percentile headroom instead of raw `peak < peak_ceiling` so a single
+    // -0.0 dBFS keyboard click never forces gain_applied_db=0.0 on -27 dBFS speech.
     let max_gain = 10f32.powf(MAX_GAIN_CAP_DB / 20.0);
-    let gain = if active_rms < target_rms && peak < peak_ceiling {
-        (target_rms / active_rms).min(max_gain).max(1.0)
+    let gain = if active_rms < target_rms {
+        let rms_gain = (target_rms / active_rms).clamp(1.0, max_gain);
+        if p995_abs > knee_start {
+            rms_gain.min((peak_ceiling / p995_abs).max(1.0))
+        } else {
+            rms_gain
+        }
     } else {
         1.0
     };
@@ -223,6 +231,27 @@ pub fn normalize_dictation_gain(samples: &mut [f32]) -> AudioGainStats {
         rms_dbfs,
         gain_applied_db: 20.0 * gain.log10(),
     }
+}
+
+/// O(N) stack-allocated 1024-bin histogram to estimate 99.5th percentile sample amplitude.
+fn percentile_995_abs(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut bins = [0usize; 1024];
+    for &s in samples {
+        let idx = ((s.abs().clamp(0.0, 1.0)) * 1023.0) as usize;
+        bins[idx.min(1023)] += 1;
+    }
+    let target_rank = (samples.len() * 995).div_ceil(1000);
+    let mut acc = 0usize;
+    for (idx, count) in bins.iter().enumerate() {
+        acc += count;
+        if acc >= target_rank {
+            return (idx as f32) / 1023.0;
+        }
+    }
+    1.0
 }
 
 /// Logs the pre-STT audio metrics required for dictation diagnostics.
@@ -1886,6 +1915,25 @@ mod tests {
         // Strictly monotonic preservation around transient (no hard flat-top clipping).
         assert!(audio[transient_idx - 2] < audio[transient_idx - 1]);
         assert!(audio[transient_idx - 1] < audio[transient_idx]);
+    }
+
+    #[test]
+    fn gain_normalizer_boosts_quiet_speech_despite_single_full_scale_keyboard_click() {
+        // Quiet -27.5 dBFS speech body + a few samples of a full-scale 0 dBFS keyboard click.
+        let mut audio = synth_sine(DICTATION_SAMPLE_RATE * 2, 220.0, 0.059);
+        for s in &mut audio[4000..4008] {
+            *s = 1.0;
+        }
+        let stats = normalize_dictation_gain(&mut audio);
+        assert!(
+            stats.gain_applied_db >= 7.0,
+            "single 0 dBFS click must not block gain lift on -27.5 dBFS speech, got {} dB",
+            stats.gain_applied_db
+        );
+        assert!(
+            frame_peak(&audio) <= 0.85,
+            "soft limiter must keep full-scale click <= -1.5 dBFS (0.85)"
+        );
     }
 
     #[test]

@@ -130,6 +130,27 @@ impl LocalParakeetStt {
         }
     }
 
+    /// Asynchronously pre-warms Parakeet TDT v3 when already downloaded on disk so
+    /// recording start overlaps model cold-start load with user speech.
+    pub async fn prewarm(&self) {
+        if self
+            .models
+            .installed_primary_file(ModelId::ParakeetTdtV3Int8)
+            .is_none()
+        {
+            return;
+        }
+        if let Err(err) = self.get_or_load().await {
+            tracing::debug!("Parakeet prewarm skipped: {err}");
+        }
+    }
+
+    /// Drops the cached Parakeet recognizer handle cleanly.
+    pub async fn unload(&self) {
+        self.recognizer.lock().await.take();
+        self.models.mark_unloaded(ModelId::ParakeetTdtV3Int8);
+    }
+
     async fn get_or_load(
         &self,
     ) -> Result<(Arc<SherpaOfflineRecognizer>, Option<RuntimeDiagnostic>), VoiceError> {
@@ -207,6 +228,7 @@ impl SttProvider for LocalParakeetStt {
 pub struct LocalWhisperTurboStt {
     models: Arc<FileModelManager>,
     cached: tokio::sync::Mutex<Option<(Option<String>, Arc<SherpaOfflineRecognizer>)>>,
+    last_used: std::sync::Mutex<Option<Instant>>,
 }
 
 impl LocalWhisperTurboStt {
@@ -214,7 +236,31 @@ impl LocalWhisperTurboStt {
         Self {
             models,
             cached: tokio::sync::Mutex::new(None),
+            last_used: std::sync::Mutex::new(None),
         }
+    }
+
+    fn touch_used(&self) {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// Unloads the cached Whisper recognizer when idle longer than `ttl` to keep RAM low.
+    pub async fn evict_if_idle(&self, ttl: std::time::Duration) -> bool {
+        let should_evict = self
+            .last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() >= ttl);
+        if !should_evict {
+            return false;
+        }
+        let existed = self.cached.lock().await.take().is_some();
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if existed {
+            self.models.mark_unloaded(ModelId::WhisperLargeV3TurboInt8);
+            tracing::info!("unloaded idle Whisper Turbo recognizer");
+        }
+        existed
     }
 
     async fn get_or_load(
@@ -227,6 +273,7 @@ impl LocalWhisperTurboStt {
             && *cached_lang == normalized_hint
         {
             self.models.touch(ModelId::WhisperLargeV3TurboInt8);
+            self.touch_used();
             return Ok((Arc::clone(rec), None));
         }
         let dir = self
@@ -252,12 +299,14 @@ impl LocalWhisperTurboStt {
         let rec = Arc::new(rec);
         self.models
             .mark_loaded(ModelId::WhisperLargeV3TurboInt8, ResidencyTier::OnDemandTtl);
+        self.touch_used();
         *guard = Some((normalized_hint, Arc::clone(&rec)));
         Ok((rec, diag))
     }
 
     pub async fn unload(&self) {
         self.cached.lock().await.take();
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.models.mark_unloaded(ModelId::WhisperLargeV3TurboInt8);
     }
 
