@@ -15,6 +15,7 @@ type IconName =
   | "check"
   | "download"
   | "mic"
+  | "mic-off"
   | "spark"
   | "key"
   | "refresh"
@@ -41,6 +42,7 @@ const PATHS: Record<IconName, string> = {
   check: "M20 6 9 17l-5-5",
   download: "M12 3v12M7 10l5 5 5-5M5 21h14",
   mic: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3",
+  "mic-off": "M3 3l18 18M9 9v3a3 3 0 0 0 5.1 2.1M15 10V5a3 3 0 0 0-5.7-1.3M19 10v2a7 7 0 0 1-.9 3.4M5 10v2a7 7 0 0 0 11.5 5.4M12 19v3",
   spark: "M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z",
   key: "M2 18v3h3l9.3-9.3a5 5 0 1 0-3-3zM16.5 7.5h.01",
   refresh: "M21 12a9 9 0 1 1-2.6-6.4L21 8M21 3v5h-5",

@@ -349,6 +349,26 @@ function MeetingList({ onOpen }: { onOpen: (id: number) => void }) {
   );
 }
 
+/** True when the Moustache mute (not the Teams mute) is on. */
+function muteToggleState(info: ActiveMeetingInfo_Serialize): boolean {
+  return info.micMuted && !info.mutedByTeams;
+}
+
+function muteStatus(info: ActiveMeetingInfo_Serialize): string {
+  if (info.mutedByTeams) return "You are muted in Teams, so your microphone is not transcribed.";
+  if (info.micMuted) return "Your microphone is paused. The other people are still transcribed. Ctrl+Alt+M resumes.";
+  switch (info.teamsSync) {
+    case "synced":
+      return "Follows your Teams mute button. Ctrl+Alt+M pauses your mic.";
+    case "connected":
+      return "Connected to Teams. If Teams asks to allow Moustache, select Allow. Ctrl+Alt+M pauses your mic.";
+    case "notConnected":
+      return "Teams mute is not followed (Teams > Settings > Privacy > Manage API is off). Ctrl+Alt+M pauses your mic.";
+    default:
+      return "Ctrl+Alt+M pauses your mic.";
+  }
+}
+
 function LiveMeeting({
   info,
   onStop,
@@ -409,8 +429,21 @@ function LiveMeeting({
             {info.title}
           </h1>
           <p className="page-sub">{modeLabel(info.mode)}. Write your own quick notes; Moustache adds the details.</p>
+          <p className="muted small" role="status">
+            {muteStatus(info)}
+          </p>
         </div>
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className={`btn ${info.micMuted ? "btn-danger" : ""}`}
+            aria-pressed={info.micMuted}
+            title="Ctrl+Alt+M"
+            onClick={() => void commands.setMeetingMicMuted(!muteToggleState(info))}
+          >
+            <Icon name={info.micMuted ? "mic-off" : "mic"} size={16} />
+            {info.micMuted ? "My mic is not transcribed" : "Pause my mic"}
+          </button>
           <button type="button" className="btn" onClick={onBrowse}>
             All meetings
           </button>

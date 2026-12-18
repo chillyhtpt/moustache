@@ -985,6 +985,184 @@ pub fn postprocess_diarization_turns(turns: &[DiarizationTurn]) -> Vec<Diarizati
     merged
 }
 
+/// Two diarization clusters whose voiceprints are at least this similar
+/// (cosine, CAM++) are the same person and are merged after clustering.
+pub const CLUSTER_MERGE_SIMILARITY: f32 = 0.55;
+/// Audio taken per cluster for its voiceprint.
+const CLUSTER_VOICEPRINT_MAX_S: f32 = 30.0;
+/// Clusters with less audio than this get no voiceprint and join the
+/// cluster that speaks nearest in time.
+const CLUSTER_VOICEPRINT_MIN_S: f32 = 1.5;
+
+/// One diarization cluster for [`merge_clusters_by_voiceprint`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterVoice {
+    pub cluster: i32,
+    pub duration_s: f32,
+    pub embedding: Option<Vec<f32>>,
+}
+
+/// Maps every cluster to the cluster it is merged into (itself when kept).
+///
+/// Clusters merge greedily, most similar pair first, while the similarity of
+/// their duration-weighted voiceprints is at least `threshold`. The longer
+/// cluster keeps its id. Clusters without a voiceprint are left to the caller.
+pub fn merge_clusters_by_voiceprint(
+    clusters: &[ClusterVoice],
+    threshold: f32,
+) -> std::collections::HashMap<i32, i32> {
+    struct Group {
+        id: i32,
+        duration: f32,
+        centroid: Vec<f32>,
+    }
+    let mut map: std::collections::HashMap<i32, i32> =
+        clusters.iter().map(|c| (c.cluster, c.cluster)).collect();
+    let mut groups: Vec<Group> = clusters
+        .iter()
+        .filter_map(|c| {
+            c.embedding.as_ref().map(|e| Group {
+                id: c.cluster,
+                duration: c.duration_s.max(0.0),
+                centroid: e.clone(),
+            })
+        })
+        .collect();
+    loop {
+        let mut best: Option<(usize, usize, f32)> = None;
+        for a in 0..groups.len() {
+            for b in (a + 1)..groups.len() {
+                let sim = crate::cosine_similarity(&groups[a].centroid, &groups[b].centroid);
+                if sim >= threshold && best.is_none_or(|(_, _, s)| sim > s) {
+                    best = Some((a, b, sim));
+                }
+            }
+        }
+        let Some((a, b, _)) = best else { break };
+        let (keep, gone) = if groups[a].duration >= groups[b].duration {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let removed = groups.remove(gone);
+        let keep = if gone < keep { keep - 1 } else { keep };
+        let kept = &mut groups[keep];
+        let total = kept.duration + removed.duration;
+        if total > 0.0 {
+            for (c, r) in kept.centroid.iter_mut().zip(&removed.centroid) {
+                *c = (*c * kept.duration + r * removed.duration) / total;
+            }
+        }
+        kept.duration = total;
+        let target = kept.id;
+        for v in map.values_mut() {
+            if *v == removed.id {
+                *v = target;
+            }
+        }
+    }
+    map
+}
+
+/// Gives clusters without a voiceprint (very little audio) the label of the
+/// nearest turn in time that belongs to a cluster with one.
+fn absorb_unprinted_clusters(
+    turns: &mut [DiarizationTurn],
+    printed: &std::collections::HashSet<i32>,
+) {
+    let anchors: Vec<(f32, f32, i32)> = turns
+        .iter()
+        .filter(|t| printed.contains(&t.speaker))
+        .map(|t| (t.start_s, t.end_s, t.speaker))
+        .collect();
+    if anchors.is_empty() {
+        return;
+    }
+    for t in turns.iter_mut().filter(|t| !printed.contains(&t.speaker)) {
+        let gap = |(a, b, _): &(f32, f32, i32)| {
+            if t.end_s < *a {
+                a - t.end_s
+            } else if *b < t.start_s {
+                t.start_s - b
+            } else {
+                0.0
+            }
+        };
+        if let Some(n) = anchors.iter().min_by(|x, y| gap(x).total_cmp(&gap(y))) {
+            t.speaker = n.2;
+        }
+    }
+}
+
+impl MeetingModels {
+    /// [`Self::diarize`], then merges clusters that are the same voice
+    /// ([`merge_clusters_by_voiceprint`] at [`CLUSTER_MERGE_SIMILARITY`]).
+    ///
+    /// Compressed call audio and long meetings often split one person into many
+    /// clusters; this step brings them back together.
+    pub async fn diarize_consolidated(
+        &self,
+        samples_16k: Vec<f32>,
+        options: DiarizeOptions,
+    ) -> Result<Vec<DiarizationTurn>, VoiceError> {
+        let turns = self.diarize(samples_16k.clone(), options).await?;
+        let mut ids: Vec<i32> = turns.iter().map(|t| t.speaker).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() <= 1 {
+            return Ok(turns);
+        }
+        let mut voices = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut audio = Vec::new();
+            let mut duration = 0.0f32;
+            for t in turns.iter().filter(|t| t.speaker == id) {
+                duration += t.end_s - t.start_s;
+                if (audio.len() as f32) < CLUSTER_VOICEPRINT_MAX_S * 16_000.0 {
+                    let a = ((t.start_s.max(0.0) * 16_000.0) as usize).min(samples_16k.len());
+                    let b = ((t.end_s.max(0.0) * 16_000.0) as usize).min(samples_16k.len());
+                    audio.extend_from_slice(&samples_16k[a..b]);
+                }
+            }
+            audio.truncate((CLUSTER_VOICEPRINT_MAX_S * 16_000.0) as usize);
+            let embedding = if duration >= CLUSTER_VOICEPRINT_MIN_S {
+                self.embed(audio).await.ok().flatten()
+            } else {
+                None
+            };
+            voices.push(ClusterVoice {
+                cluster: id,
+                duration_s: duration,
+                embedding,
+            });
+        }
+        let map = merge_clusters_by_voiceprint(&voices, CLUSTER_MERGE_SIMILARITY);
+        let printed: std::collections::HashSet<i32> = voices
+            .iter()
+            .filter(|v| v.embedding.is_some())
+            .map(|v| v.cluster)
+            .collect();
+        let mut merged: Vec<DiarizationTurn> = turns
+            .into_iter()
+            .map(|mut t| {
+                t.speaker = map.get(&t.speaker).copied().unwrap_or(t.speaker);
+                t
+            })
+            .collect();
+        absorb_unprinted_clusters(&mut merged, &printed);
+        let before = voices.len();
+        let mut after: Vec<i32> = merged.iter().map(|t| t.speaker).collect();
+        after.sort_unstable();
+        after.dedup();
+        tracing::info!(
+            clusters_before = before,
+            clusters_after = after.len(),
+            "diarization clusters merged by voiceprint"
+        );
+        Ok(postprocess_diarization_turns(&merged))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,5 +1382,79 @@ mod tests {
         assert!((cleaned[0].start_s - 0.0).abs() < 1e-4);
         assert!((cleaned[0].end_s - 10.0).abs() < 1e-4);
         assert_eq!(cleaned[1].speaker, 1);
+    }
+
+    fn voice(cluster: i32, duration_s: f32, e: Option<Vec<f32>>) -> ClusterVoice {
+        ClusterVoice {
+            cluster,
+            duration_s,
+            embedding: e,
+        }
+    }
+
+    #[test]
+    fn merges_clusters_of_the_same_voice_into_the_longest() {
+        let a = vec![1.0, 0.0, 0.0];
+        let a2 = vec![0.95, 0.1, 0.0];
+        let a3 = vec![0.9, 0.2, 0.05];
+        let b = vec![0.0, 1.0, 0.0];
+        let map = merge_clusters_by_voiceprint(
+            &[
+                voice(0, 5.0, Some(a2)),
+                voice(1, 60.0, Some(a)),
+                voice(2, 40.0, Some(b)),
+                voice(3, 3.0, Some(a3)),
+                voice(4, 0.5, None),
+            ],
+            CLUSTER_MERGE_SIMILARITY,
+        );
+        assert_eq!(map[&0], 1);
+        assert_eq!(map[&1], 1);
+        assert_eq!(map[&3], 1);
+        assert_eq!(map[&2], 2, "a different voice stays apart");
+        assert_eq!(map[&4], 4, "no voiceprint: left to the caller");
+    }
+
+    #[test]
+    fn many_fragments_of_two_voices_become_two_clusters() {
+        let mut voices = Vec::new();
+        for i in 0..97 {
+            let jitter = (i as f32 * 0.37).sin() * 0.3;
+            let e = if i % 2 == 0 {
+                vec![1.0, jitter, 0.1]
+            } else {
+                vec![jitter, 1.0, 0.1]
+            };
+            voices.push(voice(i, 2.0 + i as f32, Some(e)));
+        }
+        let map = merge_clusters_by_voiceprint(&voices, CLUSTER_MERGE_SIMILARITY);
+        let mut targets: Vec<i32> = map.values().copied().collect();
+        targets.sort_unstable();
+        targets.dedup();
+        assert_eq!(targets.len(), 2);
+    }
+
+    #[test]
+    fn unprinted_clusters_join_the_nearest_turn() {
+        let mut turns = vec![
+            DiarizationTurn {
+                start_s: 0.0,
+                end_s: 5.0,
+                speaker: 1,
+            },
+            DiarizationTurn {
+                start_s: 5.2,
+                end_s: 5.8,
+                speaker: 7,
+            },
+            DiarizationTurn {
+                start_s: 9.0,
+                end_s: 12.0,
+                speaker: 2,
+            },
+        ];
+        let printed = [1, 2].into_iter().collect();
+        absorb_unprinted_clusters(&mut turns, &printed);
+        assert_eq!(turns[1].speaker, 1);
     }
 }

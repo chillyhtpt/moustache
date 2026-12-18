@@ -28,9 +28,10 @@ pub use chunked::{
 };
 
 pub use diarization::{
-    DEFAULT_CLUSTER_THRESHOLD, DIARIZATION_MERGE_GAP_S, DiarizationTurn, DiarizeOptions,
-    MeetingModels, OfflineDiarizer, PHANTOM_SPEAKER_MAX_S, SpeakerEmbeddingExtractor,
-    postprocess_diarization_turns, refine_turns_with_vbx,
+    CLUSTER_MERGE_SIMILARITY, ClusterVoice, DEFAULT_CLUSTER_THRESHOLD, DIARIZATION_MERGE_GAP_S,
+    DiarizationTurn, DiarizeOptions, MeetingModels, OfflineDiarizer, PHANTOM_SPEAKER_MAX_S,
+    SpeakerEmbeddingExtractor, merge_clusters_by_voiceprint, postprocess_diarization_turns,
+    refine_turns_with_vbx,
 };
 pub use lifecycle::{
     DownloadProgress, ExecutionProvider, FileModelManager, ModelLifecycleManager, ModelStatus,
