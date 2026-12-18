@@ -58,6 +58,11 @@ export const commands = {
 	searchHistory: (query: string, limit: number, options?: InvokeOptions) => __TAURI_INVOKE<HistoryItem_Serialize[]>("search_history", { query, limit }, options),
 	startMeeting: (mode: MeetingMode, sourceApp: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ActiveMeetingInfo_Serialize>("start_meeting", { mode, sourceApp }, options),
 	stopMeeting: (options?: InvokeOptions) => __TAURI_INVOKE<number | null>("stop_meeting", undefined, options),
+	/**
+	 *  Mutes or unmutes your microphone in the running meeting transcript. The
+	 *  meeting app itself is not changed. Returns `None` when no meeting records.
+	 */
+	setMeetingMicMuted: (muted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ActiveMeetingInfo_Serialize | null>("set_meeting_mic_muted", { muted }, options),
 	getActiveMeeting: (options?: InvokeOptions) => __TAURI_INVOKE<ActiveMeetingInfo_Serialize | null>("get_active_meeting", undefined, options),
 	meetingPackInstalled: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("meeting_pack_installed", undefined, options),
 	listMeetings: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<MeetingSummary_Serialize[]>("list_meetings", { query }, options),
@@ -118,6 +123,11 @@ export type ActiveMeetingInfo_Deserialize = {
 	startedAt: number | null,
 	sourceApp?: string | null,
 	title: string,
+	/**  Your microphone is not transcribed (Moustache mute or Teams mute). */
+	micMuted: boolean,
+	/**  The mute comes from the Teams mute button. */
+	mutedByTeams: boolean,
+	teamsSync: TeamsMuteSync,
 };
 
 export type ActiveMeetingInfo_Serialize = {
@@ -126,6 +136,11 @@ export type ActiveMeetingInfo_Serialize = {
 	startedAt: number | null,
 	sourceApp: string | null,
 	title: string,
+	/**  Your microphone is not transcribed (Moustache mute or Teams mute). */
+	micMuted: boolean,
+	/**  The mute comes from the Teams mute button. */
+	mutedByTeams: boolean,
+	teamsSync: TeamsMuteSync,
 };
 
 export type AppInfo = AppInfo_Serialize | AppInfo_Deserialize;
@@ -220,6 +235,11 @@ export type AppSettings_Deserialize = {
 	meetingDetection?: boolean,
 	/**  Remove the call audio from your microphone during online calls (AEC3). */
 	meetingEchoCancellation?: boolean,
+	/**
+	 *  Follow the Teams mute button: while you are muted in Teams, your
+	 *  microphone is not transcribed. Uses the Teams third-party app API.
+	 */
+	meetingTeamsMuteSync?: boolean,
 };
 
 export type AppSettings_Serialize = {
@@ -246,6 +266,11 @@ export type AppSettings_Serialize = {
 	meetingDetection: boolean,
 	/**  Remove the call audio from your microphone during online calls (AEC3). */
 	meetingEchoCancellation: boolean,
+	/**
+	 *  Follow the Teams mute button: while you are muted in Teams, your
+	 *  microphone is not transcribed. Uses the Teams third-party app API.
+	 */
+	meetingTeamsMuteSync: boolean,
 };
 
 export type AudioDeviceInfo = {
@@ -896,6 +921,17 @@ export type StyleProfile_Serialize = {
 	code: PolishStyle,
 	other: PolishStyle,
 };
+
+/**  How far the Teams mute sync got. */
+export type TeamsMuteSync = 
+/**  The setting is off. */
+"off" | 
+/**  Teams does not answer on the local API (API off, Teams closed, or retired). */
+"notConnected" | 
+/**  Connected, but Teams has not reported a meeting yet (or waits for "Allow"). */
+"connected" | 
+/**  Teams reports its mute button. */
+"synced";
 
 export type TranscriptCompletedEvent = TranscriptCompletedEvent_Serialize | TranscriptCompletedEvent_Deserialize;
 

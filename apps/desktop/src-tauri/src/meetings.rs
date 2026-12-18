@@ -41,22 +41,56 @@ use tauri_specta::Event;
 
 use crate::AppRuntime;
 use crate::ipc::HudStateChangedEvent;
+use crate::teams_mute::{MicMute, TeamsMuteSync, run_teams_sync};
 use core_meetings::import::{is_non_silent_track, vad_fallback_turns};
 use core_meetings::notes::generate_notes_with_metadata;
 use core_meetings::segmenter::{FRAME, Segmenter, SpeechSegment, energy_is_speech};
 
 /// Same speaker within one meeting when the voiceprints are this similar.
 const SESSION_MATCH: f32 = 0.6;
+/// A live segment starts a new speaker only when its voiceprint is below this
+/// similarity to every speaker of the meeting. Between this and
+/// [`SESSION_MATCH`] the segment goes to the most similar speaker.
+const NEW_SPEAKER_MAX_SIM: f32 = 0.45;
+/// A live segment needs this much audio (2 s) to start a new speaker. Shorter
+/// voiceprints vary too much and split one person into many speakers.
+const MIN_NEW_SPEAKER_SAMPLES: usize = 32_000;
+/// Silence added before and after each segment for the recognizer (250 ms),
+/// so the first and last word are decoded completely.
+const STT_EDGE_PADDING: usize = 4_000;
+/// A segment that overlaps no diarization turn joins the nearest turn within this gap.
+const NEAREST_TURN_MAX_GAP_MS: i64 = 3_000;
 /// Post-call refinement is skipped for very long recordings (RAM bound).
 const MAX_REFINE_SECONDS: usize = 3 * 3600;
 /// Frames buffered between the audio thread and the worker (30 s).
 const FRAME_QUEUE: usize = 3_000;
-/// Post-call refinement + notes safety timeout so meetings never stay stuck in `refining`.
+/// Minimum post-call refinement + notes safety timeout so meetings never stay stuck in `refining`.
 const FINISH_MEETING_TIMEOUT: Duration = Duration::from_secs(300);
+/// Upper bound of the post-call safety timeout.
+const FINISH_MEETING_TIMEOUT_MAX: Duration = Duration::from_secs(2 * 3600);
+
+/// Post-call safety timeout for a recording of `recorded_s` seconds. Diarization
+/// of a long meeting takes minutes, so a fixed 5 minutes left long meetings
+/// without refined speakers.
+fn finish_timeout(recorded_s: u64) -> Duration {
+    Duration::from_secs(120 + recorded_s / 2)
+        .clamp(FINISH_MEETING_TIMEOUT, FINISH_MEETING_TIMEOUT_MAX)
+}
+
+/// Adds [`STT_EDGE_PADDING`] of silence on both sides of a segment.
+fn pad_for_stt(samples: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(samples.len() + 2 * STT_EDGE_PADDING);
+    out.resize(STT_EDGE_PADDING, 0.0);
+    out.extend_from_slice(samples);
+    out.resize(out.len() + STT_EDGE_PADDING, 0.0);
+    out
+}
 /// Clean exit flush timeout when quitting Moustache during an active meeting.
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const DETECT_INTERVAL: Duration = Duration::from_secs(4);
 pub const CALL_PROMPT_LABEL: &str = "call-prompt";
+/// Toggles the meeting mic mute while a meeting records.
+pub const MIC_MUTE_SHORTCUT: &str = "CommandOrControl+Alt+M";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +102,11 @@ pub struct ActiveMeetingInfo {
     pub started_at: i64,
     pub source_app: Option<String>,
     pub title: String,
+    /// Your microphone is not transcribed (Moustache mute or Teams mute).
+    pub mic_muted: bool,
+    /// The mute comes from the Teams mute button.
+    pub muted_by_teams: bool,
+    pub teams_sync: TeamsMuteSync,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
@@ -101,7 +140,17 @@ enum Job {
     End(tokio::sync::oneshot::Sender<()>),
 }
 
+/// Aborts the Teams mute sync task when the meeting ends.
+struct SyncTask(tauri::async_runtime::JoinHandle<()>);
+
+impl Drop for SyncTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct ActiveMeeting {
+    _teams_sync: Option<SyncTask>,
     info: ActiveMeetingInfo,
     capture: MeetingCaptureHandle,
     worker: std::thread::JoinHandle<()>,
@@ -135,6 +184,7 @@ pub struct MeetingEngine {
     app: Mutex<Option<AppHandle>>,
     active: tokio::sync::Mutex<Option<ActiveMeeting>>,
     detector: Mutex<DetectorState>,
+    mute: Arc<MicMute>,
 }
 
 fn temp_dir(runtime: &AppRuntime, id: i64) -> PathBuf {
@@ -264,6 +314,7 @@ impl MeetingEngine {
             app: Mutex::new(None),
             active: tokio::sync::Mutex::new(None),
             detector: Mutex::new(DetectorState::default()),
+            mute: MicMute::new(),
         })
     }
 
@@ -287,7 +338,69 @@ impl MeetingEngine {
     }
 
     pub async fn active_info(&self) -> Option<ActiveMeetingInfo> {
-        self.active.lock().await.as_ref().map(|a| a.info.clone())
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .map(|a| self.with_mute(a.info.clone()))
+    }
+
+    fn with_mute(&self, mut info: ActiveMeetingInfo) -> ActiveMeetingInfo {
+        info.mic_muted = self.mute.is_muted();
+        info.muted_by_teams = self.mute.teams_muted();
+        info.teams_sync = self.mute.sync();
+        info
+    }
+
+    /// Mutes or unmutes your microphone in the running meeting (Moustache only;
+    /// the meeting app is not changed). Returns the new state.
+    pub async fn set_mic_muted(&self, muted: bool) -> Option<ActiveMeetingInfo> {
+        let info = self.active_info().await?;
+        if self.mute.set_manual(muted) {
+            tracing::info!(muted, "meeting mic mute changed in Moustache");
+            let info = self.with_mute(info);
+            self.emit_state(Some(info.clone()));
+            return Some(info);
+        }
+        Some(info)
+    }
+
+    /// Hotkey: flips the Moustache mic mute.
+    pub async fn toggle_mic_muted(&self) {
+        let muted = !self.mute.manual();
+        let _ = self.set_mic_muted(muted).await;
+    }
+
+    /// Sends the current meeting state again (after a Teams mute change).
+    async fn emit_current_state(&self) {
+        let info = self.active_info().await;
+        if info.is_some() {
+            self.emit_state(info);
+        }
+    }
+
+    fn register_mute_shortcut(self: &Arc<Self>) {
+        use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+        let Some(app) = self.app() else { return };
+        let this = Arc::clone(self);
+        let res =
+            app.global_shortcut()
+                .on_shortcut(MIC_MUTE_SHORTCUT, move |_app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        let this = Arc::clone(&this);
+                        tauri::async_runtime::spawn(async move { this.toggle_mic_muted().await });
+                    }
+                });
+        if let Err(err) = res {
+            tracing::warn!("meeting mute hotkey not available: {err}");
+        }
+    }
+
+    fn unregister_mute_shortcut(&self) {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        if let Some(app) = self.app() {
+            let _ = app.global_shortcut().unregister(MIC_MUTE_SHORTCUT);
+        }
     }
 
     fn emit_state(&self, info: Option<ActiveMeetingInfo>) {
@@ -365,6 +478,9 @@ impl MeetingEngine {
             .join("silero_vad.onnx");
         let vad_model = vad_model.exists().then_some(vad_model);
 
+        let teams_sync = settings.meeting_teams_mute_sync && mode == MeetingMode::OnlineCall;
+        self.mute.reset(teams_sync);
+        let mute = Arc::clone(&self.mute);
         let (jobs_tx, jobs_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
         let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel::<MeetingFrame>(FRAME_QUEUE);
         let worker = {
@@ -372,7 +488,9 @@ impl MeetingEngine {
             let dir = dir.clone();
             std::thread::Builder::new()
                 .name("moustache-meeting-split".into())
-                .spawn(move || split_worker(mode, frames_rx, &jobs, vad_model.as_deref(), &dir))
+                .spawn(move || {
+                    split_worker(mode, frames_rx, &jobs, vad_model.as_deref(), &dir, &mute)
+                })
                 .map_err(|e| e.to_string())?
         };
 
@@ -418,7 +536,22 @@ impl MeetingEngine {
             started_at: chrono::Utc::now().timestamp(),
             source_app: source_app.clone(),
             title,
+            mic_muted: false,
+            muted_by_teams: false,
+            teams_sync: TeamsMuteSync::Off,
         };
+        let info = self.with_mute(info);
+        let teams_task = teams_sync.then(|| {
+            let this = Arc::clone(self);
+            let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let this = Arc::clone(&this);
+                tauri::async_runtime::spawn(async move { this.emit_current_state().await });
+            });
+            SyncTask(tauri::async_runtime::spawn(run_teams_sync(
+                Arc::clone(&self.mute),
+                on_change,
+            )))
+        });
         let remote_counter = capture.remote_segments_counter();
         let this = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -430,6 +563,7 @@ impl MeetingEngine {
             st.last_remote_activity = 0;
         }
         *guard = Some(ActiveMeeting {
+            _teams_sync: teams_task,
             info: info.clone(),
             capture,
             worker,
@@ -438,6 +572,7 @@ impl MeetingEngine {
             tracked_app: if auto_stop { source_app } else { None },
         });
         drop(guard);
+        self.register_mute_shortcut();
         self.close_call_prompt();
         self.emit_state(Some(info.clone()));
         Ok(info)
@@ -452,6 +587,7 @@ impl MeetingEngine {
             st.call_end.reset();
         }
         let id = active.info.id;
+        self.unregister_mute_shortcut();
         self.emit_state(None);
         let ActiveMeeting {
             capture,
@@ -489,6 +625,7 @@ impl MeetingEngine {
             return true;
         };
         let id = active.info.id;
+        self.unregister_mute_shortcut();
         self.emit_state(None);
         let ActiveMeeting {
             capture,
@@ -589,15 +726,16 @@ impl MeetingEngine {
             language_hint: settings.language_hint.clone(),
             hotwords: rank_hotwords(&dict, &[]),
         };
+        let audio = pad_for_stt(&seg.samples);
         let stt = if supports_parakeet_language(req.language_hint.as_deref()) {
             self.runtime
                 .parakeet
-                .transcribe_16khz_with_diagnostics(&seg.samples, &req)
+                .transcribe_16khz_with_diagnostics(&audio, &req)
                 .await
         } else {
             self.runtime
                 .whisper_turbo
-                .transcribe_16khz_with_diagnostics(&seg.samples, &req)
+                .transcribe_16khz_with_diagnostics(&audio, &req)
                 .await
         };
         let text = match stt {
@@ -719,6 +857,7 @@ impl MeetingEngine {
         }
 
         // 2) An enrolled voice from an earlier meeting or voice enrollment.
+        let short = samples.len() < MIN_NEW_SPEAKER_SAMPLES;
         let prints: Vec<(i64, Vec<f32>)> = enrolled
             .iter()
             .map(|(p, _, _, e)| (*p, e.clone()))
@@ -738,6 +877,15 @@ impl MeetingEngine {
                 }
             },
             None => {
+                // 3) Not clearly a new voice (short segment or close to a known
+                // speaker): keep the most similar speaker. The post-call pass
+                // corrects these segments with the full recording.
+                if let Some((i, sim)) = best
+                    && (short || sim >= NEW_SPEAKER_MAX_SIM)
+                {
+                    speakers.last_remote = Some(i);
+                    return Some(speakers.others[i].0.clone());
+                }
                 let n = speakers.next_number;
                 speakers.next_number += 1;
                 let conf = if prints.is_empty() { "high" } else { "low" };
@@ -785,12 +933,17 @@ impl MeetingEngine {
                 );
             }
         };
-        if tokio::time::timeout(FINISH_MEETING_TIMEOUT, work)
-            .await
-            .is_err()
-        {
+        let recorded_s = ["remote.pcm", "mic.pcm"]
+            .iter()
+            .filter_map(|f| std::fs::metadata(dir.join(f)).ok())
+            .map(|m| m.len() / 32_000)
+            .max()
+            .unwrap_or(0);
+        let timeout = finish_timeout(recorded_s);
+        if tokio::time::timeout(timeout, work).await.is_err() {
             tracing::warn!(
                 meeting_id = id,
+                timeout_s = timeout.as_secs(),
                 "finish_meeting hit safety timeout; forcing status to ready"
             );
             self.models.unload().await;
@@ -844,7 +997,7 @@ impl MeetingEngine {
         let vad_model = vad_model.exists().then_some(vad_model);
         let mut turns = if self.models.is_installed() && samples.len() >= 16_000 * 3 {
             self.models
-                .diarize(samples.clone(), DiarizeOptions::default())
+                .diarize_consolidated(samples.clone(), DiarizeOptions::default())
                 .await
                 .map(|t| postprocess_diarization_turns(&t))
                 .unwrap_or_default()
@@ -877,7 +1030,7 @@ impl MeetingEngine {
             if b <= a {
                 continue;
             }
-            let chunk = &samples[a..b];
+            let chunk = &pad_for_stt(&samples[a..b]);
             let stt = if supports_parakeet_language(req.language_hint.as_deref()) {
                 self.runtime
                     .parakeet
@@ -943,7 +1096,7 @@ impl MeetingEngine {
         }
         let raw_turns = self
             .models
-            .diarize(samples.clone(), DiarizeOptions::default())
+            .diarize_consolidated(samples.clone(), DiarizeOptions::default())
             .await
             .map_err(|e| e.to_string())?;
         let turns = postprocess_diarization_turns(&raw_turns);
@@ -1034,6 +1187,12 @@ impl MeetingEngine {
             .db
             .prune_unused_meeting_speakers(id)
             .map_err(|e| e.to_string())?;
+        // Number the unnamed speakers that are left 1, 2, 3 in order of first speech.
+        if let Ok(Some(detail)) = self.runtime.db.meeting_detail(id) {
+            for (sid, label) in renumber_unnamed_speakers(&detail) {
+                let _ = self.runtime.db.set_meeting_speaker_label(sid, &label);
+            }
+        }
         Ok(())
     }
 
@@ -1331,12 +1490,28 @@ fn split_worker(
     jobs: &tokio::sync::mpsc::UnboundedSender<Job>,
     vad_model: Option<&Path>,
     dir: &Path,
+    mute: &MicMute,
 ) {
     let mut mic = StreamSplitter::new(Stream::Mic, vad_model, &dir.join("mic.pcm"));
+    let mut was_muted = false;
     let mut remote = (mode == MeetingMode::OnlineCall)
         .then(|| StreamSplitter::new(Stream::Remote, vad_model, &dir.join("remote.pcm")));
     while let Ok(frame) = frames.recv() {
-        mic.push(&frame.mic, jobs);
+        let muted = mute.is_muted();
+        if muted != was_muted {
+            tracing::info!(
+                muted,
+                "meeting mic transcription {}",
+                if muted { "paused" } else { "resumed" }
+            );
+            was_muted = muted;
+        }
+        if muted {
+            // Silence keeps the mic timeline aligned; nothing said while muted is kept.
+            mic.push(&vec![0.0; frame.mic.len()], jobs);
+        } else {
+            mic.push(&frame.mic, jobs);
+        }
         if let Some(r) = remote.as_mut() {
             r.push(&frame.loopback, jobs);
         }
@@ -1345,6 +1520,37 @@ fn split_worker(
     if let Some(r) = remote.as_mut() {
         r.finish(jobs);
     }
+}
+
+/// New labels for unnamed "Speaker N" speakers: 1, 2, 3 in order of first speech.
+/// Only speakers whose label changes are returned.
+fn renumber_unnamed_speakers(detail: &MeetingDetail) -> Vec<(i64, String)> {
+    let unnamed: std::collections::BTreeSet<i64> = detail
+        .speakers
+        .iter()
+        .filter(|s| !s.is_self && s.profile_id.is_none() && s.label.starts_with("Speaker "))
+        .map(|s| s.id)
+        .collect();
+    let mut order: Vec<i64> = Vec::new();
+    let mut segs: Vec<&MeetingSegment> = detail.segments.iter().collect();
+    segs.sort_by_key(|s| s.start_ms);
+    for seg in segs {
+        if let Some(sid) = seg.speaker_id
+            && unnamed.contains(&sid)
+            && !order.contains(&sid)
+        {
+            order.push(sid);
+        }
+    }
+    order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, sid)| {
+            let label = format!("Speaker {}", i + 1);
+            let current = detail.speakers.iter().find(|s| s.id == sid)?;
+            (current.label != label).then_some((sid, label))
+        })
+        .collect()
 }
 
 /// Up to `max_s` seconds of audio from one diarization cluster.
@@ -1393,6 +1599,7 @@ fn plan_reassignment(detail: &MeetingDetail, turns: &[DiarizationTurn]) -> Reass
             continue;
         }
         let mut best: Option<(i32, i64)> = None;
+        let mut nearest: Option<(i32, i64)> = None;
         for t in turns {
             let a = (t.start_s * 1000.0) as i64;
             let b = (t.end_s * 1000.0) as i64;
@@ -1400,6 +1607,19 @@ fn plan_reassignment(detail: &MeetingDetail, turns: &[DiarizationTurn]) -> Reass
             if overlap > 0 && best.is_none_or(|(_, o)| overlap > o) {
                 best = Some((t.speaker, overlap));
             }
+            let gap = -overlap;
+            if (0..=NEAREST_TURN_MAX_GAP_MS).contains(&gap) && nearest.is_none_or(|(_, g)| gap < g)
+            {
+                nearest = Some((t.speaker, gap));
+            }
+        }
+        // No overlap (the live VAD and the diarizer disagree on the edges): use the
+        // nearest turn, without a vote, so a stray live speaker does not survive.
+        if best.is_none()
+            && let Some((cluster, _)) = nearest
+        {
+            plan.segment_cluster.push((seg.id, cluster));
+            continue;
         }
         if let Some((cluster, overlap)) = best {
             plan.segment_cluster.push((seg.id, cluster));
@@ -1445,6 +1665,107 @@ mod tests {
             end_ms: b,
             text: String::new(),
         }
+    }
+
+    fn detail_with(speakers: Vec<MeetingSpeaker>, segments: Vec<MeetingSegment>) -> MeetingDetail {
+        MeetingDetail {
+            meeting: MeetingSummary {
+                id: 1,
+                created_at: 0,
+                ended_at: None,
+                title: String::new(),
+                mode: MeetingMode::OnlineCall,
+                source_app: None,
+                status: MeetingStatus::Refining,
+                snippet: None,
+                source_kind: "live".into(),
+                source_file: None,
+                duration_ms: None,
+            },
+            user_notes: String::new(),
+            ai_notes: None,
+            speakers,
+            segments,
+        }
+    }
+
+    fn speaker(id: i64, label: &str, is_self: bool, profile_id: Option<i64>) -> MeetingSpeaker {
+        MeetingSpeaker {
+            id,
+            label: label.into(),
+            profile_id,
+            is_self,
+            match_confidence: "low".into(),
+        }
+    }
+
+    #[test]
+    fn segments_without_overlap_join_the_nearest_turn() {
+        let detail = detail_with(
+            vec![
+                speaker(2, "Speaker 1", false, None),
+                speaker(3, "Speaker 2", false, None),
+            ],
+            vec![
+                seg(11, 2, 1_000, 3_000),
+                seg(12, 3, 3_500, 4_000),
+                seg(13, 3, 20_000, 21_000),
+            ],
+        );
+        let turns = vec![DiarizationTurn {
+            start_s: 1.0,
+            end_s: 3.2,
+            speaker: 0,
+        }];
+        let plan = plan_reassignment(&detail, &turns);
+        assert!(
+            plan.segment_cluster.contains(&(12, 0)),
+            "300 ms gap joins cluster 0"
+        );
+        assert!(
+            !plan.segment_cluster.iter().any(|(s, _)| *s == 13),
+            "too far away"
+        );
+        // The nearby segment does not vote, so speaker 3 cannot claim cluster 0.
+        assert_eq!(plan.cluster_to_speaker, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn unnamed_speakers_are_renumbered_by_first_speech() {
+        let detail = detail_with(
+            vec![
+                speaker(1, "You", true, None),
+                speaker(5, "Speaker 7", false, None),
+                speaker(6, "Speaker 3", false, None),
+                speaker(7, "Anna", false, Some(9)),
+            ],
+            vec![
+                seg(1, 1, 0, 500),
+                seg(2, 6, 500, 900),
+                seg(3, 7, 900, 1_000),
+                seg(4, 5, 1_000, 2_000),
+            ],
+        );
+        assert_eq!(
+            renumber_unnamed_speakers(&detail),
+            vec![(6, "Speaker 1".to_owned()), (5, "Speaker 2".to_owned())]
+        );
+    }
+
+    #[test]
+    fn finish_timeout_grows_with_the_recording() {
+        assert_eq!(finish_timeout(0), FINISH_MEETING_TIMEOUT);
+        assert_eq!(finish_timeout(3_600), Duration::from_secs(120 + 1_800));
+        assert_eq!(finish_timeout(100_000), FINISH_MEETING_TIMEOUT_MAX);
+    }
+
+    #[test]
+    fn stt_padding_surrounds_the_segment_with_silence() {
+        let padded = pad_for_stt(&[0.5; 10]);
+        assert_eq!(padded.len(), 10 + 2 * STT_EDGE_PADDING);
+        assert_eq!(padded[STT_EDGE_PADDING], 0.5);
+        assert_eq!(padded[0], 0.0);
+        assert_eq!(padded.last().copied(), Some(0.0));
     }
 
     #[test]

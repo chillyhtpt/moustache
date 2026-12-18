@@ -1021,6 +1021,16 @@ function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
             label="Echo cancellation"
           />
         </SettingRow>
+        <SettingRow
+          title="Follow my Teams mute button"
+          sub="While you are muted in Teams, Moustache does not transcribe your microphone. In Teams, turn on Settings > Privacy > Manage API, then select Allow when Teams asks. You can always pause your mic with Ctrl+Alt+M."
+        >
+          <Toggle
+            on={settings.meetingTeamsMuteSync}
+            onChange={(v) => saveSettings({ meetingTeamsMuteSync: v })}
+            label="Follow my Teams mute button"
+          />
+        </SettingRow>
       </div>
       <div className="card settings-card">
         <label className="label" htmlFor="lang">

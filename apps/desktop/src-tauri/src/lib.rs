@@ -12,6 +12,7 @@ pub mod ipc;
 pub mod meetings;
 pub mod orchestrator;
 pub mod system;
+pub mod teams_mute;
 pub mod updater;
 
 use std::path::{Path, PathBuf};
@@ -253,6 +254,7 @@ pub fn run() {
             show_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(updater::PendingUpdate::default())
         .manage(Arc::new(ipc::MicTest::default()))
         .invoke_handler(builder.invoke_handler())
