@@ -255,7 +255,15 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
             }
             Ok(())
         }
-        Command::Diagnostics { tail, json } => {
+        Command::Diagnostics { bundle: true, .. } => {
+            let saved = backend.crash_report_bundle()?;
+            let text = format!(
+                "Crash report zip: {}\nPrefilled issue link (open it in your browser, then attach the zip):\n{}\n",
+                saved.zip_path, saved.issue_url
+            );
+            emit(None, &text).map_err(|e| (1, e))
+        }
+        Command::Diagnostics { tail, json, .. } => {
             let report = backend.diagnostics(*tail);
             let text = if *json {
                 format::to_json(&report)

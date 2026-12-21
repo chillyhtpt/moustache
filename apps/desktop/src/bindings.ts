@@ -37,6 +37,19 @@ export const commands = {
 	acknowledgeCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<null>("acknowledge_crash_report", undefined, options),
 	dismissCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<null>("dismiss_crash_report", undefined, options),
 	exportDiagnosticsZip: (destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_diagnostics_zip", { destPath }, options),
+	/**
+	 *  Builds a redacted crash report preview. Nothing leaves the PC.
+	 */
+	prepareCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<CrashReportPreview_Serialize>("prepare_crash_report", undefined, options),
+	/**
+	 *  Saves the previewed report as a zip (Downloads, else logs folder) and opens the
+	 *  prefilled GitHub issue page in the browser. Only runs when the user clicks Send.
+	 */
+	sendCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<CrashReportSaved_Serialize>("send_crash_report", undefined, options),
+	/**
+	 *  Shows a saved crash report zip in the file manager.
+	 */
+	showCrashReportInFolder: (zipPath: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("show_crash_report_in_folder", { zipPath }, options),
 	logFrontendError: (message: string, stack: string | null, componentStack: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("log_frontend_error", { message, stack, componentStack }, options),
 	connectClaudeCode: (options?: InvokeOptions) => __TAURI_INVOKE<string>("connect_claude_code", undefined, options),
 	clearDownloadedModels: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_downloaded_models", undefined, options),
@@ -327,6 +340,84 @@ export type CallDetectedEvent = DetectedCall;
 
 export type CloudSttPreset = "openAiTranscribe" | "deepgramFlux" | "elevenLabsScribe";
 
+/**
+ *  One file in the crash report zip.
+ */
+export type CrashReportFile = {
+	name: string,
+	bytes: number,
+};
+
+/**
+ *  What the user sees before anything leaves the PC.
+ */
+export type CrashReportPreview = CrashReportPreview_Serialize | CrashReportPreview_Deserialize;
+
+/**
+ *  What the user sees before anything leaves the PC.
+ */
+export type CrashReportPreview_Deserialize = {
+	repo: string,
+	title: string,
+	/**  Exact issue text that goes into the browser link. */
+	issueBody: string,
+	issueUrl: string,
+	bodyTruncated: boolean,
+	exitKind?: string | null,
+	/**  File name of the zip file that is saved on Send. */
+	zipFileName: string,
+	files: CrashReportFile[],
+	/**  Human-readable preview of the issue text and of every file in the zip. */
+	previewText: string,
+};
+
+/**
+ *  What the user sees before anything leaves the PC.
+ */
+export type CrashReportPreview_Serialize = {
+	repo: string,
+	title: string,
+	/**  Exact issue text that goes into the browser link. */
+	issueBody: string,
+	issueUrl: string,
+	bodyTruncated: boolean,
+	exitKind: string | null,
+	/**  File name of the zip file that is saved on Send. */
+	zipFileName: string,
+	files: CrashReportFile[],
+	/**  Human-readable preview of the issue text and of every file in the zip. */
+	previewText: string,
+};
+
+/**
+ *  Result of Send: where the zip is and which link was built.
+ */
+export type CrashReportSaved = CrashReportSaved_Serialize | CrashReportSaved_Deserialize;
+
+/**
+ *  Result of Send: where the zip is and which link was built.
+ */
+export type CrashReportSaved_Deserialize = {
+	zipPath: string,
+	issueUrl: string,
+	zipBytes: number,
+	fileCount: number,
+	/**  Set when the zip was saved but the browser could not be opened. */
+	browserError?: string | null,
+};
+
+/**
+ *  Result of Send: where the zip is and which link was built.
+ */
+export type CrashReportSaved_Serialize = {
+	zipPath: string,
+	issueUrl: string,
+	zipBytes: number,
+	fileCount: number,
+	/**  Set when the zip was saved but the browser could not be opened. */
+	browserError: string | null,
+};
+
 export type DetectedCall = {
 	/**  Friendly app name, for example "Microsoft Teams" or "Google Meet". */
 	app: string,
@@ -349,6 +440,8 @@ export type DiagnosticsReport_Deserialize = {
 	os: string,
 	logsDir: string,
 	previousUncleanExit: boolean,
+	/**  `panic`, `native_crash` or `unknown` when `previous_unclean_exit` is true. */
+	previousExitKind?: string | null,
 	hasUnacknowledgedCrash: boolean,
 	latestCrashSummary?: string | null,
 	latestCrashFile?: string | null,
@@ -365,6 +458,8 @@ export type DiagnosticsReport_Serialize = {
 	os: string,
 	logsDir: string,
 	previousUncleanExit: boolean,
+	/**  `panic`, `native_crash` or `unknown` when `previous_unclean_exit` is true. */
+	previousExitKind: string | null,
 	hasUnacknowledgedCrash: boolean,
 	latestCrashSummary: string | null,
 	latestCrashFile: string | null,

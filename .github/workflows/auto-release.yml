@@ -177,6 +177,16 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm tauri build --bundles nsis --config src-tauri/tauri.cli.conf.json
 
+      # Keep the PDB files of the released binaries so crash minidumps and the raw
+      # module+offset frames in crash reports can be symbolicated later.
+      - name: Upload PDB files for crash symbolication
+        uses: actions/upload-artifact@v7
+        with:
+          name: moustache-pdb-v${{ env.VERSION }}-windows-x64
+          path: target/release/*.pdb
+          retention-days: 90
+          if-no-files-found: warn
+
       - name: Verify per-user PE manifest
         shell: pwsh
         run: |

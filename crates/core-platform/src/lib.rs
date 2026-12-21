@@ -2,6 +2,7 @@
 //! focus & browser-domain inspection, clipboard-safe pasting, OS permissions,
 //! and the native Direct2D / AppKit Flow Bar HUD pill.
 
+pub mod crash_report;
 pub mod diagnostics;
 pub mod focus;
 pub mod gestures;
@@ -12,10 +13,16 @@ pub mod os;
 pub mod paste;
 pub mod permissions;
 
+pub use crash_report::{
+    CRASH_REPORT_REPO, CrashReportBundle, CrashReportFile, CrashReportPreview, CrashReportSaved,
+    RedactionContext, build_crash_report, crash_report_dest_dir, open_crash_issue_in_browser,
+    redact_report_text, reveal_in_file_manager, write_crash_report_zip,
+};
 pub use diagnostics::{
-    DiagnosticsReport, WerCrashEntry, acknowledge_crash_banner, collect_diagnostics_report,
-    export_diagnostic_bundle, extract_short_crash_reason, init_logging_and_crash_hooks,
-    mark_clean_exit, parse_wer_event_output, redact_sensitive_text,
+    DiagnosticsReport, UncleanExitKind, WerCrashEntry, acknowledge_crash_banner,
+    classify_unclean_exit, collect_diagnostics_report, export_diagnostic_bundle,
+    extract_short_crash_reason, init_logging_and_crash_hooks, mark_clean_exit,
+    mark_session_running, parse_wer_event_output, redact_sensitive_text,
 };
 pub use focus::{ActiveWindow, FocusTracker, PasteTarget};
 pub use gestures::{
