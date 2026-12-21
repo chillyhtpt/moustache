@@ -1091,6 +1091,26 @@ function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
             <option value="deep">Deep (Gemma 4 E2B)</option>
           </select>
         </SettingRow>
+        <SettingRow
+          title="Stop recording when the call ends"
+          sub="Moustache sees that the call ended (Teams API, the call app audio, the meeting window, or silence). You get 15 s to select Keep recording."
+        >
+          <Toggle
+            on={settings.meetingAutoStop}
+            onChange={(v) => saveSettings({ meetingAutoStop: v })}
+            label="Stop recording when the call ends"
+          />
+        </SettingRow>
+        {settings.meetingAutoStop && (
+          <NumberSetting
+            title="Stop after silence on the call and my microphone"
+            unit="seconds"
+            value={settings.meetingSilenceStopSecs}
+            min={15}
+            max={600}
+            onChange={(v) => saveSettings({ meetingSilenceStopSecs: v })}
+          />
+        )}
       </div>
       <div className="card settings-card">
         <label className="label" htmlFor="lang">

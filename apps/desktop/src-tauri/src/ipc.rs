@@ -81,6 +81,11 @@ pub struct AppSettings {
     pub meeting_dictionary_pass: bool,
     /// Local AI tier for the guarded transcript correction pass; `None` = off.
     pub meeting_correction_tier: Option<core_voice::LocalLlmTier>,
+    /// Stop the meeting recording when the call ends (online calls).
+    pub meeting_auto_stop: bool,
+    /// Fallback call end: no voice on the call audio and the microphone for
+    /// this many seconds (15-600).
+    pub meeting_silence_stop_secs: u32,
 }
 
 impl Default for AppSettings {
@@ -106,6 +111,8 @@ impl Default for AppSettings {
             meeting_redecode_suspects: true,
             meeting_dictionary_pass: true,
             meeting_correction_tier: None,
+            meeting_auto_stop: true,
+            meeting_silence_stop_secs: core_platform::call_end::DEFAULT_SILENCE_STOP_SECS,
         }
     }
 }
@@ -631,8 +638,15 @@ pub async fn start_meeting(
     mode: MeetingMode,
     source_app: Option<String>,
 ) -> Result<ActiveMeetingInfo, String> {
-    let auto = source_app.is_some();
-    engine.inner().start(mode, source_app, auto).await
+    engine.inner().start(mode, source_app).await
+}
+
+/// "Keep recording" in the call-end window: cancels the automatic stop.
+#[tauri::command]
+#[specta::specta]
+pub async fn keep_meeting_recording(engine: State<'_, Arc<MeetingEngine>>) -> Result<(), String> {
+    engine.inner().keep_recording().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1264,6 +1278,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             search_history,
             start_meeting,
             stop_meeting,
+            keep_meeting_recording,
             set_meeting_mic_muted,
             get_active_meeting,
             meeting_pack_installed,
