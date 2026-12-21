@@ -875,7 +875,18 @@ impl ParakeetDecodingPlan {
             hotwords_enabled: false,
         }
     }
+
+    /// Beam search with the dictionary as sherpa hotwords (slower; for benchmarks).
+    pub const fn beam_with_hotwords() -> Self {
+        Self {
+            decoding_method: "modified_beam_search",
+            hotwords_enabled: true,
+        }
+    }
 }
+
+/// Boost for hotword tokens in `modified_beam_search`.
+pub const PARAKEET_HOTWORDS_SCORE: f32 = 1.5;
 
 pub struct SherpaOfflineRecognizer {
     api: SherpaOfflineApi,
@@ -903,6 +914,26 @@ impl SherpaOfflineRecognizer {
         tokens: &Path,
         provider: &str,
     ) -> Result<Self, VoiceError> {
+        Self::open_parakeet_tdt_with_plan(
+            api,
+            encoder,
+            decoder,
+            joiner,
+            tokens,
+            provider,
+            ParakeetDecodingPlan::default_cpu(),
+        )
+    }
+
+    pub fn open_parakeet_tdt_with_plan(
+        api: SherpaOfflineApi,
+        encoder: &Path,
+        decoder: &Path,
+        joiner: &Path,
+        tokens: &Path,
+        provider: &str,
+        plan: ParakeetDecodingPlan,
+    ) -> Result<Self, VoiceError> {
         validate_model_file(encoder, "Parakeet encoder")?;
         validate_model_file(decoder, "Parakeet decoder")?;
         validate_model_file(joiner, "Parakeet joiner")?;
@@ -913,7 +944,6 @@ impl SherpaOfflineRecognizer {
         let tok = cstr(tokens)?;
         let prov = CString::new(provider).map_err(|e| VoiceError::Inference(e.to_string()))?;
         let model_type = CString::new("nemo_transducer").expect("valid cstr");
-        let plan = ParakeetDecodingPlan::default_cpu();
         let decoding = CString::new(plan.decoding_method).expect("valid cstr");
         let threads = recommended_cpu_threads();
 
@@ -942,10 +972,14 @@ impl SherpaOfflineRecognizer {
         cfg.model_config.model_type = model_type.as_ptr();
         cfg.decoding_method = decoding.as_ptr();
         cfg.max_active_paths = 4;
+        if plan.hotwords_enabled {
+            cfg.hotwords_score = PARAKEET_HOTWORDS_SCORE;
+        }
 
         tracing::info!(
             provider,
             threads,
+            decoding = plan.decoding_method,
             "sherpa-onnx: creating Parakeet TDT v3 recognizer"
         );
         let handle = unsafe { (api.create_recognizer)(&cfg) };
@@ -1018,6 +1052,17 @@ impl SherpaOfflineRecognizer {
         samples_16k: &[f32],
         hotwords: &[String],
     ) -> Result<(String, Option<String>), VoiceError> {
+        self.decode_16khz_detailed(samples_16k, hotwords)
+            .map(|d| (d.text, d.lang))
+    }
+
+    /// Like [`Self::decode_16khz`], plus token texts, token start times (seconds
+    /// into `samples_16k`) and token log-probabilities when the model reports them.
+    pub fn decode_16khz_detailed(
+        &self,
+        samples_16k: &[f32],
+        hotwords: &[String],
+    ) -> Result<DecodeDetail, VoiceError> {
         let encoded_hotwords = if hotwords.is_empty() {
             None
         } else {
@@ -1051,7 +1096,7 @@ impl SherpaOfflineRecognizer {
                 destroy: self.api.destroy_result,
             };
             if res_guard.ptr.is_null() {
-                return Ok((String::new(), None));
+                return Ok(DecodeDetail::default());
             }
             let res = &*res_guard.ptr;
             let text = if res.text.is_null() {
@@ -1065,9 +1110,47 @@ impl SherpaOfflineRecognizer {
                 let s = CStr::from_ptr(res.lang).to_string_lossy().trim().to_owned();
                 (!s.is_empty()).then_some(s)
             };
-            Ok((text, lang))
+            let count = usize::try_from(res.count).unwrap_or(0);
+            let mut tokens = Vec::with_capacity(count);
+            if !res.tokens_arr.is_null() {
+                for i in 0..count {
+                    let t = *res.tokens_arr.add(i);
+                    tokens.push(if t.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(t).to_string_lossy().into_owned()
+                    });
+                }
+            }
+            let timestamps = if res.timestamps.is_null() || count == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(res.timestamps, count).to_vec()
+            };
+            let log_probs = (!res.ys_log_probs.is_null() && count > 0)
+                .then(|| std::slice::from_raw_parts(res.ys_log_probs, count).to_vec());
+            Ok(DecodeDetail {
+                text,
+                lang,
+                tokens,
+                timestamps,
+                log_probs,
+            })
         }
     }
+}
+
+/// Full result of one decode call.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecodeDetail {
+    pub text: String,
+    pub lang: Option<String>,
+    /// Token texts as the model emits them (a leading space or `▁` starts a word).
+    pub tokens: Vec<String>,
+    /// Start time of each token in seconds; empty when the model gives none.
+    pub timestamps: Vec<f32>,
+    /// Log-probability of each token, when the model reports it.
+    pub log_probs: Option<Vec<f32>>,
 }
 
 pub(crate) fn cstr(path: &Path) -> Result<CString, VoiceError> {

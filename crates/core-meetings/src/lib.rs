@@ -3,6 +3,8 @@
 
 pub mod import;
 pub mod notes;
+pub mod postcall;
+pub mod quality;
 pub mod segmenter;
 
 pub use import::{

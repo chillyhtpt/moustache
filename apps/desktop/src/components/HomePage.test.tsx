@@ -41,6 +41,12 @@ const BASE_SETTINGS: AppSettings_Serialize = {
   meetingDetection: true,
   meetingEchoCancellation: true,
   meetingTeamsMuteSync: true,
+  meetingLanguage: null,
+  meetingRedecodeSuspects: true,
+  meetingDictionaryPass: true,
+  meetingCorrectionTier: null,
+  meetingAutoStop: true,
+  meetingSilenceStopSecs: 60,
 };
 
 const HUGE_BACKTRACE_CRASH = [
@@ -85,6 +91,7 @@ function installHomeMock() {
             os: "windows (x86_64)",
             logsDir: "C:\\Users\\demo\\logs",
             previousUncleanExit: true,
+            previousExitKind: "panic",
             hasUnacknowledgedCrash: !dismissed,
             latestCrashSummary: HUGE_BACKTRACE_CRASH,
             latestCrashFile: "crash_20261203T100000Z.txt",

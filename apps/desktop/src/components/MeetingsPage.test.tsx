@@ -46,6 +46,12 @@ const BASE_SETTINGS: AppSettings_Serialize = {
   meetingDetection: true,
   meetingEchoCancellation: true,
   meetingTeamsMuteSync: true,
+  meetingLanguage: null,
+  meetingRedecodeSuspects: true,
+  meetingDictionaryPass: true,
+  meetingCorrectionTier: null,
+  meetingAutoStop: true,
+  meetingSilenceStopSecs: 60,
 };
 
 const MEETING_8_SUMMARY: MeetingSummary_Serialize = {
@@ -70,6 +76,8 @@ const MEETING_8_DETAIL: MeetingDetail_Serialize = {
     { id: 10, label: "You", profileId: null, isSelf: true, matchConfidence: "high" },
     { id: 11, label: "Speaker 1", profileId: null, isSelf: false, matchConfidence: "high" },
   ],
+  corrections: [],
+  blocks: [],
   segments: [
     { id: 101, speakerId: 10, startMs: 1000, endMs: 4000, text: "Goedemiddag, kun je me horen?" },
     { id: 102, speakerId: 11, startMs: 5000, endMs: 6700, text: "Yeah." },
@@ -97,6 +105,8 @@ const MEETING_9_DETAIL: MeetingDetail_Serialize = {
   speakers: [
     { id: 20, label: "You", profileId: null, isSelf: true, matchConfidence: "high" },
   ],
+  corrections: [],
+  blocks: [],
   segments: [
     { id: 201, speakerId: 20, startMs: 1200, endMs: 5000, text: "Let us walk through the rollout timeline." },
   ],

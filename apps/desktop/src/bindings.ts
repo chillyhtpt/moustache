@@ -36,7 +36,19 @@ export const commands = {
 	getDiagnosticsReport: (tailLines: number | null, options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticsReport_Serialize>("get_diagnostics_report", { tailLines }, options),
 	acknowledgeCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<null>("acknowledge_crash_report", undefined, options),
 	dismissCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<null>("dismiss_crash_report", undefined, options),
-	exportDiagnosticsZip: (destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_diagnostics_zip", { destPath }, options),
+	exportDiagnosticsZip: (destPath: string, includeMinidumps: boolean, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_diagnostics_zip", { destPath, includeMinidumps }, options),
+	/**
+	 *  Builds a redacted crash report preview. Nothing leaves the PC.
+	 *  `include_minidumps` adds Windows crash dumps (opt-in, default off).
+	 */
+	prepareCrashReport: (includeMinidumps: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CrashReportPreview_Serialize>("prepare_crash_report", { includeMinidumps }, options),
+	/**
+	 *  Saves the previewed report as a zip (Downloads, else logs folder) and opens the
+	 *  prefilled GitHub issue page in the browser. Only runs when the user clicks Send.
+	 */
+	sendCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<CrashReportSaved_Serialize>("send_crash_report", undefined, options),
+	/**  Shows a saved crash report zip in the file manager. */
+	showCrashReportInFolder: (zipPath: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("show_crash_report_in_folder", { zipPath }, options),
 	logFrontendError: (message: string, stack: string | null, componentStack: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("log_frontend_error", { message, stack, componentStack }, options),
 	connectClaudeCode: (options?: InvokeOptions) => __TAURI_INVOKE<string>("connect_claude_code", undefined, options),
 	clearDownloadedModels: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_downloaded_models", undefined, options),
@@ -58,6 +70,8 @@ export const commands = {
 	searchHistory: (query: string, limit: number, options?: InvokeOptions) => __TAURI_INVOKE<HistoryItem_Serialize[]>("search_history", { query, limit }, options),
 	startMeeting: (mode: MeetingMode, sourceApp: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ActiveMeetingInfo_Serialize>("start_meeting", { mode, sourceApp }, options),
 	stopMeeting: (options?: InvokeOptions) => __TAURI_INVOKE<number | null>("stop_meeting", undefined, options),
+	/**  "Keep recording" in the call-end window: cancels the automatic stop. */
+	keepMeetingRecording: (options?: InvokeOptions) => __TAURI_INVOKE<null>("keep_meeting_recording", undefined, options),
 	/**
 	 *  Mutes or unmutes your microphone in the running meeting transcript. The
 	 *  meeting app itself is not changed. Returns `None` when no meeting records.
@@ -67,6 +81,21 @@ export const commands = {
 	meetingPackInstalled: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("meeting_pack_installed", undefined, options),
 	listMeetings: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<MeetingSummary_Serialize[]>("list_meetings", { query }, options),
 	getMeeting: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<MeetingDetail_Serialize | null>("get_meeting", { id }, options),
+	/**  Undoes (`applied = false`) or re-applies one marked transcript correction. */
+	setMeetingCorrectionApplied: (meetingId: number | null, correctionId: number | null, applied: boolean, options?: InvokeOptions) => __TAURI_INVOKE<MeetingDetail_Serialize | null>("set_meeting_correction_applied", { meetingId, correctionId, applied }, options),
+	/**
+	 *  Per-meeting language override (`auto` or empty follows the setting).
+	 *  Applies to segments transcribed after the change and to the post-call pass.
+	 */
+	setMeetingLanguage: (meetingId: number | null, language: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_meeting_language", { meetingId, language }, options),
+	getMeetingLanguage: (meetingId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_meeting_language", { meetingId }, options),
+	/**
+	 *  Imports dictionary terms from text or CSV (one term per line, or
+	 *  `term,misspelling`). Returns the updated dictionary.
+	 */
+	importDictionary: (content: string, options?: InvokeOptions) => __TAURI_INVOKE<DictionaryEntry_Serialize[]>("import_dictionary", { content }, options),
+	/**  Term suggestions from named speakers (enrolled voices) and the last 20 meetings. */
+	suggestDictionaryTerms: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("suggest_dictionary_terms", undefined, options),
 	updateMeetingNotes: (id: number | null, notes: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_meeting_notes", { id, notes }, options),
 	renameMeeting: (id: number | null, title: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("rename_meeting", { id, title }, options),
 	deleteMeeting: (id: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_meeting", { id }, options),
@@ -128,6 +157,8 @@ export type ActiveMeetingInfo_Deserialize = {
 	/**  The mute comes from the Teams mute button. */
 	mutedByTeams: boolean,
 	teamsSync: TeamsMuteSync,
+	/**  Show the one-time hint to turn on the Teams third-party app API. */
+	teamsApiHint: boolean,
 };
 
 export type ActiveMeetingInfo_Serialize = {
@@ -141,6 +172,8 @@ export type ActiveMeetingInfo_Serialize = {
 	/**  The mute comes from the Teams mute button. */
 	mutedByTeams: boolean,
 	teamsSync: TeamsMuteSync,
+	/**  Show the one-time hint to turn on the Teams third-party app API. */
+	teamsApiHint: boolean,
 };
 
 export type AppInfo = AppInfo_Serialize | AppInfo_Deserialize;
@@ -240,6 +273,28 @@ export type AppSettings_Deserialize = {
 	 *  microphone is not transcribed. Uses the Teams third-party app API.
 	 */
 	meetingTeamsMuteSync?: boolean,
+	/**
+	 *  Main meeting language (`nl`, `en`, ...). `None` detects it per meeting.
+	 *  A meeting can override it. Whisper gets it as a forced language; Parakeet
+	 *  has no language option, so it is used to find suspect segments.
+	 */
+	meetingLanguage?: string | null,
+	/**
+	 *  After a meeting, decode short foreign or low-confidence segments again
+	 *  with Whisper Large v3 Turbo and the language forced (only when installed).
+	 */
+	meetingRedecodeSuspects?: boolean,
+	/**  Fix dictionary terms in meeting transcripts after the meeting. */
+	meetingDictionaryPass?: boolean,
+	/**  Local AI tier for the guarded transcript correction pass; `None` = off. */
+	meetingCorrectionTier?: LocalLlmTier | null,
+	/**  Stop the meeting recording when the call ends (online calls). */
+	meetingAutoStop?: boolean,
+	/**
+	 *  Fallback call end: no voice on the call audio and the microphone for
+	 *  this many seconds (15-600).
+	 */
+	meetingSilenceStopSecs?: number,
 };
 
 export type AppSettings_Serialize = {
@@ -271,6 +326,28 @@ export type AppSettings_Serialize = {
 	 *  microphone is not transcribed. Uses the Teams third-party app API.
 	 */
 	meetingTeamsMuteSync: boolean,
+	/**
+	 *  Main meeting language (`nl`, `en`, ...). `None` detects it per meeting.
+	 *  A meeting can override it. Whisper gets it as a forced language; Parakeet
+	 *  has no language option, so it is used to find suspect segments.
+	 */
+	meetingLanguage: string | null,
+	/**
+	 *  After a meeting, decode short foreign or low-confidence segments again
+	 *  with Whisper Large v3 Turbo and the language forced (only when installed).
+	 */
+	meetingRedecodeSuspects: boolean,
+	/**  Fix dictionary terms in meeting transcripts after the meeting. */
+	meetingDictionaryPass: boolean,
+	/**  Local AI tier for the guarded transcript correction pass; `None` = off. */
+	meetingCorrectionTier: LocalLlmTier | null,
+	/**  Stop the meeting recording when the call ends (online calls). */
+	meetingAutoStop: boolean,
+	/**
+	 *  Fallback call end: no voice on the call audio and the microphone for
+	 *  this many seconds (15-600).
+	 */
+	meetingSilenceStopSecs: number,
 };
 
 export type AudioDeviceInfo = {
@@ -327,6 +404,74 @@ export type CallDetectedEvent = DetectedCall;
 
 export type CloudSttPreset = "openAiTranscribe" | "deepgramFlux" | "elevenLabsScribe";
 
+/**  One file in the crash report zip. */
+export type CrashReportFile = {
+	name: string,
+	bytes: number | null,
+};
+
+/**  What the user sees before anything leaves the PC. */
+export type CrashReportPreview = CrashReportPreview_Serialize | CrashReportPreview_Deserialize;
+
+/**  What the user sees before anything leaves the PC. */
+export type CrashReportPreview_Deserialize = {
+	repo: string,
+	title: string,
+	/**  Exact issue text that goes into the browser link. */
+	issueBody: string,
+	issueUrl: string,
+	bodyTruncated: boolean,
+	exitKind?: string | null,
+	/**  File name of the zip file that is saved on Send. */
+	zipFileName: string,
+	files: CrashReportFile[],
+	/**  Human-readable preview of the issue text and of every file in the zip. */
+	previewText: string,
+	/**  True when the zip holds Windows minidumps (`.dmp`). Opt-in, default off. */
+	includeMinidumps: boolean,
+};
+
+/**  What the user sees before anything leaves the PC. */
+export type CrashReportPreview_Serialize = {
+	repo: string,
+	title: string,
+	/**  Exact issue text that goes into the browser link. */
+	issueBody: string,
+	issueUrl: string,
+	bodyTruncated: boolean,
+	exitKind: string | null,
+	/**  File name of the zip file that is saved on Send. */
+	zipFileName: string,
+	files: CrashReportFile[],
+	/**  Human-readable preview of the issue text and of every file in the zip. */
+	previewText: string,
+	/**  True when the zip holds Windows minidumps (`.dmp`). Opt-in, default off. */
+	includeMinidumps: boolean,
+};
+
+/**  Result of Send: where the zip is and which link was built. */
+export type CrashReportSaved = CrashReportSaved_Serialize | CrashReportSaved_Deserialize;
+
+/**  Result of Send: where the zip is and which link was built. */
+export type CrashReportSaved_Deserialize = {
+	zipPath: string,
+	issueUrl: string,
+	zipBytes: number | null,
+	fileCount: number,
+	/**  Set when the zip was saved but the browser could not be opened. */
+	browserError?: string | null,
+};
+
+/**  Result of Send: where the zip is and which link was built. */
+export type CrashReportSaved_Serialize = {
+	zipPath: string,
+	issueUrl: string,
+	zipBytes: number | null,
+	fileCount: number,
+	/**  Set when the zip was saved but the browser could not be opened. */
+	browserError: string | null,
+};
+
 export type DetectedCall = {
 	/**  Friendly app name, for example "Microsoft Teams" or "Google Meet". */
 	app: string,
@@ -349,6 +494,8 @@ export type DiagnosticsReport_Deserialize = {
 	os: string,
 	logsDir: string,
 	previousUncleanExit: boolean,
+	/**  `panic`, `native_crash` or `unknown` when `previous_unclean_exit` is true. */
+	previousExitKind?: string | null,
 	hasUnacknowledgedCrash: boolean,
 	latestCrashSummary?: string | null,
 	latestCrashFile?: string | null,
@@ -365,6 +512,8 @@ export type DiagnosticsReport_Serialize = {
 	os: string,
 	logsDir: string,
 	previousUncleanExit: boolean,
+	/**  `panic`, `native_crash` or `unknown` when `previous_unclean_exit` is true. */
+	previousExitKind: string | null,
 	hasUnacknowledgedCrash: boolean,
 	latestCrashSummary: string | null,
 	latestCrashFile: string | null,
@@ -646,6 +795,17 @@ export type LocalLlmTier =
 
 export type MatchKind = "domain" | "bundle_or_exe" | "app_name";
 
+/**  One marked change to a segment. `applied = false` means the user undid it. */
+export type MeetingCorrection = {
+	id: number | null,
+	segmentId: number | null,
+	oldText: string,
+	newText: string,
+	/**  `dictionary`, `llm` or `redecode`. */
+	source: string,
+	applied: boolean,
+};
+
 export type MeetingDetail = MeetingDetail_Serialize | MeetingDetail_Deserialize;
 
 export type MeetingDetail_Deserialize = {
@@ -654,6 +814,10 @@ export type MeetingDetail_Deserialize = {
 	aiNotes?: string | null,
 	speakers: MeetingSpeaker_Deserialize[],
 	segments: MeetingSegment_Deserialize[],
+	/**  Marked changes to the recognizer text (applied or undone). */
+	corrections?: MeetingCorrection[],
+	/**  Segments grouped per speaker turn, in time order. */
+	blocks?: TranscriptBlock_Deserialize[],
 };
 
 export type MeetingDetail_Serialize = {
@@ -662,6 +826,10 @@ export type MeetingDetail_Serialize = {
 	aiNotes: string | null,
 	speakers: MeetingSpeaker_Serialize[],
 	segments: MeetingSegment_Serialize[],
+	/**  Marked changes to the recognizer text (applied or undone). */
+	corrections: MeetingCorrection[],
+	/**  Segments grouped per speaker turn, in time order. */
+	blocks: TranscriptBlock_Serialize[],
 };
 
 export type MeetingMode = 
@@ -932,6 +1100,25 @@ export type TeamsMuteSync =
 "connected" | 
 /**  Teams reports its mute button. */
 "synced";
+
+/**  Consecutive segments of one speaker shown as one block. */
+export type TranscriptBlock = TranscriptBlock_Serialize | TranscriptBlock_Deserialize;
+
+/**  Consecutive segments of one speaker shown as one block. */
+export type TranscriptBlock_Deserialize = {
+	speakerId?: number | null,
+	startMs: number | null,
+	endMs: number | null,
+	segmentIds: (number | null)[],
+};
+
+/**  Consecutive segments of one speaker shown as one block. */
+export type TranscriptBlock_Serialize = {
+	speakerId: number | null,
+	startMs: number | null,
+	endMs: number | null,
+	segmentIds: (number | null)[],
+};
 
 export type TranscriptCompletedEvent = TranscriptCompletedEvent_Serialize | TranscriptCompletedEvent_Deserialize;
 

@@ -29,3 +29,4 @@ release-assets/
 
 # moustache-cli copied in for bundling (scripts/windows/build-cli.ps1)
 apps/desktop/src-tauri/binaries/
+.claude/worktrees/

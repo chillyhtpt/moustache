@@ -45,7 +45,9 @@ pub use llm::{
 };
 pub use local_llm::{LOCAL_MODEL_LOAD_TIMEOUT, LocalLlmEngine, LocalLlmProvider};
 pub use manifest::{ModelArtifact, ModelId, ModelSpec, ResidencyTier, verified_manifest};
-pub use sherpa_ffi::{recommended_cpu_threads, resolve_runtime_library};
+pub use sherpa_ffi::{
+    DecodeDetail, ParakeetDecodingPlan, recommended_cpu_threads, resolve_runtime_library,
+};
 pub use speaker::{
     DEFAULT_SPEAKER_MATCH_MARGIN, DEFAULT_SPEAKER_MATCH_THRESHOLD, SpeakerMatch, SpeakerMatcher,
     cosine_similarity,

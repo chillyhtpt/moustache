@@ -2,6 +2,8 @@ import { downloadDir, join } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 import {
+  type CrashReportPreview_Serialize,
+  type CrashReportSaved_Serialize,
   type DiagnosticsReport_Serialize,
   type HudEdge,
   type LlmConfig_Serialize,
@@ -1031,6 +1033,84 @@ function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
             label="Follow my Teams mute button"
           />
         </SettingRow>
+        <SettingRow
+          title="Meeting language"
+          sub="The main language of your meetings. Moustache uses it to find lines that came out in the wrong language. You can change it per meeting while it records."
+        >
+          <select
+            className="select"
+            aria-label="Meeting language"
+            value={settings.meetingLanguage ?? "auto"}
+            onChange={(e) => saveSettings({ meetingLanguage: e.target.value === "auto" ? null : e.target.value })}
+          >
+            <option value="auto">Detect</option>
+            <option value="nl">Dutch</option>
+            <option value="en">English</option>
+            <option value="de">German</option>
+            <option value="fr">French</option>
+            <option value="es">Spanish</option>
+          </select>
+        </SettingRow>
+        <SettingRow
+          title="Check short lines in another language again"
+          sub="After the meeting, lines that look like the wrong language or have low confidence are decoded again with Whisper Large v3 Turbo in the meeting language. Needs Whisper installed. Runs on this PC."
+        >
+          <Toggle
+            on={settings.meetingRedecodeSuspects}
+            onChange={(v) => saveSettings({ meetingRedecodeSuspects: v })}
+            label="Check short lines again"
+          />
+        </SettingRow>
+        <SettingRow
+          title="Fix dictionary words in transcripts"
+          sub="After the meeting, words that sound like a dictionary term are replaced by that term. Every change is underlined and you can undo it."
+        >
+          <Toggle
+            on={settings.meetingDictionaryPass}
+            onChange={(v) => saveSettings({ meetingDictionaryPass: v })}
+            label="Fix dictionary words"
+          />
+        </SettingRow>
+        <SettingRow
+          title="Local AI transcript check"
+          sub="After the meeting, the local AI may replace a word or a short phrase with a dictionary term, a name or a clear spelling fix. It cannot rewrite or translate text. Every change is underlined and you can undo it. Runs on this PC."
+        >
+          <select
+            className="select"
+            aria-label="Local AI transcript check"
+            value={settings.meetingCorrectionTier ?? "off"}
+            onChange={(e) =>
+              saveSettings({
+                meetingCorrectionTier: e.target.value === "off" ? null : (e.target.value as "fast" | "balanced" | "deep"),
+              })
+            }
+          >
+            <option value="off">Off</option>
+            <option value="fast">Fast (Qwen3.5 0.8B)</option>
+            <option value="balanced">Balanced (Qwen3.5 2B)</option>
+            <option value="deep">Deep (Gemma 4 E2B)</option>
+          </select>
+        </SettingRow>
+        <SettingRow
+          title="Stop recording when the call ends"
+          sub="Moustache sees that the call ended (Teams API, the call app audio, the meeting window, or silence). You get 15 s to select Keep recording."
+        >
+          <Toggle
+            on={settings.meetingAutoStop}
+            onChange={(v) => saveSettings({ meetingAutoStop: v })}
+            label="Stop recording when the call ends"
+          />
+        </SettingRow>
+        {settings.meetingAutoStop && (
+          <NumberSetting
+            title="Stop after silence on the call and my microphone"
+            unit="seconds"
+            value={settings.meetingSilenceStopSecs}
+            min={15}
+            max={600}
+            onChange={(v) => saveSettings({ meetingSilenceStopSecs: v })}
+          />
+        )}
       </div>
       <div className="card settings-card">
         <label className="label" htmlFor="lang">
@@ -1394,6 +1474,11 @@ function UpdatesSection() {
   const [confirm, setConfirm] = useState<"models" | "uninstall" | null>(null);
   const [diag, setDiag] = useState<DiagnosticsReport_Serialize | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
+  const [diagIncludeMinidumps, setDiagIncludeMinidumps] = useState(false);
+  const [crashPreview, setCrashPreview] = useState<CrashReportPreview_Serialize | null>(null);
+  const [crashSaved, setCrashSaved] = useState<CrashReportSaved_Serialize | null>(null);
+  const [crashBusy, setCrashBusy] = useState(false);
+  const [crashIncludeDumps, setCrashIncludeDumps] = useState(false);
 
   useEffect(() => {
     void commands.getDiagnosticsReport(80).then(setDiag).catch(() => setDiag(null));
@@ -1434,12 +1519,41 @@ function UpdatesSection() {
         filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
       });
       if (!dest) return;
-      await commands.exportDiagnosticsZip(dest);
+      await commands.exportDiagnosticsZip(dest, diagIncludeMinidumps);
       toast("Diagnostic bundle saved.");
     } catch (e) {
       toast(formatError(e));
     } finally {
       setExportingDiag(false);
+    }
+  };
+
+  const prepareCrashReport = async (includeDumps: boolean) => {
+    if (crashBusy) return;
+    setCrashBusy(true);
+    setCrashSaved(null);
+    try {
+      setCrashPreview(await commands.prepareCrashReport(includeDumps));
+      setCrashIncludeDumps(includeDumps);
+    } catch (e) {
+      toast(formatError(e));
+      setCrashIncludeDumps(crashPreview?.includeMinidumps ?? false);
+    } finally {
+      setCrashBusy(false);
+    }
+  };
+
+  const sendCrashReport = async () => {
+    if (crashBusy) return;
+    setCrashBusy(true);
+    try {
+      const saved = await commands.sendCrashReport();
+      setCrashSaved(saved);
+      if (saved.browserError) toast(`Zip saved. ${saved.browserError}`);
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setCrashBusy(false);
     }
   };
 
@@ -1547,7 +1661,29 @@ function UpdatesSection() {
             >
               {exportingDiag ? "Exporting…" : "Export Diagnostic Bundle (.zip)"}
             </button>
+            <label className="row" style={{ gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={diagIncludeMinidumps}
+                disabled={exportingDiag}
+                onChange={(e) => setDiagIncludeMinidumps(e.target.checked)}
+              />
+              <span className="small">Include crash dumps (can contain fragments of dictated or meeting text)</span>
+            </label>
           </div>
+        </SettingRow>
+        <div className="divider" />
+        <SettingRow
+          title="Report a problem"
+          sub={
+            diag?.previousExitKind
+              ? `The last run ended without a clean shutdown (${diag.previousExitKind}). You see the full report before anything is sent.`
+              : "Send a crash report to the Moustache team. You see the full report before anything is sent."
+          }
+        >
+          <button type="button" className="btn btn-sm" disabled={crashBusy} onClick={() => void prepareCrashReport(false)}>
+            {crashBusy && !crashPreview ? "Preparing…" : "Send Crash Report…"}
+          </button>
         </SettingRow>
         <div className="divider" />
         <SettingRow title="Data folder" sub={info?.dataDir ?? ""}>
@@ -1579,6 +1715,71 @@ function UpdatesSection() {
         )}
       </div>
 
+      {crashPreview && (
+        <Modal
+          title="Send crash report"
+          onClose={() => {
+            setCrashPreview(null);
+            setCrashSaved(null);
+          }}
+        >
+          <p className="small muted">
+            Send opens a new issue in the private repository {crashPreview.repo} in your browser, with the text below.
+            You can edit it there before you submit. It also saves a zip file on this PC that you can drag into the
+            issue. Audio, meeting text, transcripts, history and settings are never included. User names, e-mail
+            addresses, device names and the computer name are removed.
+            {crashPreview.bodyTruncated ? " The issue text is shortened to fit in the link; the zip has everything." : ""}
+          </p>
+          <label className="row" style={{ gap: 8, cursor: "pointer", marginBottom: 12 }}>
+            <input
+              type="checkbox"
+              checked={crashIncludeDumps}
+              disabled={crashBusy || crashSaved !== null}
+              onChange={(e) => void prepareCrashReport(e.target.checked)}
+            />
+            <span className="small">Include crash dumps (can contain fragments of dictated or meeting text)</span>
+          </label>
+          <textarea
+            className="textarea"
+            readOnly
+            value={crashPreview.previewText}
+            aria-label="Crash report preview"
+            style={{ minHeight: 280, fontFamily: "monospace", fontSize: 12 }}
+          />
+          {crashSaved ? (
+            <div className="banner" style={{ marginTop: 12, marginBottom: 0, display: "block" }}>
+              <div className="small">Zip saved: {crashSaved.zipPath}</div>
+              <div className="small muted">Drag this file into the GitHub issue, then click Submit new issue.</div>
+              <div className="row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    commands.showCrashReportInFolder(crashSaved.zipPath).catch((e) => toast(formatError(e)))
+                  }
+                >
+                  <Icon name="folder" size={14} />
+                  Show in folder
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+              <button type="button" className="btn" onClick={() => setCrashPreview(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={crashBusy}
+                onClick={() => void sendCrashReport()}
+              >
+                {crashBusy ? "Sending…" : "Send"}
+              </button>
+            </div>
+          )}
+        </Modal>
+      )}
       {confirm === "models" && (
         <Modal title="Clear all downloaded models?" onClose={() => setConfirm(null)}>
           <p className="muted">

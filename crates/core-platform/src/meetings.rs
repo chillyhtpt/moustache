@@ -10,57 +10,14 @@
 //!
 //! Passive playback never uses the microphone, so it never triggers a prompt.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-/// Continuous absence of `AudioSessionStateActive` before a tracked call auto-stops (16 s, within 15-20 s).
+/// Continuous absence of an active audio session of the tracked call app before
+/// the call-end signal "app session" fires (16 s, within 15-20 s).
 pub const CALL_END_DEBOUNCE: Duration = Duration::from_secs(16);
-
-/// Debounces transient capture-session drops (mute / rejoin) before ending a tracked call.
-#[derive(Debug, Clone)]
-pub struct CallEndDebouncer {
-    threshold: Duration,
-    inactive_since: Option<Instant>,
-}
-
-impl Default for CallEndDebouncer {
-    fn default() -> Self {
-        Self::new(CALL_END_DEBOUNCE)
-    }
-}
-
-impl CallEndDebouncer {
-    pub fn new(threshold: Duration) -> Self {
-        Self {
-            threshold,
-            inactive_since: None,
-        }
-    }
-
-    /// Updates state from the latest active-call probe at `now`.
-    /// Returns `true` once `tracked_app` has no `AudioSessionStateActive` session
-    /// continuously for `>= threshold`.
-    pub fn poll_at(
-        &mut self,
-        tracked_app: &str,
-        detected: Option<&DetectedCall>,
-        now: Instant,
-    ) -> bool {
-        let still_active = detected.is_some_and(|c| c.app.eq_ignore_ascii_case(tracked_app));
-        if still_active {
-            self.inactive_since = None;
-            return false;
-        }
-        let since = *self.inactive_since.get_or_insert(now);
-        now.duration_since(since) >= self.threshold
-    }
-
-    pub fn reset(&mut self) {
-        self.inactive_since = None;
-    }
-}
 
 /// A process that currently records from a microphone.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -172,6 +129,12 @@ const MEDIA_WORDS: &[&str] = &[
     "podcast",
 ];
 
+/// True for a known browser executable or bundle ID (lowercase).
+#[cfg(target_os = "windows")]
+pub(crate) fn is_browser_exe(exe: &str) -> bool {
+    BROWSERS.contains(&exe)
+}
+
 fn domain_matches(domain: &str, suffix: &str) -> bool {
     domain == suffix || domain.ends_with(&format!(".{suffix}"))
 }
@@ -212,6 +175,165 @@ fn classify_browser(user: &MicUser) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Executable names (lowercase) of a desktop call app, by friendly name.
+/// Empty for web-only apps (Google Meet, Slack Huddle).
+pub fn call_app_exes(app: &str) -> Vec<&'static str> {
+    CALL_APPS
+        .iter()
+        .filter(|(_, name)| name.eq_ignore_ascii_case(app))
+        .map(|(exe, _)| *exe)
+        .collect()
+}
+
+/// The first known call-app executable in a process chain, starting with the
+/// process itself and then its parents. New Teams plays and records audio from
+/// `msedgewebview2.exe` children of `ms-teams.exe`, so the chain is needed to
+/// map such a session to Teams. Returns `None` when no member is a call app.
+pub fn resolve_call_app_exe<S: AsRef<str>>(chain: &[S]) -> Option<&'static str> {
+    chain.iter().find_map(|exe| {
+        let exe = exe.as_ref().to_lowercase();
+        CALL_APPS.iter().find(|(e, _)| *e == exe).map(|(e, _)| *e)
+    })
+}
+
+/// Teams main-window sections. A title that starts with one of these is the
+/// main window, not a meeting window.
+const TEAMS_MAIN_SECTIONS: &[&str] = &[
+    "activity |",
+    "chat |",
+    "teams |",
+    "calendar |",
+    "calls |",
+    "files |",
+    "apps |",
+    "onedrive |",
+    "copilot |",
+    "people |",
+    "communities |",
+    "notifications |",
+];
+
+/// True when `title` looks like the meeting window of `app` (conservative).
+///
+/// - Microsoft Teams (desktop or web): "... | Microsoft Teams" titles with
+///   "meeting" or "call" that are not a main-window section ("Chat | ...").
+/// - Zoom: "Zoom Meeting" / "Zoom Webinar".
+/// - Webex: titles with "webex" and "meeting", except the plain app window.
+/// - Google Meet (browser tab): "Meet - <code>".
+/// - Other apps: never (no reliable title).
+pub fn is_meeting_window_title(app: &str, title: &str) -> bool {
+    let t = title.trim().to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    match app {
+        "Microsoft Teams" => {
+            t.contains("microsoft teams")
+                && (t.contains("meeting") || t.contains("call"))
+                && !TEAMS_MAIN_SECTIONS.iter().any(|p| t.starts_with(p))
+                && !t.starts_with("calls")
+        }
+        "Zoom" => t.contains("zoom meeting") || t.contains("zoom webinar"),
+        "Webex" => {
+            t.contains("webex")
+                && t.contains("meeting")
+                && !matches!(t.as_str(), "webex meetings" | "cisco webex meetings")
+        }
+        "Google Meet" => t.starts_with("meet - "),
+        _ => false,
+    }
+}
+
+/// True when the app runs in a browser only, so its audio sessions belong to
+/// the browser and say nothing about the call (signal "app session" is off).
+pub fn is_web_only_app(app: &str) -> bool {
+    call_app_exes(app).is_empty()
+}
+
+/// What the call-end probe saw for the tracked app.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallAppProbe {
+    /// An active capture session of the app (or its child processes).
+    pub capture_active: bool,
+    /// An active render session of the app (or its child processes).
+    pub render_active: bool,
+    /// False when the session state is not available (web-only app, not Windows).
+    pub sessions_known: bool,
+    /// Whether a meeting window is open. `None` when the app has no title rule
+    /// or the platform cannot list windows.
+    pub meeting_window: Option<bool>,
+    /// Matching session processes, for the log ("ms-teams.exe:1234 render").
+    pub detail: String,
+}
+
+/// One audio session on an active endpoint (Windows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSessionInfo {
+    pub pid: u32,
+    /// Executable of the session process.
+    pub exe: String,
+    /// Known call-app executable of the process or one of its parents.
+    pub call_app_exe: Option<String>,
+    pub capture: bool,
+    pub active: bool,
+}
+
+/// Pure part of the call-end probe: session state and meeting window of `app`.
+pub fn evaluate_call_app(
+    app: &str,
+    sessions: Option<&[AudioSessionInfo]>,
+    titles: Option<&[String]>,
+) -> CallAppProbe {
+    let mut out = CallAppProbe::default();
+    let exes = call_app_exes(app);
+    if let Some(sessions) = sessions
+        && !exes.is_empty()
+    {
+        out.sessions_known = true;
+        let mut parts = Vec::new();
+        for s in sessions.iter().filter(|s| {
+            s.active
+                && s.call_app_exe
+                    .as_deref()
+                    .is_some_and(|e| exes.contains(&e.to_lowercase().as_str()))
+        }) {
+            if s.capture {
+                out.capture_active = true;
+            } else {
+                out.render_active = true;
+            }
+            parts.push(format!(
+                "{}:{} {}",
+                s.exe,
+                s.pid,
+                if s.capture { "capture" } else { "render" }
+            ));
+        }
+        parts.sort();
+        parts.dedup();
+        out.detail = parts.join(", ");
+    }
+    let has_rule = matches!(app, "Microsoft Teams" | "Zoom" | "Webex" | "Google Meet");
+    if has_rule && let Some(titles) = titles {
+        out.meeting_window = Some(titles.iter().any(|t| is_meeting_window_title(app, t)));
+    }
+    out
+}
+
+/// Probes session state and windows of `app` for the call-end machine.
+/// Windows only; other platforms return an empty probe.
+pub fn probe_call_app(app: &str) -> CallAppProbe {
+    #[cfg(target_os = "windows")]
+    {
+        let (sessions, titles) = crate::os::win32::call_app_state(app);
+        evaluate_call_app(app, Some(&sessions), Some(&titles))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        evaluate_call_app(app, None, None)
+    }
 }
 
 /// Applies the compound rules to the current microphone users.
@@ -364,27 +486,101 @@ mod tests {
     }
 
     #[test]
-    fn call_end_debouncer_requires_continuous_inactivity_of_15_to_20s() {
-        let mut debouncer = CallEndDebouncer::new(CALL_END_DEBOUNCE);
-        let teams = DetectedCall {
-            app: "Microsoft Teams".into(),
-        };
-        let t0 = Instant::now();
+    fn webview2_child_resolves_to_teams() {
+        assert_eq!(
+            resolve_call_app_exe(&["msedgewebview2.exe", "msedgewebview2.exe", "ms-teams.exe"]),
+            Some("ms-teams.exe")
+        );
+        assert_eq!(resolve_call_app_exe(&["Zoom.exe"]), Some("zoom.exe"));
+        // WebView2 of another app (for example new Outlook) is not a call app.
+        assert_eq!(
+            resolve_call_app_exe(&["msedgewebview2.exe", "olk.exe"]),
+            None
+        );
+        assert_eq!(resolve_call_app_exe::<&str>(&[]), None);
+    }
 
-        // Active session keeps recording.
-        assert!(!debouncer.poll_at("Microsoft Teams", Some(&teams), t0));
-        // Brief drop (< 15s) keeps recording and resets if session returns.
-        assert!(!debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(1)));
-        assert!(!debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(12)));
-        assert!(!debouncer.poll_at(
-            "Microsoft Teams",
-            Some(&teams),
-            t0 + Duration::from_secs(13)
+    #[test]
+    fn meeting_window_titles_are_conservative() {
+        let teams = "Microsoft Teams";
+        assert!(is_meeting_window_title(
+            teams,
+            "Meeting with Anna | Microsoft Teams"
         ));
+        assert!(is_meeting_window_title(
+            teams,
+            "Call with Anna | Microsoft Teams"
+        ));
+        assert!(!is_meeting_window_title(
+            teams,
+            "Chat | Meeting with Anna | Microsoft Teams"
+        ));
+        assert!(!is_meeting_window_title(teams, "Calls | Microsoft Teams"));
+        assert!(!is_meeting_window_title(
+            teams,
+            "Calendar | Calendar | Microsoft Teams"
+        ));
+        assert!(!is_meeting_window_title(
+            teams,
+            "How to call an API - Google Chrome"
+        ));
+        assert!(is_meeting_window_title("Zoom", "Zoom Meeting"));
+        assert!(!is_meeting_window_title("Zoom", "Zoom Workplace"));
+        assert!(is_meeting_window_title(
+            "Google Meet",
+            "Meet - abc-defg-hij - Google Chrome"
+        ));
+        assert!(!is_meeting_window_title(
+            "Google Meet",
+            "Google Meet - Google Chrome"
+        ));
+        assert!(!is_meeting_window_title("Webex", "Webex Meetings"));
+        assert!(!is_meeting_window_title(
+            "Slack",
+            "Huddle with Anna - Slack"
+        ));
+    }
 
-        // Sustained inactivity (>= 16s) triggers auto-stop.
-        assert!(!debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(20)));
-        assert!(!debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(34)));
-        assert!(debouncer.poll_at("Microsoft Teams", None, t0 + Duration::from_secs(36)));
+    #[test]
+    fn evaluate_call_app_uses_process_tree_sessions_and_titles() {
+        let session =
+            |exe: &str, app: Option<&str>, capture: bool, active: bool| AudioSessionInfo {
+                pid: 42,
+                exe: exe.into(),
+                call_app_exe: app.map(str::to_owned),
+                capture,
+                active,
+            };
+        let sessions = vec![
+            session("msedgewebview2.exe", Some("ms-teams.exe"), false, true),
+            session("ms-teams.exe", Some("ms-teams.exe"), true, false),
+            session("chrome.exe", None, true, true),
+        ];
+        let titles = vec!["Meeting with Anna | Microsoft Teams".to_owned()];
+        let p = evaluate_call_app("Microsoft Teams", Some(&sessions), Some(&titles));
+        assert!(p.sessions_known);
+        assert!(!p.capture_active);
+        assert!(p.render_active);
+        assert_eq!(p.meeting_window, Some(true));
+        assert_eq!(p.detail, "msedgewebview2.exe:42 render");
+
+        // Web-only apps: browser sessions say nothing about the call.
+        let p = evaluate_call_app("Google Meet", Some(&sessions), Some(&[]));
+        assert!(!p.sessions_known);
+        assert!(!p.capture_active);
+        assert_eq!(p.meeting_window, Some(false));
+        assert!(is_web_only_app("Google Meet"));
+        assert!(!is_web_only_app("Zoom"));
+
+        // No title rule: no window signal.
+        assert_eq!(
+            evaluate_call_app("Discord", Some(&sessions), Some(&titles)).meeting_window,
+            None
+        );
+        // No OS data (Linux, macOS).
+        assert_eq!(
+            evaluate_call_app("Microsoft Teams", None, None),
+            CallAppProbe::default()
+        );
     }
 }

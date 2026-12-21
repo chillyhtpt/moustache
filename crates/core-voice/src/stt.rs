@@ -16,7 +16,9 @@ use crate::chunked::{
     normalize_dictation_gain, split_16khz_into_windows,
 };
 use crate::lifecycle::{ExecutionProvider, FileModelManager, ModelLifecycleManager};
-use crate::sherpa_ffi::{SherpaOfflineApi, SherpaOfflineRecognizer};
+use crate::sherpa_ffi::{
+    DecodeDetail, ParakeetDecodingPlan, SherpaOfflineApi, SherpaOfflineRecognizer,
+};
 use crate::{DiagnosticLevel, ModelId, ResidencyTier, RuntimeDiagnostic, VoiceError};
 
 /// 25 European languages natively handled by Parakeet TDT v3.
@@ -120,13 +122,21 @@ where
 pub struct LocalParakeetStt {
     models: Arc<FileModelManager>,
     recognizer: tokio::sync::Mutex<Option<Arc<SherpaOfflineRecognizer>>>,
+    plan: ParakeetDecodingPlan,
 }
 
 impl LocalParakeetStt {
     pub fn new(models: Arc<FileModelManager>) -> Self {
+        Self::with_plan(models, ParakeetDecodingPlan::default_cpu())
+    }
+
+    /// A recognizer with another decoding plan (for example beam search with
+    /// hotwords, used by `moustache-cli bench`).
+    pub fn with_plan(models: Arc<FileModelManager>, plan: ParakeetDecodingPlan) -> Self {
         Self {
             models,
             recognizer: tokio::sync::Mutex::new(None),
+            plan,
         }
     }
 
@@ -167,10 +177,11 @@ impl LocalParakeetStt {
         let decoder = dir.join("decoder.int8.onnx");
         let joiner = dir.join("joiner.int8.onnx");
         let tokens = dir.join("tokens.txt");
+        let plan = self.plan;
         let (rec, diag) = open_with_ep_fallback("parakeet-tdt-v3", |ep| {
             let api = SherpaOfflineApi::load_default()?;
-            SherpaOfflineRecognizer::open_parakeet_tdt(
-                api, &encoder, &decoder, &joiner, &tokens, ep,
+            SherpaOfflineRecognizer::open_parakeet_tdt_with_plan(
+                api, &encoder, &decoder, &joiner, &tokens, ep, plan,
             )
         })?;
         let rec = Arc::new(rec);
@@ -204,6 +215,56 @@ impl LocalParakeetStt {
             },
             diag,
         ))
+    }
+}
+
+impl LocalParakeetStt {
+    /// Decodes one meeting segment. Segments that fit one decode call also return
+    /// token timings and log-probabilities; longer audio falls back to the
+    /// windowed decode without them.
+    pub async fn transcribe_segment(
+        &self,
+        samples_16k: &[f32],
+        request: &SttRequest,
+    ) -> Result<(TranscriptResult, Option<DecodeDetail>), VoiceError> {
+        if samples_16k.len() > CHUNK_THRESHOLD_SAMPLES {
+            return self
+                .transcribe_16khz_with_diagnostics(samples_16k, request)
+                .await
+                .map(|(r, _)| (r, None));
+        }
+        let started = Instant::now();
+        let (rec, _) = self.get_or_load().await?;
+        let mut audio = samples_16k.to_vec();
+        let hotwords = request.hotwords.clone();
+        let detail = tokio::task::spawn_blocking(move || {
+            let _ = normalize_dictation_gain(&mut audio);
+            rec.decode_16khz_detailed(&audio, &hotwords)
+        })
+        .await
+        .map_err(|e| VoiceError::Inference(e.to_string()))??;
+        Ok((
+            TranscriptResult {
+                text: detail.text.clone(),
+                detected_language: detail
+                    .lang
+                    .clone()
+                    .or_else(|| request.language_hint.clone()),
+                provider_id: self.id().to_owned(),
+                latency_ms: started.elapsed().as_millis() as u64,
+            },
+            Some(detail),
+        ))
+    }
+}
+
+impl LocalWhisperTurboStt {
+    /// True when the Whisper weights are on disk. Post-call passes use Whisper
+    /// only then; they never start a download.
+    pub fn is_installed(&self) -> bool {
+        self.models
+            .installed_primary_file(ModelId::WhisperLargeV3TurboInt8)
+            .is_some()
     }
 }
 

@@ -32,7 +32,7 @@ pub use file_decode::{
 pub use loopback::AecProcessor;
 #[cfg(feature = "phase3-meetings")]
 pub use meeting::{
-    MeetingCaptureConfig, MeetingCaptureHandle, MeetingCaptureMode, MeetingFrame,
+    MeetingActivity, MeetingCaptureConfig, MeetingCaptureHandle, MeetingCaptureMode, MeetingFrame,
     start_meeting_capture,
 };
 pub use recovery::{

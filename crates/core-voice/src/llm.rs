@@ -145,6 +145,8 @@ pub enum LlmTask {
     AppRuleFormatting,
     CorrectionDisambiguation,
     MeetingNotesSummary,
+    /// Post-call transcript correction: JSON replacements only (schema-constrained).
+    TranscriptCorrection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -493,7 +495,10 @@ const FEW_SHOT: &[(&str, &str)] = &[
 pub fn build_messages(request: &LlmRequest) -> serde_json::Value {
     let mut messages = vec![json!({"role": "system", "content": request.system_prompt})];
     // The dictation examples only fit clean-up tasks, never meeting notes.
-    if request.task != LlmTask::MeetingNotesSummary {
+    if !matches!(
+        request.task,
+        LlmTask::MeetingNotesSummary | LlmTask::TranscriptCorrection
+    ) {
         for (user, assistant) in FEW_SHOT {
             messages.push(json!({"role": "user", "content": user}));
             messages.push(json!({"role": "assistant", "content": assistant}));

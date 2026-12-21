@@ -27,6 +27,39 @@ static LOG_WRITER: OnceLock<Mutex<RollingFileWriter>> = OnceLock::new();
 static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
 static APP_META: OnceLock<(String, String)> = OnceLock::new();
 static STARTUP_UNCLEAN: OnceLock<bool> = OnceLock::new();
+static STARTUP_EXIT_KIND: OnceLock<Option<UncleanExitKind>> = OnceLock::new();
+
+/// Best-effort cause of a previous run that ended without a clean shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncleanExitKind {
+    /// A Rust panic report (`crash_*.txt`, "Rust Panic") was written during that session.
+    Panic,
+    /// A native crash: a minidump, a Win32 SEH report, or a WER event 1000/1001.
+    NativeCrash { minidump: bool },
+    /// No crash evidence: the process was killed, the PC lost power, or the OS shut down.
+    Unknown,
+}
+
+impl UncleanExitKind {
+    /// Short machine-readable value used in the diagnostics summary and crash reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Panic => "panic",
+            Self::NativeCrash { .. } => "native_crash",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Value with a short hint, used in the startup WARN log line.
+    pub fn log_label(self) -> &'static str {
+        match self {
+            Self::Panic => "panic",
+            Self::NativeCrash { minidump: true } => "native_crash(minidump)",
+            Self::NativeCrash { minidump: false } => "native_crash(no minidump)",
+            Self::Unknown => "unknown(killed or power loss)",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +68,12 @@ struct SessionLock {
     started_at_unix: i64,
     version: String,
     clean_exit: bool,
+    /// Written at startup so other processes (`moustache-cli diagnostics`) can report
+    /// how the run before this session ended.
+    #[serde(default)]
+    previous_unclean_exit: bool,
+    #[serde(default)]
+    previous_exit_kind: Option<String>,
 }
 
 /// Sanitized diagnostics report shared by Settings UI, `moustache-cli diagnostics`,
@@ -46,6 +85,8 @@ pub struct DiagnosticsReport {
     pub os: String,
     pub logs_dir: String,
     pub previous_unclean_exit: bool,
+    /// `panic`, `native_crash` or `unknown` when `previous_unclean_exit` is true.
+    pub previous_exit_kind: Option<String>,
     pub has_unacknowledged_crash: bool,
     pub latest_crash_summary: Option<String>,
     pub latest_crash_file: Option<String>,
@@ -313,21 +354,30 @@ pub fn init_logging_and_crash_hooks(data_root: &Path, app_name: &str, app_versio
         None
     };
     let unclean = track_session && prev_lock.as_ref().is_some_and(|l| !l.clean_exit);
-    let _ = STARTUP_UNCLEAN.set(unclean);
+    let mut exit_kind = None;
 
     if track_session {
+        let _ = STARTUP_UNCLEAN.set(unclean);
+        if unclean && let Some(prev) = prev_lock.as_ref() {
+            let wer_found = harvest_wer_events_for_crash(&logs_dir, prev.started_at_unix);
+            exit_kind = Some(classify_unclean_exit(
+                &logs_dir,
+                prev.started_at_unix,
+                wer_found,
+            ));
+        }
+        let _ = STARTUP_EXIT_KIND.set(exit_kind);
         let now = Utc::now().timestamp();
         let new_lock = SessionLock {
             pid: std::process::id(),
             started_at_unix: now,
             version: app_version.to_owned(),
             clean_exit: false,
+            previous_unclean_exit: unclean,
+            previous_exit_kind: exit_kind.map(|k| k.as_str().to_owned()),
         };
         if let Ok(json) = serde_json::to_string_pretty(&new_lock) {
             let _ = fs::write(logs_dir.join(SESSION_LOCK_FILE), json);
-        }
-        if unclean && let Some(prev) = prev_lock {
-            harvest_wer_events_for_crash(&logs_dir, prev.started_at_unix);
         }
     }
 
@@ -342,16 +392,82 @@ pub fn init_logging_and_crash_hooks(data_root: &Path, app_name: &str, app_versio
         previous_unclean_exit = unclean,
         "logging initialized"
     );
+    if let Some(kind) = exit_kind {
+        tracing::warn!(
+            "previous run ended without clean shutdown kind={}",
+            kind.log_label()
+        );
+    }
     unclean
+}
+
+/// Classifies how the previous session ended from the crash artifacts written during
+/// it (files in `logs_dir` modified at or after `session_started_unix`).
+pub fn classify_unclean_exit(
+    logs_dir: &Path,
+    session_started_unix: i64,
+    wer_event_found: bool,
+) -> UncleanExitKind {
+    let since = session_started_unix.saturating_sub(5);
+    let mut panic_file = false;
+    let mut seh_file = false;
+    let mut minidump = false;
+    if let Ok(entries) = fs::read_dir(logs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with("crash_") || name.starts_with("crash_wer_") {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if mtime < since {
+                continue;
+            }
+            if name.ends_with(".dmp") {
+                minidump = true;
+            } else if name.ends_with(".txt") {
+                let head = fs::read_to_string(&path).unwrap_or_default();
+                let first = head.lines().next().unwrap_or("");
+                if first.contains("Rust Panic") {
+                    panic_file = true;
+                } else if first.contains("Win32 SEH") {
+                    seh_file = true;
+                }
+            }
+        }
+    }
+    if panic_file {
+        UncleanExitKind::Panic
+    } else if minidump || seh_file || wer_event_found {
+        UncleanExitKind::NativeCrash { minidump }
+    } else {
+        UncleanExitKind::Unknown
+    }
+}
+
+/// Sets the session marker back to "running" when a planned exit (for example the
+/// updater installer) did not happen after `mark_clean_exit`.
+pub fn mark_session_running(data_root: &Path) {
+    set_session_clean_exit(data_root, false);
 }
 
 /// Marks the active session as cleanly exited so the next startup does not trigger crash recovery.
 pub fn mark_clean_exit(data_root: &Path) {
+    set_session_clean_exit(data_root, true);
+}
+
+fn set_session_clean_exit(data_root: &Path, clean: bool) {
     let lock_path = data_root.join("logs").join(SESSION_LOCK_FILE);
     if let Ok(raw) = fs::read_to_string(&lock_path)
         && let Ok(mut lock) = serde_json::from_str::<SessionLock>(&raw)
     {
-        lock.clean_exit = true;
+        lock.clean_exit = clean;
         if let Ok(json) = serde_json::to_string_pretty(&lock) {
             let _ = fs::write(&lock_path, json);
         }
@@ -388,11 +504,12 @@ fn install_panic_hook() {
                  Thread: {tname}\n\
                  Location: {loc}\n\
                  Message: {msg}\n\n\
-                 Backtrace:\n{bt}\n",
+                 Backtrace:\n{bt}\n{raw}",
                 ts = Utc::now().to_rfc3339(),
                 os = std::env::consts::OS,
                 arch = std::env::consts::ARCH,
                 msg = redact_sensitive_text(&payload),
+                raw = raw_stack_frames_report(),
             );
             if let Some(dir) = CRASH_DIR.get() {
                 let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
@@ -433,8 +550,10 @@ fn install_windows_seh_filter() {
                  Timestamp: {ts}\n\
                  App: {app} v{ver}\n\
                  ExceptionCode: 0x{code:08x}\n\
-                 ExceptionAddress: 0x{addr:016x}\n",
+                 ExceptionAddress: 0x{addr:016x}\n\
+                 ExceptionModule: {module}\n",
                 ts = Utc::now().to_rfc3339(),
+                module = module_offset_of(addr),
             );
             let _ = fs::write(dir.join(format!("crash_{stamp}.txt")), txt);
             let dmp_path = dir.join(format!("crash_{stamp}.dmp"));
@@ -446,6 +565,78 @@ fn install_windows_seh_filter() {
     unsafe {
         let _ = SetUnhandledExceptionFilter(Some(seh_filter));
     }
+}
+
+/// Raw return addresses of the current stack as `module+0xoffset` lines, so release
+/// builds without symbols can be symbolicated later with the matching `.pdb` files.
+/// Windows only (`RtlCaptureStackBackTrace`); other platforms return an empty string.
+fn raw_stack_frames_report() -> String {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::core::PCWSTR;
+
+        let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); 62];
+        // SAFETY: the buffer is valid for `frames.len()` entries.
+        let count = unsafe { RtlCaptureStackBackTrace(1, &mut frames, None) } as usize;
+        // SAFETY: a null module name returns the handle (base address) of the main executable.
+        let exe_base = unsafe { GetModuleHandleW(PCWSTR::null()) }
+            .map(|h| h.0 as usize)
+            .unwrap_or(0);
+        let mut out = format!(
+            "Raw frames (module+offset):\nExecutable: {}\n",
+            module_offset_of(exe_base)
+        );
+        for (idx, ip) in frames.iter().take(count).enumerate() {
+            let _ = writeln!(out, "  #{idx:02} {}", module_offset_of(*ip as usize));
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
+
+/// Formats an address as `module.dll+0xoffset (base 0x...)`. Only the module file name is
+/// used, never the full path (it can contain the Windows user name).
+#[cfg(windows)]
+fn module_offset_of(addr: usize) -> String {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    use windows::core::PCWSTR;
+
+    if addr == 0 {
+        return "unknown".to_owned();
+    }
+    let mut module = HMODULE::default();
+    // SAFETY: FROM_ADDRESS interprets the name pointer as an address inside a module;
+    // UNCHANGED_REFCOUNT means no handle must be released.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(addr as *const u16),
+            &mut module,
+        )
+    }
+    .is_ok();
+    if !found || module.0.is_null() {
+        return format!("unknown+0x{addr:x}");
+    }
+    let base = module.0 as usize;
+    let mut buf = [0u16; 520];
+    // SAFETY: `buf` is a valid output buffer; the module handle came from the call above.
+    let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
+    let full = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+    let name = full.rsplit(['\\', '/']).next().unwrap_or("unknown");
+    format!(
+        "{name}+0x{off:x} (base 0x{base:x})",
+        off = addr.saturating_sub(base)
+    )
 }
 
 #[cfg(windows)]
@@ -594,7 +785,8 @@ pub fn parse_wer_event_output(raw: &str) -> Vec<WerCrashEntry> {
     out
 }
 
-fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) {
+/// Returns true when at least one matching WER event was found and saved.
+fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) -> bool {
     #[cfg(windows)]
     {
         use windows::Win32::System::EventLog::{
@@ -630,7 +822,7 @@ fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) {
                 EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
             )
         }) else {
-            return;
+            return false;
         };
         let query_handle = EvtGuard(raw_handle);
 
@@ -639,7 +831,7 @@ fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) {
         if unsafe { EvtNext(query_handle.0, &mut events, 1000, 0, &mut returned) }.is_err()
             || returned == 0
         {
-            return;
+            return false;
         }
 
         let mut entries = Vec::new();
@@ -684,7 +876,10 @@ fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) {
             }
         }
 
-        if !entries.is_empty() {
+        if entries.is_empty() {
+            return false;
+        }
+        {
             let mut report = format!(
                 "Moustache Windows Event Log Crash Harvest (Event ID 1000/1001)\nHarvested: {}\n\n",
                 Utc::now().to_rfc3339()
@@ -697,10 +892,12 @@ fn harvest_wer_events_for_crash(logs_dir: &Path, since_unix: i64) {
             let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
             let _ = fs::write(logs_dir.join(format!("crash_wer_{stamp}.txt")), report);
         }
+        true
     }
     #[cfg(not(windows))]
     {
         let _ = (logs_dir, since_unix);
+        false
     }
 }
 
@@ -802,7 +999,23 @@ pub fn collect_diagnostics_report(
     tail_lines: usize,
 ) -> DiagnosticsReport {
     let logs_dir = data_root.join("logs");
-    let previous_unclean_exit = STARTUP_UNCLEAN.get().copied().unwrap_or(false);
+    // The desktop app knows the startup result in memory. Other processes (the CLI)
+    // read what the desktop app wrote into the session marker at its startup.
+    let (previous_unclean_exit, previous_exit_kind) = match STARTUP_UNCLEAN.get() {
+        Some(&unclean) => (
+            unclean,
+            STARTUP_EXIT_KIND
+                .get()
+                .copied()
+                .flatten()
+                .map(|k| k.as_str().to_owned()),
+        ),
+        None => fs::read_to_string(logs_dir.join(SESSION_LOCK_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SessionLock>(&raw).ok())
+            .map(|lock| (lock.previous_unclean_exit, lock.previous_exit_kind))
+            .unwrap_or((false, None)),
+    };
 
     let mut crash_files: Vec<(i64, String, PathBuf)> = Vec::new();
     let mut log_files: Vec<(i64, PathBuf)> = Vec::new();
@@ -876,6 +1089,7 @@ pub fn collect_diagnostics_report(
         os: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
         logs_dir: logs_dir.display().to_string(),
         previous_unclean_exit,
+        previous_exit_kind,
         has_unacknowledged_crash,
         latest_crash_summary,
         latest_crash_file,
@@ -912,15 +1126,18 @@ pub fn acknowledge_crash_banner(data_root: &Path, report: &DiagnosticsReport) {
 
 /// Exports a sanitized diagnostic ZIP bundle (`logs/*.log`, crash/WER reports, `status.json`).
 /// Never includes SQLite databases, transcripts, `.pcm` recordings, or API keys.
+/// Minidumps (`.dmp`) can hold raw memory, so they are copied only when `include_minidumps` is true.
 pub fn export_diagnostic_bundle(
     data_root: &Path,
     dest_zip: &Path,
     status_json: &serde_json::Value,
+    include_minidumps: bool,
 ) -> Result<u64, std::io::Error> {
     let logs_dir = data_root.join("logs");
     if let Some(parent) = dest_zip.parent() {
         fs::create_dir_all(parent)?;
     }
+    let ctx = crate::crash_report::RedactionContext::from_env();
     let file = File::create(dest_zip)?;
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -940,9 +1157,10 @@ pub fn export_diagnostic_bundle(
             if name.ends_with(".log") || (name.starts_with("crash_") && name.ends_with(".txt")) {
                 if let Ok(raw) = fs::read_to_string(&path) {
                     zip.start_file(format!("logs/{name}"), opts)?;
-                    zip.write_all(redact_sensitive_text(&raw).as_bytes())?;
+                    zip.write_all(crate::crash_report::redact_report_text(&raw, &ctx).as_bytes())?;
                 }
-            } else if name.starts_with("crash_")
+            } else if include_minidumps
+                && name.starts_with("crash_")
                 && name.ends_with(".dmp")
                 && let Ok(meta) = entry.metadata()
                 && meta.len() <= 16 * 1024 * 1024
@@ -1045,6 +1263,7 @@ Response: Not available
             dir.path(),
             &zip_path,
             &serde_json::json!({"version": "2.4.2", "clipboard": "do not include"}),
+            false,
         )
         .expect("export bundle");
         assert!(bytes > 0);
@@ -1076,6 +1295,46 @@ Response: Not available
             .read_to_string(&mut log_content)
             .expect("read log");
         assert!(!log_content.contains("must never leak"));
+    }
+
+    #[test]
+    fn diagnostic_bundle_includes_minidump_only_when_opted_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).expect("logs");
+        fs::write(
+            logs.join("crash_20261221T110000Z.txt"),
+            "Moustache Crash Report (Win32 SEH)\nExceptionCode: 0xc0000005\n",
+        )
+        .expect("crash");
+        fs::write(logs.join("crash_20261221T110000Z.dmp"), b"MDMP_RAW_MEMORY").expect("dmp");
+        let status = serde_json::json!({"version": "2.4.9"});
+
+        let names_of = |zip_path: &Path| -> Vec<String> {
+            let mut archive =
+                ZipArchive::new(File::open(zip_path).expect("open zip")).expect("zip");
+            (0..archive.len())
+                .map(|i| {
+                    archive
+                        .by_index(i)
+                        .expect("entry")
+                        .name()
+                        .expect("utf8 name")
+                        .into_owned()
+                })
+                .collect()
+        };
+
+        let without = dir.path().join("without.zip");
+        export_diagnostic_bundle(dir.path(), &without, &status, false).expect("export without");
+        let names = names_of(&without);
+        assert!(names.contains(&"logs/crash_20261221T110000Z.txt".to_owned()));
+        assert!(!names.iter().any(|n| n.ends_with(".dmp")));
+
+        let with = dir.path().join("with.zip");
+        export_diagnostic_bundle(dir.path(), &with, &status, true).expect("export with");
+        let names = names_of(&with);
+        assert!(names.contains(&"logs/crash_20261221T110000Z.dmp".to_owned()));
     }
 
     #[test]
@@ -1126,6 +1385,85 @@ Response: Not available
 
         let other = "<Event><System><EventID>1000</EventID><TimeCreated SystemTime='2026-12-03T10:00:00.000Z'/></System><EventData><Data>notepad.exe</Data></EventData></Event>";
         assert!(parse_wer_xml_event(other).is_none());
+    }
+
+    #[test]
+    fn classifies_unclean_exit_from_session_crash_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path();
+        let started = Utc::now().timestamp() - 60;
+        assert_eq!(
+            classify_unclean_exit(logs, started, false),
+            UncleanExitKind::Unknown
+        );
+        assert_eq!(
+            classify_unclean_exit(logs, started, true),
+            UncleanExitKind::NativeCrash { minidump: false }
+        );
+        fs::write(
+            logs.join("crash_20261221T100000Z.txt"),
+            "Moustache Crash Report (Win32 SEH)\nExceptionCode: 0xc0000005\n",
+        )
+        .expect("seh");
+        fs::write(logs.join("crash_20261221T100000Z.dmp"), b"MDMP").expect("dmp");
+        let kind = classify_unclean_exit(logs, started, false);
+        assert_eq!(kind, UncleanExitKind::NativeCrash { minidump: true });
+        assert_eq!(kind.as_str(), "native_crash");
+        assert_eq!(kind.log_label(), "native_crash(minidump)");
+        // Files from before the session started do not count.
+        assert_eq!(
+            classify_unclean_exit(logs, Utc::now().timestamp() + 600, false),
+            UncleanExitKind::Unknown
+        );
+        fs::write(
+            logs.join("crash_20261221T100001Z.txt"),
+            "Moustache Crash Report (Rust Panic)\nMessage: boom\n",
+        )
+        .expect("panic");
+        assert_eq!(
+            classify_unclean_exit(logs, started, false),
+            UncleanExitKind::Panic
+        );
+        assert_eq!(
+            UncleanExitKind::Unknown.log_label(),
+            "unknown(killed or power loss)"
+        );
+    }
+
+    #[test]
+    fn clean_exit_marker_round_trip_and_cli_reads_previous_exit_kind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).expect("logs");
+        let lock = SessionLock {
+            pid: 1,
+            started_at_unix: 0,
+            version: "2.4.9".into(),
+            clean_exit: false,
+            previous_unclean_exit: true,
+            previous_exit_kind: Some("panic".into()),
+        };
+        fs::write(
+            logs.join(SESSION_LOCK_FILE),
+            serde_json::to_string(&lock).expect("json"),
+        )
+        .expect("lock");
+        mark_clean_exit(dir.path());
+        let read = |p: &Path| -> SessionLock {
+            serde_json::from_str(&fs::read_to_string(p).expect("read")).expect("parse")
+        };
+        assert!(read(&logs.join(SESSION_LOCK_FILE)).clean_exit);
+        mark_session_running(dir.path());
+        assert!(!read(&logs.join(SESSION_LOCK_FILE)).clean_exit);
+
+        // Old markers without the new fields still parse.
+        let legacy = r#"{"pid":1,"startedAtUnix":0,"version":"2.4.7","cleanExit":false}"#;
+        assert!(serde_json::from_str::<SessionLock>(legacy).is_ok());
+
+        // Test processes never set STARTUP_UNCLEAN, so the marker file is used.
+        let report = collect_diagnostics_report(dir.path(), "2.4.9", 5);
+        assert!(report.previous_unclean_exit);
+        assert_eq!(report.previous_exit_kind.as_deref(), Some("panic"));
     }
 
     #[test]

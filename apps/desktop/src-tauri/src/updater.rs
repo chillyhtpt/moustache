@@ -116,8 +116,8 @@ pub async fn install_update(
     let mut downloaded: u64 = 0;
     let progress_app = app.clone();
     let finish_app = app.clone();
-    update
-        .download_and_install(
+    let bytes = update
+        .download(
             move |chunk, total| {
                 downloaded = downloaded.saturating_add(chunk as u64);
                 let _ = UpdateProgressEvent {
@@ -138,6 +138,24 @@ pub async fn install_update(
         )
         .await
         .map_err(|e| e.to_string())?;
-    // Windows exits inside `download_and_install`; other platforms restart here.
+
+    // The Windows installer path ends the process with `std::process::exit` and
+    // `restart()` does not emit `RunEvent::Exit`, so the clean-exit marker is written
+    // here. Otherwise the next start reports `previous_unclean_exit=true`.
+    let flushed = match app.try_state::<Arc<crate::meetings::MeetingEngine>>() {
+        Some(engine) => engine.stop_and_flush_on_exit().await,
+        None => true,
+    };
+    if flushed {
+        core_platform::mark_clean_exit(&runtime.data_root);
+        tracing::info!("update downloaded; clean exit marked before installer restart");
+    }
+    // Windows exits inside `install`; other platforms restart below.
+    if let Err(err) = update.install(&bytes) {
+        if flushed {
+            core_platform::mark_session_running(&runtime.data_root);
+        }
+        return Err(err.to_string());
+    }
     app.restart();
 }

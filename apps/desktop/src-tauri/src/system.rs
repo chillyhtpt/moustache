@@ -188,6 +188,7 @@ pub async fn export_diagnostics_zip(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     dest_path: String,
+    include_minidumps: bool,
 ) -> Result<f64, String> {
     let version = app.package_info().version.to_string();
     let root = runtime.data_root.clone();
@@ -206,12 +207,90 @@ pub async fn export_diagnostics_zip(
         "hookHealth": hook_health,
     });
     tokio::task::spawn_blocking(move || {
-        export_diagnostic_bundle(&root, Path::new(&dest_path), &status_json)
+        export_diagnostic_bundle(
+            &root,
+            Path::new(&dest_path),
+            &status_json,
+            include_minidumps,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
     .map(|bytes| bytes as f64)
     .map_err(|e| e.to_string())
+}
+
+/// The report shown in the last preview. Send uses exactly this content.
+static CRASH_REPORT_PREVIEW: std::sync::Mutex<Option<core_platform::CrashReportBundle>> =
+    std::sync::Mutex::new(None);
+
+/// Builds a redacted crash report preview. Nothing leaves the PC.
+/// `include_minidumps` adds Windows crash dumps (opt-in, default off).
+#[tauri::command]
+#[specta::specta]
+pub async fn prepare_crash_report(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    include_minidumps: bool,
+) -> Result<core_platform::CrashReportPreview, String> {
+    let root = runtime.data_root.clone();
+    let version = app.package_info().version.to_string();
+    let bundle = tokio::task::spawn_blocking(move || {
+        core_platform::build_crash_report(
+            &root,
+            &version,
+            &core_platform::RedactionContext::from_env(),
+            include_minidumps,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let preview = bundle.preview.clone();
+    *CRASH_REPORT_PREVIEW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(bundle);
+    Ok(preview)
+}
+
+/// Saves the previewed report as a zip (Downloads, else logs folder) and opens the
+/// prefilled GitHub issue page in the browser. Only runs when the user clicks Send.
+#[tauri::command]
+#[specta::specta]
+pub async fn send_crash_report(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<core_platform::CrashReportSaved, String> {
+    let bundle = CRASH_REPORT_PREVIEW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "Open the crash report preview first.".to_owned())?;
+    let root = runtime.data_root.clone();
+    let mut saved = tokio::task::spawn_blocking(move || {
+        let dest = core_platform::crash_report_dest_dir(&root);
+        core_platform::write_crash_report_zip(&bundle, &dest)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if let Err(err) = core_platform::open_crash_issue_in_browser(&saved.issue_url) {
+        saved.browser_error = Some(err);
+    }
+    Ok(saved)
+}
+
+/// Shows a saved crash report zip in the file manager.
+#[tauri::command]
+#[specta::specta]
+pub async fn show_crash_report_in_folder(zip_path: String) -> Result<(), String> {
+    let path = PathBuf::from(zip_path);
+    let is_report = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("moustache-crash-report-") && n.ends_with(".zip"));
+    if !is_report {
+        return Err("Not a crash report file.".to_owned());
+    }
+    core_platform::reveal_in_file_manager(&path)
 }
 
 #[tauri::command]

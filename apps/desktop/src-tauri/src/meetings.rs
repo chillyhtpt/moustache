@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use core_audio::{
-    MeetingCaptureConfig, MeetingCaptureHandle, MeetingCaptureMode, MeetingFrame,
+    MeetingActivity, MeetingCaptureConfig, MeetingCaptureHandle, MeetingCaptureMode, MeetingFrame,
     start_meeting_capture,
 };
 use core_context::{
@@ -26,7 +26,8 @@ use core_context::{
     format_transcript, rank_hotwords,
 };
 use core_platform::{
-    CALL_END_DEBOUNCE, CallEndDebouncer, DetectedCall, HudState, NativeHud, probe_active_call,
+    CallAppProbe, CallEndConfig, CallEndEvent, CallEndMachine, CallEndSignal, DetectedCall,
+    HudState, NativeHud, Observation, probe_active_call, probe_call_app,
 };
 use core_voice::{
     DiarizationTurn, DiarizeOptions, LlmPreset, LlmProvider, LocalLlmProvider, MeetingModels,
@@ -88,7 +89,15 @@ fn pad_for_stt(samples: &[f32]) -> Vec<f32> {
 /// Clean exit flush timeout when quitting Moustache during an active meeting.
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const DETECT_INTERVAL: Duration = Duration::from_secs(4);
+/// Detector tick while a call-end stop is armed (the 15 s grace needs a finer clock).
+const ARMED_TICK: Duration = Duration::from_secs(1);
+/// A manual meeting adopts a detected call app only this soon after its start.
+const ADOPT_APP_WINDOW: Duration = Duration::from_secs(120);
+/// Settings key of the one-time "turn on the Teams API" hint.
+const TEAMS_API_HINT_KEY: &str = "teams_api_hint_shown";
 pub const CALL_PROMPT_LABEL: &str = "call-prompt";
+/// Small window with "Meeting ended. Stopping in 15 s." and Keep recording.
+pub const CALL_END_LABEL: &str = "call-end";
 /// Toggles the meeting mic mute while a meeting records.
 pub const MIC_MUTE_SHORTCUT: &str = "CommandOrControl+Alt+M";
 
@@ -107,6 +116,8 @@ pub struct ActiveMeetingInfo {
     /// The mute comes from the Teams mute button.
     pub muted_by_teams: bool,
     pub teams_sync: TeamsMuteSync,
+    /// Show the one-time hint to turn on the Teams third-party app API.
+    pub teams_api_hint: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
@@ -155,27 +166,32 @@ struct ActiveMeeting {
     capture: MeetingCaptureHandle,
     worker: std::thread::JoinHandle<()>,
     jobs: tokio::sync::mpsc::UnboundedSender<Job>,
-    auto_stop: bool,
-    tracked_app: Option<String>,
+    /// `None` when auto-stop is off or the meeting is in person.
+    call_end: Option<CallEndTracker>,
 }
 
+/// Auto-stop state of the running meeting (decision logic: [`CallEndMachine`]).
+struct CallEndTracker {
+    machine: CallEndMachine,
+    started: Instant,
+    /// Call app whose sessions and windows are probed (`None`: audio signal only).
+    tracked_app: Option<String>,
+    last_activity: MeetingActivity,
+    hint_checked: bool,
+}
+
+impl CallEndTracker {
+    fn uses_teams_api(&self) -> bool {
+        self.tracked_app
+            .as_deref()
+            .is_none_or(|a| a == "Microsoft Teams")
+    }
+}
+
+#[derive(Default)]
 struct DetectorState {
     prompted_for: Option<String>,
     misses: u32,
-    call_end: CallEndDebouncer,
-    /// Last seen remote-audio activity count of the running meeting.
-    last_remote_activity: u64,
-}
-
-impl Default for DetectorState {
-    fn default() -> Self {
-        Self {
-            prompted_for: None,
-            misses: 0,
-            call_end: CallEndDebouncer::new(CALL_END_DEBOUNCE),
-            last_remote_activity: 0,
-        }
-    }
 }
 
 pub struct MeetingEngine {
@@ -419,7 +435,6 @@ impl MeetingEngine {
         self: &Arc<Self>,
         mode: MeetingMode,
         source_app: Option<String>,
-        auto_stop: bool,
     ) -> Result<ActiveMeetingInfo, String> {
         let mut guard = self.active.lock().await;
         if let Some(active) = guard.as_ref() {
@@ -479,6 +494,7 @@ impl MeetingEngine {
         let vad_model = vad_model.exists().then_some(vad_model);
 
         let teams_sync = settings.meeting_teams_mute_sync && mode == MeetingMode::OnlineCall;
+        let auto_stop = settings.meeting_auto_stop && mode == MeetingMode::OnlineCall;
         self.mute.reset(teams_sync);
         let mute = Arc::clone(&self.mute);
         let (jobs_tx, jobs_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
@@ -539,9 +555,13 @@ impl MeetingEngine {
             mic_muted: false,
             muted_by_teams: false,
             teams_sync: TeamsMuteSync::Off,
+            teams_api_hint: false,
         };
         let info = self.with_mute(info);
-        let teams_task = teams_sync.then(|| {
+        // The Teams API connection also feeds the call-end detector (isInMeeting).
+        let use_teams_api = teams_sync
+            || (auto_stop && source_app.as_deref().is_none_or(|a| a == "Microsoft Teams"));
+        let teams_task = use_teams_api.then(|| {
             let this = Arc::clone(self);
             let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let this = Arc::clone(&this);
@@ -557,19 +577,29 @@ impl MeetingEngine {
         tauri::async_runtime::spawn(async move {
             this.job_loop(id, mode, you, jobs_rx, remote_counter).await;
         });
-        {
-            let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
-            st.call_end.reset();
-            st.last_remote_activity = 0;
-        }
+        let call_end = auto_stop.then(|| {
+            let cfg = CallEndConfig::with_silence_secs(settings.meeting_silence_stop_secs);
+            tracing::info!(
+                meeting_id = id,
+                app = source_app.as_deref().unwrap_or("none"),
+                silence_stop_s = cfg.silence_stop.as_secs(),
+                "call-end: auto-stop tracking started"
+            );
+            CallEndTracker {
+                machine: CallEndMachine::new(cfg),
+                started: Instant::now(),
+                tracked_app: source_app.clone(),
+                last_activity: capture.activity(),
+                hint_checked: false,
+            }
+        });
         *guard = Some(ActiveMeeting {
             _teams_sync: teams_task,
             info: info.clone(),
             capture,
             worker,
             jobs: jobs_tx,
-            auto_stop,
-            tracked_app: if auto_stop { source_app } else { None },
+            call_end,
         });
         drop(guard);
         self.register_mute_shortcut();
@@ -582,10 +612,7 @@ impl MeetingEngine {
         let Some(active) = self.active.lock().await.take() else {
             return Ok(None);
         };
-        {
-            let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
-            st.call_end.reset();
-        }
+        self.close_call_end_prompt();
         let id = active.info.id;
         self.unregister_mute_shortcut();
         self.emit_state(None);
@@ -722,24 +749,30 @@ impl MeetingEngine {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let dict = self.runtime.db.list_dictionary().unwrap_or_default();
+        let language = self
+            .runtime
+            .db
+            .meeting_language(id)
+            .ok()
+            .flatten()
+            .or_else(|| settings.meeting_language.clone())
+            .or_else(|| settings.language_hint.clone());
         let req = SttRequest {
-            language_hint: settings.language_hint.clone(),
+            language_hint: language,
             hotwords: rank_hotwords(&dict, &[]),
         };
         let audio = pad_for_stt(&seg.samples);
         let stt = if supports_parakeet_language(req.language_hint.as_deref()) {
-            self.runtime
-                .parakeet
-                .transcribe_16khz_with_diagnostics(&audio, &req)
-                .await
+            self.runtime.parakeet.transcribe_segment(&audio, &req).await
         } else {
             self.runtime
                 .whisper_turbo
                 .transcribe_16khz_with_diagnostics(&audio, &req)
                 .await
+                .map(|(r, _)| (r, None))
         };
-        let text = match stt {
-            Ok((t, _)) => clean_fillers(&t.text),
+        let (text, detail) = match stt {
+            Ok((t, d)) => (clean_fillers(&t.text), d),
             Err(err) => {
                 tracing::warn!("meeting STT failed: {err}");
                 return;
@@ -748,20 +781,42 @@ impl MeetingEngine {
         if text.trim().is_empty() {
             return;
         }
+        // Word timings in meeting time: the decoded audio starts STT_EDGE_PADDING
+        // samples before the segment.
+        let words_json = detail.and_then(|d| {
+            let pad_ms = (STT_EDGE_PADDING / 16) as i64;
+            let words = core_meetings::quality::words_from_tokens(
+                &d.tokens,
+                &d.timestamps,
+                d.log_probs.as_deref(),
+                seg.start_ms - pad_ms,
+                seg.end_ms,
+            );
+            (!words.is_empty())
+                .then(|| serde_json::to_string(&words).ok())
+                .flatten()
+        });
 
         let speaker = if mode == MeetingMode::OnlineCall && stream == Stream::Mic {
-            speakers.you.clone()
+            self.mic_speaker(id, &seg.samples, speakers, enrolled).await
         } else {
-            self.resolve_remote_speaker(id, &seg.samples, speakers, enrolled)
+            self.resolve_remote_speaker(id, mode, &seg.samples, speakers, enrolled)
                 .await
         };
         let Some(speaker) = speaker else { return };
-        match self.runtime.db.insert_meeting_segment(
+        let channel = match (mode, stream) {
+            (MeetingMode::OnlineCall, Stream::Mic) => "mic",
+            (MeetingMode::OnlineCall, Stream::Remote) => "remote",
+            (MeetingMode::InPerson, _) => "mic",
+        };
+        match self.runtime.db.insert_meeting_segment_detailed(
             id,
             Some(speaker.id),
             seg.start_ms,
             seg.end_ms,
             &text,
+            Some(channel),
+            words_json.as_deref(),
         ) {
             Ok(segment) => {
                 if let Some(app) = self.app() {
@@ -807,13 +862,71 @@ impl MeetingEngine {
         })
     }
 
-    async fn resolve_remote_speaker(
+    /// Mic speech in an online call is "You", unless your enrolled voiceprint
+    /// clearly does not match and another enrolled voice does (for example a
+    /// colleague who talks into your laptop). Needs an enrolled self voice.
+    async fn mic_speaker(
         &self,
         id: i64,
         samples: &[f32],
         speakers: &mut SessionSpeakers,
         enrolled: &[(i64, String, bool, Vec<f32>)],
     ) -> Option<MeetingSpeaker> {
+        let you = speakers.you.clone();
+        let has_self = enrolled.iter().any(|(_, _, is_self, _)| *is_self);
+        let has_other = enrolled.iter().any(|(_, _, is_self, _)| !*is_self);
+        if !has_self
+            || !has_other
+            || samples.len() < MIN_NEW_SPEAKER_SAMPLES
+            || !self.models.is_installed()
+        {
+            return you;
+        }
+        let Ok(Some(emb)) = self.models.embed(samples.to_vec()).await else {
+            return you;
+        };
+        let best = |want_self: bool| {
+            enrolled
+                .iter()
+                .filter(|(_, _, s, _)| *s == want_self)
+                .map(|(p, n, _, e)| (*p, n.clone(), cosine_similarity(e, &emb)))
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+        };
+        let self_sim = best(true).map(|b| b.2);
+        let other = best(false);
+        if core_meetings::quality::mic_is_you(self_sim, other.as_ref().map(|o| o.2)) {
+            return you;
+        }
+        let (profile, name, sim) = other?;
+        tracing::info!(meeting_id = id, self_sim = ?self_sim, other_sim = sim, "mic segment matches another enrolled voice, not You");
+        if let Some(i) = speakers.speaker_by_profile(profile) {
+            return Some(speakers.others[i].0.clone());
+        }
+        let speaker = self.new_speaker(id, name, false, Some(profile), Some(&emb), "high")?;
+        speakers.others.push((speaker.clone(), emb, 1));
+        Some(speaker)
+    }
+
+    async fn resolve_remote_speaker(
+        &self,
+        id: i64,
+        mode: MeetingMode,
+        samples: &[f32],
+        speakers: &mut SessionSpeakers,
+        enrolled: &[(i64, String, bool, Vec<f32>)],
+    ) -> Option<MeetingSpeaker> {
+        // Remote-channel speech is never "You": drop the self voice from matching.
+        let filtered: Vec<(i64, String, bool, Vec<f32>)>;
+        let enrolled = if mode == MeetingMode::OnlineCall {
+            filtered = enrolled
+                .iter()
+                .filter(|(_, _, is_self, _)| !*is_self)
+                .cloned()
+                .collect();
+            filtered.as_slice()
+        } else {
+            enrolled
+        };
         let embedding = if self.models.is_installed() {
             self.models.embed(samples.to_vec()).await.ok().flatten()
         } else {
@@ -910,6 +1023,9 @@ impl MeetingEngine {
                 tracing::warn!("speaker refinement skipped: {err}");
             }
             self.models.unload().await;
+            // Speakers are final: show them now, then improve the text.
+            self.emit_updated(id);
+            self.improve_transcript(id, &dir).await;
             let _ = std::fs::remove_dir_all(&dir);
             self.emit_updated(id);
 
@@ -1100,6 +1216,7 @@ impl MeetingEngine {
             .await
             .map_err(|e| e.to_string())?;
         let turns = postprocess_diarization_turns(&raw_turns);
+        let turns = self.absorb_small_clusters(id, &samples, turns).await;
         let plan = plan_reassignment(&detail, &turns);
         if plan.segment_cluster.is_empty() {
             return Ok(());
@@ -1112,11 +1229,16 @@ impl MeetingEngine {
             .iter()
             .map(|(c, s)| (*c, *s))
             .collect();
-        let enrolled = self
+        let online = detail.meeting.mode == MeetingMode::OnlineCall;
+        let enrolled: Vec<(i64, String, bool, Vec<f32>)> = self
             .runtime
             .db
             .speaker_voiceprint_samples()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            // The remote channel is never "You".
+            .filter(|(_, _, is_self, _)| !(online && *is_self))
+            .collect();
         let prints: Vec<(i64, Vec<f32>)> = enrolled
             .iter()
             .map(|(p, _, _, e)| (*p, e.clone()))
@@ -1194,6 +1316,129 @@ impl MeetingEngine {
             }
         }
         Ok(())
+    }
+
+    /// Diarization clusters with less than about 3 s of speech join the nearest
+    /// large cluster (most similar voiceprint, else closest in time), so a few
+    /// short lines never create a new speaker.
+    async fn absorb_small_clusters(
+        &self,
+        id: i64,
+        samples: &[f32],
+        turns: Vec<DiarizationTurn>,
+    ) -> Vec<DiarizationTurn> {
+        let tuples: Vec<(f32, f32, i32)> = turns
+            .iter()
+            .map(|t| (t.start_s, t.end_s, t.speaker))
+            .collect();
+        let clusters: std::collections::BTreeSet<i32> = turns.iter().map(|t| t.speaker).collect();
+        if clusters.len() < 2 {
+            return turns;
+        }
+        let mut centroids: std::collections::HashMap<i32, Vec<f32>> =
+            std::collections::HashMap::new();
+        for c in &clusters {
+            let audio = cluster_audio(samples, &turns, *c, 30);
+            // 1.5 s is the shortest audio that gives a usable voiceprint.
+            if audio.len() >= 24_000
+                && let Ok(Some(e)) = self.models.embed(audio).await
+            {
+                centroids.insert(*c, e);
+            }
+        }
+        let map = core_meetings::quality::absorb_small_clusters(
+            &tuples,
+            core_meetings::quality::MIN_CLUSTER_SPEECH_S,
+            |a, b| Some(cosine_similarity(centroids.get(&a)?, centroids.get(&b)?)),
+        );
+        if !map.is_empty() {
+            tracing::info!(meeting_id = id, absorbed = ?map, "small diarization clusters joined the nearest large cluster");
+        }
+        turns
+            .into_iter()
+            .map(|mut t| {
+                if let Some(target) = map.get(&t.speaker) {
+                    t.speaker = *target;
+                }
+                t
+            })
+            .collect()
+    }
+
+    /// Post-call transcript improvement (see `core_meetings::postcall`).
+    async fn improve_transcript(&self, id: i64, dir: &Path) {
+        let settings = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let language = self
+            .runtime
+            .db
+            .meeting_language(id)
+            .ok()
+            .flatten()
+            .or(settings.meeting_language.clone());
+        let dictionary = self.runtime.db.list_dictionary().unwrap_or_default();
+        // No calendar access: attendee names come from named speakers of this meeting.
+        let attendees: Vec<String> = self
+            .runtime
+            .db
+            .meeting_detail(id)
+            .ok()
+            .flatten()
+            .map(|d| {
+                d.speakers
+                    .iter()
+                    .filter(|s| s.profile_id.is_some() && !s.is_self)
+                    .map(|s| s.label.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let whisper = (settings.meeting_redecode_suspects
+            && self.runtime.whisper_turbo.is_installed())
+        .then(|| core_meetings::postcall::WhisperRedecoder(&self.runtime.whisper_turbo));
+        let audio = whisper
+            .as_ref()
+            .map(|_| core_meetings::postcall::ChannelAudio {
+                mic: read_pcm(&dir.join("mic.pcm")),
+                remote: read_pcm(&dir.join("remote.pcm")),
+            });
+        let corrector = settings.meeting_correction_tier.and_then(|tier| {
+            self.runtime.local_llm.is_available(tier).then(|| {
+                core_meetings::postcall::LocalCorrector {
+                    engine: Arc::clone(&self.runtime.local_llm),
+                    tier,
+                }
+            })
+        });
+        let input = core_meetings::postcall::PostCallInput {
+            meeting_id: id,
+            language: language.as_deref(),
+            dictionary: &dictionary,
+            attendees: &attendees,
+            dictionary_pass: settings.meeting_dictionary_pass,
+            llm_chunk_chars: 1_500,
+        };
+        let report = core_meetings::postcall::improve_transcript(
+            &self.runtime.db,
+            &input,
+            audio.as_ref(),
+            whisper
+                .as_ref()
+                .map(|w| w as &dyn core_meetings::postcall::Redecoder),
+            corrector
+                .as_ref()
+                .map(|c| c as &dyn core_meetings::postcall::Corrector),
+        )
+        .await;
+        if !report.errors.is_empty() {
+            tracing::warn!(meeting_id = id, errors = ?report.errors, "post-call transcript pass had errors");
+        }
+        if whisper.is_some() {
+            self.runtime.whisper_turbo.unload().await;
+        }
     }
 
     pub async fn write_ai_notes(&self, id: i64) -> Result<(), String> {
@@ -1285,8 +1530,10 @@ impl MeetingEngine {
     /* Call detection */
 
     async fn detector_loop(self: Arc<Self>) {
+        let mut last_probe: Option<Instant> = None;
         loop {
-            tokio::time::sleep(DETECT_INTERVAL).await;
+            let armed = self.call_end_armed().await;
+            tokio::time::sleep(if armed { ARMED_TICK } else { DETECT_INTERVAL }).await;
             let (enabled, onboarded) = {
                 let s = self
                     .runtime
@@ -1295,20 +1542,304 @@ impl MeetingEngine {
                     .unwrap_or_else(|e| e.into_inner());
                 (s.meeting_detection, s.onboarding_completed)
             };
-            let tracking_active_call = self
-                .active
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|a| a.auto_stop && a.tracked_app.is_some());
-            if (!enabled || !onboarded) && !tracking_active_call {
+            let tracking = self.tracked_call_app().await;
+            let prompts = enabled && onboarded;
+            if !prompts && tracking.is_none() {
+                last_probe = None;
                 continue;
             }
-            let found = tokio::task::spawn_blocking(probe_active_call)
-                .await
-                .ok()
-                .flatten();
-            self.on_probe(found, enabled && onboarded).await;
+            // While armed the loop runs every second; the OS probe keeps its 4 s rhythm.
+            let probe_due = last_probe.is_none_or(|t| t.elapsed() + ARMED_TICK > DETECT_INTERVAL);
+            if !probe_due {
+                if tracking.is_some() {
+                    self.check_call_end(None, None).await;
+                }
+                continue;
+            }
+            last_probe = Some(Instant::now());
+            let tracked_app = tracking.clone().flatten();
+            let (found, app_probe) = tokio::task::spawn_blocking(move || {
+                let found = probe_active_call();
+                let app_probe = tracked_app.map(|app| {
+                    let probe = probe_call_app(&app);
+                    (app, probe)
+                });
+                (found, app_probe)
+            })
+            .await
+            .unwrap_or((None, None));
+            if tracking.is_some() {
+                self.check_call_end(found.as_ref(), app_probe).await;
+            }
+            self.on_probe(found, prompts).await;
+        }
+    }
+
+    /// `Some(app)` while the running meeting has auto-stop on (`app` may be `None`).
+    async fn tracked_call_app(&self) -> Option<Option<String>> {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|a| a.call_end.as_ref())
+            .map(|t| t.tracked_app.clone())
+    }
+
+    async fn call_end_armed(&self) -> bool {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|a| a.call_end.as_ref())
+            .is_some_and(|t| t.machine.pending().is_some())
+    }
+
+    /// Feeds the call-end machine one tick of observations and acts on its decision.
+    /// `found` / `app_probe` are `None` on ticks without an OS probe.
+    async fn check_call_end(
+        self: &Arc<Self>,
+        found: Option<&DetectedCall>,
+        app_probe: Option<(String, CallAppProbe)>,
+    ) {
+        let mut show_hint = false;
+        let mut action = None;
+        let app_label;
+        {
+            let mut guard = self.active.lock().await;
+            let Some(active) = guard.as_mut() else { return };
+            let activity = active.capture.activity();
+            let Some(t) = active.call_end.as_mut() else {
+                return;
+            };
+            let now = t.started.elapsed();
+            if t.tracked_app.is_none()
+                && let Some(call) = found
+                && now <= ADOPT_APP_WINDOW
+            {
+                tracing::info!(
+                    app = %call.app,
+                    "call-end: manual meeting now tracks the detected call app"
+                );
+                t.tracked_app = Some(call.app.clone());
+            }
+            app_label = t.tracked_app.clone().unwrap_or_else(|| "none".into());
+            let mut events = Vec::new();
+
+            let frames = activity.frames.saturating_sub(t.last_activity.frames);
+            let remote_ms = (activity
+                .remote_voice_frames
+                .saturating_sub(t.last_activity.remote_voice_frames))
+                * 10;
+            let mic_ms = (activity
+                .mic_voice_frames
+                .saturating_sub(t.last_activity.mic_voice_frames))
+                * 10;
+            t.last_activity = activity;
+            if let Some(ev) = t.machine.observe(
+                now,
+                Observation::Audio {
+                    remote_active: Duration::from_millis(remote_ms),
+                    mic_active: Duration::from_millis(mic_ms),
+                },
+            ) {
+                events.push((
+                    ev,
+                    format!(
+                        "period_ms={} remote_voice_ms={remote_ms} mic_voice_ms={mic_ms}",
+                        frames * 10
+                    ),
+                ));
+            }
+
+            if let Some((app, probe)) = app_probe.as_ref()
+                && t.tracked_app.as_deref() == Some(app.as_str())
+            {
+                if probe.sessions_known
+                    && let Some(ev) = t.machine.observe(
+                        now,
+                        Observation::AppSession {
+                            capture: probe.capture_active,
+                            render: probe.render_active,
+                        },
+                    )
+                {
+                    let detail = if probe.detail.is_empty() {
+                        "no active session".to_owned()
+                    } else {
+                        probe.detail.clone()
+                    };
+                    events.push((ev, detail));
+                }
+                if let Some(present) = probe.meeting_window
+                    && let Some(ev) = t
+                        .machine
+                        .observe(now, Observation::MeetingWindow { present })
+                {
+                    events.push((ev, String::new()));
+                }
+            }
+
+            if t.uses_teams_api() {
+                if let Some(in_meeting) = self.mute.in_meeting()
+                    && let Some(ev) = t
+                        .machine
+                        .observe(now, Observation::TeamsInMeeting(in_meeting))
+                {
+                    events.push((ev, String::new()));
+                }
+                if !t.hint_checked
+                    && t.tracked_app.as_deref() == Some("Microsoft Teams")
+                    && self.mute.api_available() == Some(false)
+                {
+                    t.hint_checked = true;
+                    show_hint = true;
+                }
+            }
+
+            if let Some(ev) = t.machine.poll(now) {
+                events.push((ev, String::new()));
+            }
+            for (ev, detail) in events {
+                match ev {
+                    CallEndEvent::Changed { signal, state } => tracing::info!(
+                        signal = %signal,
+                        state,
+                        app = %app_label,
+                        detail = %detail,
+                        at_s = now.as_secs(),
+                        "call-end: signal changed"
+                    ),
+                    other => action = Some(other),
+                }
+            }
+        }
+
+        if show_hint && self.claim_teams_api_hint() {
+            tracing::info!("call-end: Teams local API not available; showing the one-time hint");
+            let info = {
+                let mut guard = self.active.lock().await;
+                guard.as_mut().map(|a| {
+                    a.info.teams_api_hint = true;
+                    a.info.clone()
+                })
+            };
+            if let Some(info) = info {
+                self.emit_state(Some(self.with_mute(info)));
+            }
+        }
+
+        match action {
+            Some(CallEndEvent::Armed { signal, stop_in }) => {
+                tracing::info!(
+                    signal = %signal,
+                    app = %app_label,
+                    stop_in_s = stop_in.as_secs(),
+                    "call-end: auto-stop armed"
+                );
+                self.show_call_end_prompt();
+            }
+            Some(CallEndEvent::Cancelled { signal, reason }) => {
+                tracing::info!(
+                    signal = %signal,
+                    app = %app_label,
+                    reason = ?reason,
+                    "call-end: auto-stop cancelled"
+                );
+                self.close_call_end_prompt();
+            }
+            Some(CallEndEvent::Stop { signal }) => {
+                tracing::info!(
+                    signal = %signal,
+                    app = %app_label,
+                    "call-end: auto-stop; stopping the meeting"
+                );
+                self.close_call_prompt();
+                self.close_call_end_prompt();
+                self.show_call_ended_notice();
+                if let Err(err) = self.stop().await {
+                    tracing::warn!("call-end: stop failed: {err}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// "Keep recording" in the call-end window. Returns the cancelled signal.
+    pub async fn keep_recording(&self) -> Option<CallEndSignal> {
+        let cancelled = {
+            let mut guard = self.active.lock().await;
+            let t = guard.as_mut()?.call_end.as_mut()?;
+            let now = t.started.elapsed();
+            match t.machine.keep_recording(now) {
+                Some(CallEndEvent::Cancelled { signal, .. }) => {
+                    tracing::info!(
+                        signal = %signal,
+                        app = t.tracked_app.as_deref().unwrap_or("none"),
+                        "call-end: auto-stop cancelled by user (Keep recording); signal suppressed for this meeting"
+                    );
+                    Some(signal)
+                }
+                _ => None,
+            }
+        };
+        self.close_call_end_prompt();
+        cancelled
+    }
+
+    /// Marks the one-time Teams API hint as shown. Returns false when it was shown before.
+    fn claim_teams_api_hint(&self) -> bool {
+        let db = &self.runtime.db;
+        if db
+            .load_settings_json(TEAMS_API_HINT_KEY)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
+        let _ = db.save_settings_json(TEAMS_API_HINT_KEY, "1");
+        true
+    }
+
+    fn show_call_end_prompt(&self) {
+        let Some(app) = self.app() else { return };
+        if let Some(w) = app.get_webview_window(CALL_END_LABEL) {
+            let _ = w.close();
+        }
+        let (width, height) = (396.0, 122.0);
+        let mut builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            CALL_END_LABEL,
+            tauri::WebviewUrl::App("index.html#call-end".into()),
+        )
+        .title("Moustache")
+        .inner_size(width, height)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(false);
+        if let Ok(Some(monitor)) = app.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let area = monitor.work_area();
+            let pos = area.position.to_logical::<f64>(scale);
+            let size = area.size.to_logical::<f64>(scale);
+            builder = builder.position(
+                (pos.x + size.width - width - 20.0).max(pos.x),
+                (pos.y + size.height - height - 20.0).max(pos.y),
+            );
+        }
+        if let Err(err) = builder.build() {
+            tracing::warn!("call-end window failed: {err}");
+        }
+    }
+
+    pub fn close_call_end_prompt(&self) {
+        if let Some(w) = self
+            .app()
+            .and_then(|app| app.get_webview_window(CALL_END_LABEL))
+        {
+            let _ = w.close();
         }
     }
 
@@ -1353,45 +1884,7 @@ impl MeetingEngine {
     }
 
     async fn on_probe(self: &Arc<Self>, found: Option<DetectedCall>, allow_prompt: bool) {
-        let (tracked_app, active, remote_activity) = {
-            let guard = self.active.lock().await;
-            (
-                guard
-                    .as_ref()
-                    .filter(|a| a.auto_stop)
-                    .and_then(|a| a.tracked_app.clone()),
-                guard.is_some(),
-                guard.as_ref().map(|a| a.capture.remote_activity()),
-            )
-        };
-        if let Some(tracked) = tracked_app {
-            let should_stop = {
-                let mut st = self.detector.lock().unwrap_or_else(|e| e.into_inner());
-                // Remote audio still flowing means the call is alive, even when the local
-                // mic is muted and its session goes quiet. Such a probe restarts the debounce.
-                let remote_moved = remote_activity.is_some_and(|n| n != st.last_remote_activity);
-                if let Some(n) = remote_activity {
-                    st.last_remote_activity = n;
-                }
-                if remote_moved {
-                    st.call_end.reset();
-                    false
-                } else {
-                    st.call_end
-                        .poll_at(&tracked, found.as_ref(), Instant::now())
-                }
-            };
-            if should_stop {
-                tracing::info!(
-                    tracked_app = %tracked,
-                    "call audio session inactive for debounce window; auto-stopping meeting"
-                );
-                self.close_call_prompt();
-                self.show_call_ended_notice();
-                let _ = self.stop().await;
-                return;
-            }
-        }
+        let active = self.active.lock().await.is_some();
         if !allow_prompt {
             return;
         }
@@ -1686,6 +2179,8 @@ mod tests {
             ai_notes: None,
             speakers,
             segments,
+            corrections: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -1801,6 +2296,8 @@ mod tests {
                 seg(13, 3, 5_000, 7_000), // live speaker 3, cluster 1
                 seg(14, 3, 7_000, 9_000), // cluster 2: new speaker
             ],
+            corrections: Vec::new(),
+            blocks: Vec::new(),
         };
         let turns = vec![
             DiarizationTurn {

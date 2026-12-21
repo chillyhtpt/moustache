@@ -55,9 +55,20 @@ pub enum Command {
         tail: usize,
         #[arg(long)]
         json: bool,
+        /// Write a redacted crash report zip (Downloads folder, else the logs folder) and
+        /// print its path and a prefilled GitHub issue link. Nothing is uploaded.
+        #[arg(long)]
+        bundle: bool,
+        /// With --bundle: also include Windows minidumps (.dmp). They can contain
+        /// fragments of dictated or meeting text. Off by default.
+        #[arg(long, requires = "bundle")]
+        include_minidumps: bool,
     },
     /// Run a Model Context Protocol server on stdin/stdout.
     Mcp,
+    /// Measure one STT + post-call set-up on a recorded meeting folder against a
+    /// reference transcript (WER, term errors, language switches, timings). Offline.
+    Bench(crate::bench::BenchArgs),
 }
 
 #[derive(Debug, Clone, clap::Args)]

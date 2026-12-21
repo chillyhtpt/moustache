@@ -29,6 +29,7 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
 use core_platform::WaveformMeter;
+use core_platform::call_end::{MIC_VOICE_RMS, REMOTE_VOICE_RMS, frame_rms};
 
 use crate::aec::{AEC_FRAME_SAMPLES, SonoraAec};
 use crate::capture::{RING_CAPACITY_SAMPLES, StreamHealth, open_cpal_stream, push_meter_levels};
@@ -88,11 +89,52 @@ pub struct MeetingFrame {
     pub loopback: Vec<f32>,
 }
 
+/// Running totals of 10 ms frames for the call-end detector. Counters only grow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeetingActivity {
+    /// Frames delivered so far.
+    pub frames: u64,
+    /// Frames whose loopback RMS is above the remote voice level (about -55 dBFS).
+    pub remote_voice_frames: u64,
+    /// Frames whose (echo-cancelled) mic RMS is above the mic voice level (about -45 dBFS).
+    pub mic_voice_frames: u64,
+}
+
+/// Shared counters behind [`MeetingActivity`]. Energy only: the Teams loopback
+/// never sets the WASAPI silent flag, so the flag cannot tell silence.
+#[derive(Debug, Default)]
+struct ActivityCounters {
+    frames: AtomicU64,
+    remote: AtomicU64,
+    mic: AtomicU64,
+}
+
+impl ActivityCounters {
+    fn record(&self, frame: &MeetingFrame) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if frame_rms(&frame.loopback) > REMOTE_VOICE_RMS {
+            self.remote.fetch_add(1, Ordering::Relaxed);
+        }
+        if frame_rms(&frame.mic) > MIC_VOICE_RMS {
+            self.mic.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> MeetingActivity {
+        MeetingActivity {
+            frames: self.frames.load(Ordering::Relaxed),
+            remote_voice_frames: self.remote.load(Ordering::Relaxed),
+            mic_voice_frames: self.mic.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Running meeting capture. Dropping it is the same as [`MeetingCaptureHandle::stop`].
 pub struct MeetingCaptureHandle {
     stop: Arc<AtomicBool>,
     remote_segments: Arc<AtomicU64>,
     remote_activity: Arc<AtomicU64>,
+    activity: Arc<ActivityCounters>,
     worker: Option<JoinHandle<()>>,
     loopback: Option<JoinHandle<()>>,
     delivery: Option<JoinHandle<()>>,
@@ -126,6 +168,11 @@ impl MeetingCaptureHandle {
     /// whatever the local microphone does (for example when the user is muted).
     pub fn remote_activity(&self) -> u64 {
         self.remote_activity.load(Ordering::Relaxed)
+    }
+
+    /// Voice-level frame totals of both streams, for the call-end detector.
+    pub fn activity(&self) -> MeetingActivity {
+        self.activity.snapshot()
     }
 
     /// Stops and closes every OS stream and joins all capture threads.
@@ -200,10 +247,12 @@ pub fn start_meeting_capture(
 
     let queue = Arc::new(FrameQueue::new(MAX_PENDING_FRAMES));
     let remote_activity = Arc::new(AtomicU64::new(0));
+    let activity = Arc::new(ActivityCounters::default());
     let mut handle = MeetingCaptureHandle {
         stop: Arc::clone(&stop),
         remote_segments,
         remote_activity: Arc::clone(&remote_activity),
+        activity: Arc::clone(&activity),
         worker: None,
         loopback,
         delivery: None,
@@ -223,6 +272,7 @@ pub fn start_meeting_capture(
         stop: Arc::clone(&stop),
         signal,
         remote_activity,
+        activity,
     };
     let worker = std::thread::Builder::new()
         .name("moustache-meeting-worker".into())
@@ -265,6 +315,7 @@ struct WorkerCtx {
     stop: Arc<AtomicBool>,
     signal: Arc<DeviceChangeSignal>,
     remote_activity: Arc<AtomicU64>,
+    activity: Arc<ActivityCounters>,
 }
 
 /// An open microphone stream with its own ring and resampler.
@@ -443,6 +494,7 @@ impl WorkerCtx {
                 if frame.loopback.iter().any(|s| s.abs() > REMOTE_ACTIVE_PEAK) {
                     self.remote_activity.fetch_add(1, Ordering::Relaxed);
                 }
+                self.activity.record(&frame);
                 self.queue.push(frame);
             }
             std::thread::sleep(WORKER_TICK);
@@ -692,6 +744,32 @@ mod tests {
 
     fn drain(aligner: &mut FrameAligner) -> Vec<MeetingFrame> {
         std::iter::from_fn(|| aligner.next_frame()).collect()
+    }
+
+    #[test]
+    fn activity_counts_voice_level_frames_by_energy() {
+        let c = ActivityCounters::default();
+        let frame = |mic: f32, lb: f32| MeetingFrame {
+            mic: vec![mic; MEETING_FRAME_SAMPLES],
+            loopback: vec![lb; MEETING_FRAME_SAMPLES],
+        };
+        c.record(&frame(0.0, 0.0));
+        // Comfort noise (about -66 dBFS) is not remote voice.
+        c.record(&frame(0.0, 0.000_5));
+        c.record(&frame(0.0, 0.05));
+        c.record(&frame(0.05, 0.0));
+        c.record(&MeetingFrame {
+            mic: vec![0.05; MEETING_FRAME_SAMPLES],
+            loopback: Vec::new(),
+        });
+        assert_eq!(
+            c.snapshot(),
+            MeetingActivity {
+                frames: 5,
+                remote_voice_frames: 1,
+                mic_voice_frames: 2,
+            }
+        );
     }
 
     #[test]

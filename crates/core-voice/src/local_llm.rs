@@ -287,7 +287,50 @@ impl Drop for RunningServer {
     }
 }
 
+/// JSON schema of the transcript-correction output: a list of replacements.
+/// llama-server turns it into a grammar, so the model cannot write free text.
+pub fn transcript_correction_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "replacements": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "old": {"type": "string", "maxLength": 60},
+                        "new": {"type": "string", "maxLength": 60}
+                    },
+                    "required": ["id", "old", "new"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["replacements"],
+        "additionalProperties": false
+    })
+}
+
 pub fn completion_request_body(request: &LlmRequest) -> serde_json::Value {
+    if request.task == LlmTask::TranscriptCorrection {
+        return json!({
+            "model": "moustache-local",
+            "messages": build_messages(request),
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "repeat_penalty": 1.1,
+            "repeat_last_n": 128,
+            "max_tokens": 700,
+            "stream": false,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "replacements", "schema": transcript_correction_schema()}
+            },
+        });
+    }
     if request.task == LlmTask::MeetingNotesSummary {
         json!({
             "model": "moustache-local",

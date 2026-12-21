@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for the main Moustache window and the call prompt window (HUD pill is OS-native).","local":true,"windows":["main","call-prompt"],"permissions":["core:default","dialog:allow-open","dialog:allow-save"]}}
+{"default":{"identifier":"default","description":"Default capability for the main Moustache window and the call prompt and call-end windows (HUD pill is OS-native).","local":true,"windows":["main","call-prompt","call-end"],"permissions":["core:default","dialog:allow-open","dialog:allow-save"]}}

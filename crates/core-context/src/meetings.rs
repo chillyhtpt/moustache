@@ -137,6 +137,12 @@ pub struct MeetingDetail {
     pub ai_notes: Option<String>,
     pub speakers: Vec<MeetingSpeaker>,
     pub segments: Vec<MeetingSegment>,
+    /// Marked changes to the recognizer text (applied or undone).
+    #[serde(default)]
+    pub corrections: Vec<crate::MeetingCorrection>,
+    /// Segments grouped per speaker turn, in time order.
+    #[serde(default)]
+    pub blocks: Vec<crate::TranscriptBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -585,7 +591,7 @@ impl ContextDatabase {
             .collect::<Result<Vec<_>, _>>()?;
         let mut stmt = conn.prepare(
             "SELECT id, speaker_id, start_ms, end_ms, text FROM meeting_segments
-             WHERE meeting_id = ?1 ORDER BY start_ms, id",
+             WHERE meeting_id = ?1 AND hidden = 0 ORDER BY start_ms, end_ms, id",
         )?;
         let segments = stmt
             .query_map([id], |r| {
@@ -602,12 +608,36 @@ impl ContextDatabase {
             meeting.snippet =
                 build_snippet_from_texts(segments.iter().take(4).map(|s| s.text.as_str()));
         }
+        let mut stmt = conn.prepare(
+            "SELECT id, segment_id, old_text, new_text, source, applied
+             FROM meeting_corrections WHERE meeting_id = ?1 ORDER BY id",
+        )?;
+        let corrections = stmt
+            .query_map([id], |r| {
+                Ok(crate::MeetingCorrection {
+                    id: r.get(0)?,
+                    segment_id: r.get(1)?,
+                    old_text: r.get(2)?,
+                    new_text: r.get(3)?,
+                    source: r.get(4)?,
+                    applied: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let blocks = crate::transcript_blocks(
+            &segments
+                .iter()
+                .map(|s| (s.id, s.speaker_id, s.start_ms, s.end_ms))
+                .collect::<Vec<_>>(),
+        );
         Ok(Some(MeetingDetail {
             meeting,
             user_notes,
             ai_notes,
             speakers,
             segments,
+            corrections,
+            blocks,
         }))
     }
 
@@ -1055,19 +1085,40 @@ fn recompute_profile_centroid(
 
 /// Formats a transcript as "[hh:mm:ss] Speaker: text" lines.
 pub fn format_transcript(detail: &MeetingDetail) -> String {
+    let blocks = if detail.blocks.is_empty() {
+        crate::transcript_blocks(
+            &detail
+                .segments
+                .iter()
+                .map(|s| (s.id, s.speaker_id, s.start_ms, s.end_ms))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        detail.blocks.clone()
+    };
     let mut out = String::new();
-    for seg in &detail.segments {
-        let label = seg
+    for block in &blocks {
+        let label = block
             .speaker_id
             .and_then(|sid| detail.speakers.iter().find(|s| s.id == sid))
             .map_or("Unknown", |s| s.label.as_str());
-        let secs = seg.start_ms.max(0) / 1000;
+        let text = block
+            .segment_ids
+            .iter()
+            .filter_map(|id| detail.segments.iter().find(|s| s.id == *id))
+            .map(|s| s.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        let secs = block.start_ms.max(0) / 1000;
         out.push_str(&format!(
-            "[{:02}:{:02}:{:02}] {label}: {}\n",
+            "[{:02}:{:02}:{:02}] {label}: {text}\n",
             secs / 3600,
             (secs / 60) % 60,
             secs % 60,
-            seg.text.trim()
         ));
     }
     out

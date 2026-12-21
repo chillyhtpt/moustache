@@ -114,6 +114,7 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         M::up(include_str!(
             "../migrations/006_voiceprints_and_latency.sql"
         )),
+        M::up(include_str!("../migrations/007_transcript_quality.sql")),
     ])
 });
 

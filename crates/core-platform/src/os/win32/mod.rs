@@ -7,7 +7,7 @@ mod hooks;
 mod hud;
 mod window_icon;
 
-pub use call_probe::mic_users;
+pub use call_probe::{call_app_state, mic_users};
 pub use window_icon::set_window_icons;
 
 use std::sync::Arc;
