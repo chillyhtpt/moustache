@@ -41,6 +41,8 @@ const BASE_SETTINGS: AppSettings_Serialize = {
   meetingDetection: true,
   meetingEchoCancellation: true,
   meetingTeamsMuteSync: true,
+  meetingAutoStop: true,
+  meetingSilenceStopSecs: 60,
 };
 
 const LONG_WIN_LOGS = "C:\\Users\\VeryLongUserAccountName\\AppData\\Local\\com.moustache.desktop\\logs";

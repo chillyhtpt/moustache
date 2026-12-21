@@ -58,6 +58,8 @@ export const commands = {
 	searchHistory: (query: string, limit: number, options?: InvokeOptions) => __TAURI_INVOKE<HistoryItem_Serialize[]>("search_history", { query, limit }, options),
 	startMeeting: (mode: MeetingMode, sourceApp: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ActiveMeetingInfo_Serialize>("start_meeting", { mode, sourceApp }, options),
 	stopMeeting: (options?: InvokeOptions) => __TAURI_INVOKE<number | null>("stop_meeting", undefined, options),
+	/**  "Keep recording" in the call-end window: cancels the automatic stop. */
+	keepMeetingRecording: (options?: InvokeOptions) => __TAURI_INVOKE<null>("keep_meeting_recording", undefined, options),
 	/**
 	 *  Mutes or unmutes your microphone in the running meeting transcript. The
 	 *  meeting app itself is not changed. Returns `None` when no meeting records.
@@ -128,6 +130,8 @@ export type ActiveMeetingInfo_Deserialize = {
 	/**  The mute comes from the Teams mute button. */
 	mutedByTeams: boolean,
 	teamsSync: TeamsMuteSync,
+	/**  Show the one-time hint to turn on the Teams third-party app API. */
+	teamsApiHint: boolean,
 };
 
 export type ActiveMeetingInfo_Serialize = {
@@ -141,6 +145,8 @@ export type ActiveMeetingInfo_Serialize = {
 	/**  The mute comes from the Teams mute button. */
 	mutedByTeams: boolean,
 	teamsSync: TeamsMuteSync,
+	/**  Show the one-time hint to turn on the Teams third-party app API. */
+	teamsApiHint: boolean,
 };
 
 export type AppInfo = AppInfo_Serialize | AppInfo_Deserialize;
@@ -240,6 +246,13 @@ export type AppSettings_Deserialize = {
 	 *  microphone is not transcribed. Uses the Teams third-party app API.
 	 */
 	meetingTeamsMuteSync?: boolean,
+	/**  Stop the meeting recording when the call ends (online calls). */
+	meetingAutoStop?: boolean,
+	/**
+	 *  Fallback call end: no voice on the call audio and the microphone for
+	 *  this many seconds (15-600).
+	 */
+	meetingSilenceStopSecs?: number,
 };
 
 export type AppSettings_Serialize = {
@@ -271,6 +284,13 @@ export type AppSettings_Serialize = {
 	 *  microphone is not transcribed. Uses the Teams third-party app API.
 	 */
 	meetingTeamsMuteSync: boolean,
+	/**  Stop the meeting recording when the call ends (online calls). */
+	meetingAutoStop: boolean,
+	/**
+	 *  Fallback call end: no voice on the call audio and the microphone for
+	 *  this many seconds (15-600).
+	 */
+	meetingSilenceStopSecs: number,
 };
 
 export type AudioDeviceInfo = {

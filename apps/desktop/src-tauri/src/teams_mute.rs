@@ -11,6 +11,10 @@
 //! Microsoft announced the retirement of this API (message center MC1266901).
 //! When it is off, gone or does not answer, the sync stays in
 //! [`TeamsMuteSync::NotConnected`] and only the manual mute applies.
+//!
+//! The same connection also reports `meetingState.isInMeeting`, which the
+//! call-end detector uses as its first signal. The connection runs for the
+//! detector even when the mute sync setting is off; the mute is then ignored.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -77,6 +81,10 @@ pub struct MicMute {
     manual: AtomicBool,
     teams: AtomicU8,
     sync: AtomicU8,
+    /// The user wants the Teams mute followed (setting).
+    follow: AtomicBool,
+    /// `isInMeeting` from Teams: 0 unknown, 1 in a meeting, 2 not in a meeting.
+    in_meeting: AtomicU8,
 }
 
 impl MicMute {
@@ -94,11 +102,42 @@ impl MicMute {
     }
 
     pub fn teams_muted(&self) -> bool {
-        self.teams.load(Ordering::Relaxed) == TeamsState::Muted as u8
+        self.follow.load(Ordering::Relaxed)
+            && self.teams.load(Ordering::Relaxed) == TeamsState::Muted as u8
     }
 
     pub fn sync(&self) -> TeamsMuteSync {
+        if !self.follow.load(Ordering::Relaxed) {
+            return TeamsMuteSync::Off;
+        }
         TeamsMuteSync::from_u8(self.sync.load(Ordering::Relaxed))
+    }
+
+    /// Whether the Teams local API answers. `None` while no connection was tried.
+    pub fn api_available(&self) -> Option<bool> {
+        match TeamsMuteSync::from_u8(self.sync.load(Ordering::Relaxed)) {
+            TeamsMuteSync::Off => None,
+            TeamsMuteSync::NotConnected => Some(false),
+            TeamsMuteSync::Connected | TeamsMuteSync::Synced => Some(true),
+        }
+    }
+
+    /// Last `isInMeeting` that Teams reported. `None` when unknown or disconnected.
+    pub fn in_meeting(&self) -> Option<bool> {
+        match self.in_meeting.load(Ordering::Relaxed) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+
+    fn set_in_meeting(&self, v: Option<bool>) {
+        let raw = match v {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        self.in_meeting.store(raw, Ordering::Relaxed);
     }
 
     /// Returns true when the value changed.
@@ -106,9 +145,11 @@ impl MicMute {
         self.manual.swap(muted, Ordering::Relaxed) != muted
     }
 
-    /// Clears everything for a new meeting.
+    /// Clears everything for a new meeting. `sync_enabled`: follow the Teams mute.
     pub fn reset(&self, sync_enabled: bool) {
         self.manual.store(false, Ordering::Relaxed);
+        self.follow.store(sync_enabled, Ordering::Relaxed);
+        self.set_in_meeting(None);
         self.teams
             .store(TeamsState::Unknown as u8, Ordering::Relaxed);
         let sync = if sync_enabled {
@@ -123,7 +164,7 @@ impl MicMute {
     fn set_teams(&self, state: TeamsState, sync: TeamsMuteSync) -> bool {
         let a = self.teams.swap(state as u8, Ordering::Relaxed) != state as u8;
         let b = self.sync.swap(sync.as_u8(), Ordering::Relaxed) != sync.as_u8();
-        a || b
+        (a || b) && self.follow.load(Ordering::Relaxed)
     }
 }
 
@@ -159,6 +200,7 @@ struct MeetingPermissions {
 #[derive(Debug, PartialEq, Eq)]
 struct Decoded {
     state: Option<TeamsState>,
+    in_meeting: Option<bool>,
     token: Option<String>,
     can_pair: bool,
 }
@@ -167,12 +209,14 @@ fn decode(text: &str) -> Option<Decoded> {
     let msg: ServerMessage = serde_json::from_str(text).ok()?;
     let mut out = Decoded {
         state: None,
+        in_meeting: None,
         token: msg.token_refresh.filter(|t| !t.trim().is_empty()),
         can_pair: false,
     };
     if let Some(update) = msg.meeting_update {
         out.can_pair = update.meeting_permissions.is_some_and(|p| p.can_pair);
         if let Some(st) = update.meeting_state {
+            out.in_meeting = Some(st.is_in_meeting);
             out.state = Some(match (st.is_in_meeting, st.is_muted) {
                 (false, _) => TeamsState::Unknown,
                 (true, true) => TeamsState::Muted,
@@ -201,7 +245,7 @@ fn connect_url(token: &str) -> String {
     )
 }
 
-/// Keeps the Teams mute in `mute` up to date until the task is aborted.
+/// Keeps the Teams mute and `isInMeeting` in `mute` up to date until the task is aborted.
 /// `on_change` runs after every visible change.
 pub async fn run_teams_sync(mute: Arc<MicMute>, on_change: Arc<dyn Fn() + Send + Sync>) {
     let mut logged_unavailable = false;
@@ -219,6 +263,7 @@ pub async fn run_teams_sync(mute: Arc<MicMute>, on_change: Arc<dyn Fn() + Send +
                     );
                     logged_unavailable = true;
                 }
+                mute.set_in_meeting(None);
                 if mute.set_teams(TeamsState::Unknown, TeamsMuteSync::NotConnected) {
                     on_change();
                 }
@@ -259,6 +304,15 @@ pub async fn run_teams_sync(mute: Arc<MicMute>, on_change: Arc<dyn Fn() + Send +
                 let _ = tx.send(Message::text(pair.to_string())).await;
                 pair_requested = true;
             }
+            if let Some(in_meeting) = d.in_meeting
+                && mute.in_meeting() != Some(in_meeting)
+            {
+                tracing::info!(
+                    in_meeting,
+                    "call-end: Teams API meetingState.isInMeeting changed"
+                );
+                mute.set_in_meeting(Some(in_meeting));
+            }
             if let Some(state) = d.state {
                 let sync = if state == TeamsState::Unknown {
                     TeamsMuteSync::Connected
@@ -275,6 +329,7 @@ pub async fn run_teams_sync(mute: Arc<MicMute>, on_change: Arc<dyn Fn() + Send +
             }
         }
         tracing::info!("Teams local API disconnected");
+        mute.set_in_meeting(None);
         if mute.set_teams(TeamsState::Unknown, TeamsMuteSync::NotConnected) {
             on_change();
         }
@@ -293,6 +348,7 @@ mod tests {
         )
         .expect("valid message");
         assert_eq!(d.state, Some(TeamsState::Muted));
+        assert_eq!(d.in_meeting, Some(true));
         let d =
             decode(r#"{"meetingUpdate":{"meetingState":{"isMuted":true,"isInMeeting":false}}}"#)
                 .expect("valid message");
@@ -301,6 +357,7 @@ mod tests {
             Some(TeamsState::Unknown),
             "not in a meeting: no mute"
         );
+        assert_eq!(d.in_meeting, Some(false));
         let d = decode(r#"{"tokenRefresh":"abc-123"}"#).expect("valid message");
         assert_eq!(d.token.as_deref(), Some("abc-123"));
         assert_eq!(d.state, None);
@@ -327,6 +384,23 @@ mod tests {
         );
         m.reset(false);
         assert_eq!(m.sync(), TeamsMuteSync::Off);
+    }
+
+    #[test]
+    fn without_mute_sync_the_api_only_reports_meeting_state() {
+        let m = MicMute::new();
+        m.reset(false);
+        assert_eq!(m.api_available(), None);
+        assert!(!m.set_teams(TeamsState::Muted, TeamsMuteSync::Synced));
+        assert!(!m.is_muted(), "the Teams mute is not followed");
+        assert_eq!(m.sync(), TeamsMuteSync::Off);
+        assert_eq!(m.api_available(), Some(true));
+        m.set_in_meeting(Some(true));
+        assert_eq!(m.in_meeting(), Some(true));
+        m.set_teams(TeamsState::Unknown, TeamsMuteSync::NotConnected);
+        assert_eq!(m.api_available(), Some(false));
+        m.reset(true);
+        assert_eq!(m.in_meeting(), None);
     }
 
     #[test]

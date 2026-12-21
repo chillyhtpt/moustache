@@ -2,6 +2,7 @@
 //! focus & browser-domain inspection, clipboard-safe pasting, OS permissions,
 //! and the native Direct2D / AppKit Flow Bar HUD pill.
 
+pub mod call_end;
 pub mod diagnostics;
 pub mod focus;
 pub mod gestures;
@@ -12,6 +13,9 @@ pub mod os;
 pub mod paste;
 pub mod permissions;
 
+pub use call_end::{
+    CallEndConfig, CallEndEvent, CallEndMachine, CallEndSignal, CancelReason, Observation,
+};
 pub use diagnostics::{
     DiagnosticsReport, WerCrashEntry, acknowledge_crash_banner, collect_diagnostics_report,
     export_diagnostic_bundle, extract_short_crash_reason, init_logging_and_crash_hooks,
@@ -33,7 +37,9 @@ pub use hud::{
     hud_logical_dimensions, recording_hit_test,
 };
 pub use meetings::{
-    CALL_END_DEBOUNCE, CallEndDebouncer, DetectedCall, MicUser, classify_call, probe_active_call,
+    AudioSessionInfo, CALL_END_DEBOUNCE, CallAppProbe, DetectedCall, MicUser, call_app_exes,
+    classify_call, evaluate_call_app, is_meeting_window_title, is_web_only_app, probe_active_call,
+    probe_call_app, resolve_call_app_exe,
 };
 pub use paste::{PasteConfig, PasteEngine, PasteError, PasteOutcome};
 pub use permissions::{HostOs, PermissionGrant, PermissionOverview, PermissionTracker};

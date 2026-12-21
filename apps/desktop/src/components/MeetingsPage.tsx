@@ -432,6 +432,12 @@ function LiveMeeting({
           <p className="muted small" role="status">
             {muteStatus(info)}
           </p>
+          {info.teamsApiHint && (
+            <p className="small" role="note">
+              Turn on the Teams API one time: Teams &gt; Settings &gt; Privacy &gt; Third-party app API &gt; Manage
+              API
+            </p>
+          )}
         </div>
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
           <button
@@ -1043,6 +1049,39 @@ export function CallPrompt() {
           }}
         >
           Start Notes
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const CALL_END_GRACE_S = 15;
+
+/** Small always-on-top window shown when the call ended: stop in 15 s unless Keep recording. */
+export function CallEndPrompt() {
+  const [left, setLeft] = useState(CALL_END_GRACE_S);
+  useEffect(() => {
+    const t = window.setInterval(() => setLeft((n) => Math.max(0, n - 1)), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  return (
+    <div className="call-prompt">
+      <div className="call-prompt-top">
+        <div className="brand-mark" style={{ width: 28, height: 28, borderRadius: 8, flex: "none" }}>
+          <img src="/moustache-mark.svg" alt="" style={{ width: 20, height: 20 }} />
+        </div>
+        <div className="call-prompt-copy">
+          <div className="call-prompt-title">Meeting ended. Stopping in {left} s.</div>
+          <div className="call-prompt-sub">Moustache then writes the notes.</div>
+        </div>
+      </div>
+      <div className="call-prompt-actions">
+        <button
+          type="button"
+          className="call-prompt-btn primary"
+          onClick={() => void commands.keepMeetingRecording()}
+        >
+          Keep recording
         </button>
       </div>
     </div>
