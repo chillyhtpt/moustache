@@ -874,7 +874,11 @@ pub fn dictionary_replacements(
 
 /// "plunkdata" -> "Splunkdata" when the start of a long word sounds like a
 /// dictionary term of 5+ letters and at least 3 letters follow it.
-fn glued_term(word: &str, entries: &[DictionaryEntry], matcher: &PhoneticMatcher) -> Option<String> {
+fn glued_term(
+    word: &str,
+    entries: &[DictionaryEntry],
+    matcher: &PhoneticMatcher,
+) -> Option<String> {
     let chars: Vec<char> = word.chars().collect();
     for e in entries {
         let n = e.term.chars().count();
@@ -1121,14 +1125,30 @@ mod tests {
             entry("Empty Tray Detection", None),
         ];
         let m = PhoneticMatcher::new();
-        let dutch = |w: &str| matches!(w.to_lowercase().as_str(), "lenen" | "land" | "lijn" | "het" | "een" | "en" | "de" | "in");
-        let r = dictionary_replacements("dat zit in de plunkdata en spunk data", &entries, &m, &dutch);
-        assert!(r.contains(&("plunkdata".into(), "Splunkdata".into())), "{r:?}");
+        let dutch = |w: &str| {
+            matches!(
+                w.to_lowercase().as_str(),
+                "lenen" | "land" | "lijn" | "het" | "een" | "en" | "de" | "in"
+            )
+        };
+        let r = dictionary_replacements(
+            "dat zit in de plunkdata en spunk data",
+            &entries,
+            &m,
+            &dutch,
+        );
+        assert!(
+            r.contains(&("plunkdata".into(), "Splunkdata".into())),
+            "{r:?}"
+        );
         assert!(r.contains(&("spunk".into(), "Splunk".into())), "{r:?}");
         let r = dictionary_replacements("sprunkdata", &entries, &m, &dutch);
         assert_eq!(r, vec![("sprunkdata".to_owned(), "Splunkdata".to_owned())]);
         // Ordinary Dutch words stay.
-        assert!(dictionary_replacements("ik wil het land een lijn lenen", &entries, &m, &dutch).is_empty());
+        assert!(
+            dictionary_replacements("ik wil het land een lijn lenen", &entries, &m, &dutch)
+                .is_empty()
+        );
         // Already correct terms are not reported.
         let r = dictionary_replacements("Splunk en Splunkdata", &entries, &m, &dutch);
         assert!(r.is_empty(), "{r:?}");

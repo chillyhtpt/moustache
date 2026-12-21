@@ -1477,6 +1477,7 @@ function UpdatesSection() {
   const [crashPreview, setCrashPreview] = useState<CrashReportPreview_Serialize | null>(null);
   const [crashSaved, setCrashSaved] = useState<CrashReportSaved_Serialize | null>(null);
   const [crashBusy, setCrashBusy] = useState(false);
+  const [crashIncludeDumps, setCrashIncludeDumps] = useState(false);
 
   useEffect(() => {
     void commands.getDiagnosticsReport(80).then(setDiag).catch(() => setDiag(null));
@@ -1526,14 +1527,16 @@ function UpdatesSection() {
     }
   };
 
-  const prepareCrashReport = async () => {
+  const prepareCrashReport = async (includeDumps: boolean) => {
     if (crashBusy) return;
     setCrashBusy(true);
     setCrashSaved(null);
     try {
-      setCrashPreview(await commands.prepareCrashReport());
+      setCrashPreview(await commands.prepareCrashReport(includeDumps));
+      setCrashIncludeDumps(includeDumps);
     } catch (e) {
       toast(formatError(e));
+      setCrashIncludeDumps(crashPreview?.includeMinidumps ?? false);
     } finally {
       setCrashBusy(false);
     }
@@ -1668,7 +1671,7 @@ function UpdatesSection() {
               : "Send a crash report to the Moustache team. You see the full report before anything is sent."
           }
         >
-          <button type="button" className="btn btn-sm" disabled={crashBusy} onClick={() => void prepareCrashReport()}>
+          <button type="button" className="btn btn-sm" disabled={crashBusy} onClick={() => void prepareCrashReport(false)}>
             {crashBusy && !crashPreview ? "Preparing…" : "Send Crash Report…"}
           </button>
         </SettingRow>
@@ -1717,6 +1720,15 @@ function UpdatesSection() {
             addresses, device names and the computer name are removed.
             {crashPreview.bodyTruncated ? " The issue text is shortened to fit in the link; the zip has everything." : ""}
           </p>
+          <label className="row" style={{ gap: 8, cursor: "pointer", marginBottom: 12 }}>
+            <input
+              type="checkbox"
+              checked={crashIncludeDumps}
+              disabled={crashBusy || crashSaved !== null}
+              onChange={(e) => void prepareCrashReport(e.target.checked)}
+            />
+            <span className="small">Include crash dumps (can contain fragments of dictated or meeting text)</span>
+          </label>
           <textarea
             className="textarea"
             readOnly

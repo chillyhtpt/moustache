@@ -763,10 +763,7 @@ impl MeetingEngine {
         };
         let audio = pad_for_stt(&seg.samples);
         let stt = if supports_parakeet_language(req.language_hint.as_deref()) {
-            self.runtime
-                .parakeet
-                .transcribe_segment(&audio, &req)
-                .await
+            self.runtime.parakeet.transcribe_segment(&audio, &req).await
         } else {
             self.runtime
                 .whisper_turbo
@@ -878,7 +875,11 @@ impl MeetingEngine {
         let you = speakers.you.clone();
         let has_self = enrolled.iter().any(|(_, _, is_self, _)| *is_self);
         let has_other = enrolled.iter().any(|(_, _, is_self, _)| !*is_self);
-        if !has_self || !has_other || samples.len() < MIN_NEW_SPEAKER_SAMPLES || !self.models.is_installed() {
+        if !has_self
+            || !has_other
+            || samples.len() < MIN_NEW_SPEAKER_SAMPLES
+            || !self.models.is_installed()
+        {
             return you;
         }
         let Ok(Some(emb)) = self.models.embed(samples.to_vec()).await else {
@@ -1334,7 +1335,8 @@ impl MeetingEngine {
         if clusters.len() < 2 {
             return turns;
         }
-        let mut centroids: std::collections::HashMap<i32, Vec<f32>> = std::collections::HashMap::new();
+        let mut centroids: std::collections::HashMap<i32, Vec<f32>> =
+            std::collections::HashMap::new();
         for c in &clusters {
             let audio = cluster_audio(samples, &turns, *c, 30);
             // 1.5 s is the shortest audio that gives a usable voiceprint.
@@ -1394,20 +1396,22 @@ impl MeetingEngine {
                     .collect()
             })
             .unwrap_or_default();
-        let whisper = (settings.meeting_redecode_suspects && self.runtime.whisper_turbo.is_installed())
-            .then(|| core_meetings::postcall::WhisperRedecoder(&self.runtime.whisper_turbo));
-        let audio = whisper.as_ref().map(|_| core_meetings::postcall::ChannelAudio {
-            mic: read_pcm(&dir.join("mic.pcm")),
-            remote: read_pcm(&dir.join("remote.pcm")),
-        });
+        let whisper = (settings.meeting_redecode_suspects
+            && self.runtime.whisper_turbo.is_installed())
+        .then(|| core_meetings::postcall::WhisperRedecoder(&self.runtime.whisper_turbo));
+        let audio = whisper
+            .as_ref()
+            .map(|_| core_meetings::postcall::ChannelAudio {
+                mic: read_pcm(&dir.join("mic.pcm")),
+                remote: read_pcm(&dir.join("remote.pcm")),
+            });
         let corrector = settings.meeting_correction_tier.and_then(|tier| {
-            self.runtime
-                .local_llm
-                .is_available(tier)
-                .then(|| core_meetings::postcall::LocalCorrector {
+            self.runtime.local_llm.is_available(tier).then(|| {
+                core_meetings::postcall::LocalCorrector {
                     engine: Arc::clone(&self.runtime.local_llm),
                     tier,
-                })
+                }
+            })
         });
         let input = core_meetings::postcall::PostCallInput {
             meeting_id: id,
@@ -1421,8 +1425,12 @@ impl MeetingEngine {
             &self.runtime.db,
             &input,
             audio.as_ref(),
-            whisper.as_ref().map(|w| w as &dyn core_meetings::postcall::Redecoder),
-            corrector.as_ref().map(|c| c as &dyn core_meetings::postcall::Corrector),
+            whisper
+                .as_ref()
+                .map(|w| w as &dyn core_meetings::postcall::Redecoder),
+            corrector
+                .as_ref()
+                .map(|c| c as &dyn core_meetings::postcall::Corrector),
         )
         .await;
         if !report.errors.is_empty() {

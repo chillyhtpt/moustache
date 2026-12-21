@@ -247,11 +247,15 @@ impl Backend {
     }
 
     /// Writes the same redacted crash report zip as the desktop app. Opens no browser.
-    pub fn crash_report_bundle(&self) -> Result<core_platform::CrashReportSaved, (u8, String)> {
+    pub fn crash_report_bundle(
+        &self,
+        include_minidumps: bool,
+    ) -> Result<core_platform::CrashReportSaved, (u8, String)> {
         let bundle = core_platform::build_crash_report(
             &self.data_dir,
             env!("CARGO_PKG_VERSION"),
             &core_platform::RedactionContext::from_env(),
+            include_minidumps,
         );
         let dest = core_platform::crash_report_dest_dir(&self.data_dir);
         core_platform::write_crash_report_zip(&bundle, &dest).map_err(|e| (1, e.to_string()))

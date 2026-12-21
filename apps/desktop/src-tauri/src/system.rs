@@ -219,11 +219,13 @@ static CRASH_REPORT_PREVIEW: std::sync::Mutex<Option<core_platform::CrashReportB
     std::sync::Mutex::new(None);
 
 /// Builds a redacted crash report preview. Nothing leaves the PC.
+/// `include_minidumps` adds Windows crash dumps (opt-in, default off).
 #[tauri::command]
 #[specta::specta]
 pub async fn prepare_crash_report(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
+    include_minidumps: bool,
 ) -> Result<core_platform::CrashReportPreview, String> {
     let root = runtime.data_root.clone();
     let version = app.package_info().version.to_string();
@@ -232,6 +234,7 @@ pub async fn prepare_crash_report(
             &root,
             &version,
             &core_platform::RedactionContext::from_env(),
+            include_minidumps,
         )
     })
     .await

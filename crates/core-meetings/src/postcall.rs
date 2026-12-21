@@ -22,8 +22,8 @@ use serde::Serialize;
 
 use crate::quality::{
     self, QSegment, Rejection, SuspectReason, Word, accept_redecode, check_chunk, chunk_segments,
-    correction_user_message, hide_early_noise, main_language, mean_logprob,
-    split_at_interjections, suspect_reason,
+    correction_user_message, hide_early_noise, main_language, mean_logprob, split_at_interjections,
+    suspect_reason,
 };
 
 /// Decodes audio again with the language forced (Whisper).
@@ -88,7 +88,10 @@ fn common_word(w: &str) -> bool {
     let lower = w.to_lowercase();
     is_common_english_word(&lower)
         || !quality::language_hits(&lower).is_empty()
-        || matches!(lower.as_str(), "de" | "en" | "in" | "is" | "we" | "op" | "of" | "een" | "het")
+        || matches!(
+            lower.as_str(),
+            "de" | "en" | "in" | "is" | "we" | "op" | "of" | "een" | "het"
+        )
 }
 
 fn qsegments(db: &ContextDatabase, detail: &MeetingDetail) -> Vec<(QSegment, Option<String>)> {
@@ -198,7 +201,12 @@ pub async fn improve_transcript(
     let mut suspects: Vec<(QSegment, &'static str)> = Vec::new();
     for (s, ch) in &segs {
         if let Some(reason) = suspect_reason(&s.text, mean_logprob(&s.words), &main) {
-            tracing::info!(meeting_id = id, segment_id = s.id, ?reason, "postcall: suspect segment");
+            tracing::info!(
+                meeting_id = id,
+                segment_id = s.id,
+                ?reason,
+                "postcall: suspect segment"
+            );
             if reason != SuspectReason::LowConfidence || s.words.len() < 5 {
                 suspects.push((s.clone(), channel_of(&detail, s, ch.as_deref())));
             }
@@ -209,7 +217,11 @@ pub async fn improve_transcript(
         report.redecoder = Some(rd.name());
         let t = Instant::now();
         for (s, ch) in &suspects {
-            let src = if *ch == "mic" { &audio.mic } else { &audio.remote };
+            let src = if *ch == "mic" {
+                &audio.mic
+            } else {
+                &audio.remote
+            };
             let a = ((s.start_ms.max(0) as usize) * 16).saturating_sub(REDECODE_PAD);
             let b = ((s.end_ms.max(0) as usize) * 16 + REDECODE_PAD).min(src.len());
             if a >= b {
@@ -225,7 +237,12 @@ pub async fn improve_transcript(
                             Err(e) => report.errors.push(format!("redecode store: {e}")),
                         }
                     }
-                    tracing::info!(meeting_id = id, segment_id = s.id, accepted = accept_redecode(&s.text, &text, &main), "postcall: re-decoded suspect segment");
+                    tracing::info!(
+                        meeting_id = id,
+                        segment_id = s.id,
+                        accepted = accept_redecode(&s.text, &text, &main),
+                        "postcall: re-decoded suspect segment"
+                    );
                 }
                 Err(e) => report.errors.push(format!("redecode {}: {e}", s.id)),
             }
@@ -240,8 +257,11 @@ pub async fn improve_transcript(
         };
         let matcher = PhoneticMatcher::new();
         for s in &detail.segments {
-            for (old, new) in dictionary_replacements(&s.text, input.dictionary, &matcher, &common_word) {
-                if let Ok(Some(_)) = db.apply_meeting_correction(id, s.id, &old, &new, "dictionary") {
+            for (old, new) in
+                dictionary_replacements(&s.text, input.dictionary, &matcher, &common_word)
+            {
+                if let Ok(Some(_)) = db.apply_meeting_correction(id, s.id, &old, &new, "dictionary")
+                {
                     report.dictionary_fixes += 1;
                 }
             }
@@ -264,7 +284,8 @@ pub async fn improve_transcript(
             .collect();
         for chunk in chunk_segments(&rows, input.llm_chunk_chars.max(400)) {
             report.llm_chunks += 1;
-            let user = correction_user_message(&detail.meeting.title, input.attendees, &terms, &chunk);
+            let user =
+                correction_user_message(&detail.meeting.title, input.attendees, &terms, &chunk);
             let raw = match llm.correct(quality::CORRECTION_SYSTEM_PROMPT, &user).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -284,10 +305,7 @@ pub async fn improve_transcript(
                 continue;
             }
             for (_, why) in &verdict.rejected {
-                *report
-                    .llm_rejected
-                    .entry(format!("{why:?}"))
-                    .or_insert(0) += 1;
+                *report.llm_rejected.entry(format!("{why:?}")).or_insert(0) += 1;
             }
             for r in &verdict.accepted {
                 if let Ok(Some(_)) = db.apply_meeting_correction(id, r.id, &r.old, &r.new, "llm") {
@@ -407,17 +425,40 @@ mod tests {
     #[tokio::test]
     async fn full_pass_on_a_small_meeting() {
         let db = ContextDatabase::open_in_memory().expect("db");
-        let m = db.create_meeting("Splunk ATR", MeetingMode::OnlineCall, Some("Teams")).expect("m");
-        let you = db.add_meeting_speaker(m, "You", true, None, None).expect("you");
-        let s1 = db.add_meeting_speaker(m, "Speaker 1", false, None, None).expect("s1");
+        let m = db
+            .create_meeting("Splunk ATR", MeetingMode::OnlineCall, Some("Teams"))
+            .expect("m");
+        let you = db
+            .add_meeting_speaker(m, "You", true, None, None)
+            .expect("you");
+        let s1 = db
+            .add_meeting_speaker(m, "Speaker 1", false, None, None)
+            .expect("s1");
         let ins = |sp, a, b, t: &str, ch| {
-            db.insert_meeting_segment_detailed(m, Some(sp), a, b, t, Some(ch), None).expect("seg").id
+            db.insert_meeting_segment_detailed(m, Some(sp), a, b, t, Some(ch), None)
+                .expect("seg")
+                .id
         };
         let noise = ins(s1, 0, 1_800, "quiero hary human", "remote");
-        ins(s1, 6_000, 9_000, "dat zit in de plunkdata van de ITR", "remote");
+        ins(
+            s1,
+            6_000,
+            9_000,
+            "dat zit in de plunkdata van de ITR",
+            "remote",
+        );
         let english = ins(you, 10_000, 11_000, "I don't", "mic");
-        ins(you, 12_000, 14_000, "ja dat klopt, kijk even in Splunk", "mic");
-        let audio = ChannelAudio { mic: vec![0.0; 16_000 * 20], remote: vec![0.0; 16_000 * 20] };
+        ins(
+            you,
+            12_000,
+            14_000,
+            "ja dat klopt, kijk even in Splunk",
+            "mic",
+        );
+        let audio = ChannelAudio {
+            mic: vec![0.0; 16_000 * 20],
+            remote: vec![0.0; 16_000 * 20],
+        };
         let dict = vec![entry("Splunk"), entry("ATR")];
         let input = PostCallInput {
             meeting_id: m,
@@ -438,19 +479,39 @@ mod tests {
         let texts: Vec<&str> = d.segments.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
             texts,
-            ["dat zit in de Splunkdata van de ATR", "ik weet het niet", "ja dat klopt, kijk even in Splunk"]
+            [
+                "dat zit in de Splunkdata van de ATR",
+                "ik weet het niet",
+                "ja dat klopt, kijk even in Splunk"
+            ]
         );
-        assert!(d.corrections.iter().any(|c| c.segment_id == english && c.source == "redecode"));
+        assert!(
+            d.corrections
+                .iter()
+                .any(|c| c.segment_id == english && c.source == "redecode")
+        );
         assert_eq!(d.corrections.len(), 3);
     }
 
     #[tokio::test]
     async fn looping_llm_changes_nothing() {
         let db = ContextDatabase::open_in_memory().expect("db");
-        let m = db.create_meeting("t", MeetingMode::OnlineCall, None).expect("m");
-        let you = db.add_meeting_speaker(m, "You", true, None, None).expect("you");
-        db.insert_meeting_segment_detailed(m, Some(you), 9_000, 10_000, "de leen is leeg", Some("mic"), None)
-            .expect("seg");
+        let m = db
+            .create_meeting("t", MeetingMode::OnlineCall, None)
+            .expect("m");
+        let you = db
+            .add_meeting_speaker(m, "You", true, None, None)
+            .expect("you");
+        db.insert_meeting_segment_detailed(
+            m,
+            Some(you),
+            9_000,
+            10_000,
+            "de leen is leeg",
+            Some("mic"),
+            None,
+        )
+        .expect("seg");
         let input = PostCallInput {
             meeting_id: m,
             language: Some("nl"),
@@ -459,7 +520,8 @@ mod tests {
             dictionary_pass: true,
             llm_chunk_chars: 1_500,
         };
-        let llm = FakeLlm("de lane de lane de lane de lane de lane de lane de lane de lane de lane");
+        let llm =
+            FakeLlm("de lane de lane de lane de lane de lane de lane de lane de lane de lane");
         let r = improve_transcript(&db, &input, None, None, Some(&llm)).await;
         assert_eq!(r.llm_loops, 1);
         assert_eq!(r.llm_accepted, 0);

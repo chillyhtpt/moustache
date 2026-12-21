@@ -59,6 +59,10 @@ pub enum Command {
         /// print its path and a prefilled GitHub issue link. Nothing is uploaded.
         #[arg(long)]
         bundle: bool,
+        /// With --bundle: also include Windows minidumps (.dmp). They can contain
+        /// fragments of dictated or meeting text. Off by default.
+        #[arg(long, requires = "bundle")]
+        include_minidumps: bool,
     },
     /// Run a Model Context Protocol server on stdin/stdout.
     Mcp,

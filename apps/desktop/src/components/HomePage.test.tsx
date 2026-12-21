@@ -41,6 +41,10 @@ const BASE_SETTINGS: AppSettings_Serialize = {
   meetingDetection: true,
   meetingEchoCancellation: true,
   meetingTeamsMuteSync: true,
+  meetingLanguage: null,
+  meetingRedecodeSuspects: true,
+  meetingDictionaryPass: true,
+  meetingCorrectionTier: null,
   meetingAutoStop: true,
   meetingSilenceStopSecs: 60,
 };

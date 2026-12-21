@@ -105,10 +105,14 @@ pub fn apply_replacement(text: &str, old: &str, new: &str) -> Option<String> {
     Some(format!("{}{}{}", &text[..at], new, &text[at + old.len()..]))
 }
 
+/// `(segment id, channel, words json)`.
+pub type SegmentExtra = (i64, Option<String>, Option<String>);
+
 /// A piece of a segment after a split: (start ms, end ms, text, words json).
 pub type SegmentPiece = (i64, i64, String, Option<String>);
 
 impl ContextDatabase {
+    #[allow(clippy::too_many_arguments)]
     /// Inserts a live segment with its source channel (`mic`/`remote`) and word timings.
     pub fn insert_meeting_segment_detailed(
         &self,
@@ -125,7 +129,9 @@ impl ContextDatabase {
             "INSERT INTO meeting_segments
                  (meeting_id, speaker_id, start_ms, end_ms, text, raw_text, channel, words_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
-            params![meeting_id, speaker_id, start_ms, end_ms, text, channel, words_json],
+            params![
+                meeting_id, speaker_id, start_ms, end_ms, text, channel, words_json
+            ],
         )?;
         Ok(crate::MeetingSegment {
             id: conn.last_insert_rowid(),
@@ -140,7 +146,7 @@ impl ContextDatabase {
     pub fn meeting_segment_extras(
         &self,
         meeting_id: i64,
-    ) -> Result<Vec<(i64, Option<String>, Option<String>)>, ContextError> {
+    ) -> Result<Vec<SegmentExtra>, ContextError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, channel, words_json FROM meeting_segments
@@ -179,12 +185,11 @@ impl ContextDatabase {
         };
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let (meeting_id, speaker_id, channel): (i64, Option<i64>, Option<String>) = tx
-            .query_row(
-                "SELECT meeting_id, speaker_id, channel FROM meeting_segments WHERE id = ?1",
-                [segment_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+        let (meeting_id, speaker_id, channel): (i64, Option<i64>, Option<String>) = tx.query_row(
+            "SELECT meeting_id, speaker_id, channel FROM meeting_segments WHERE id = ?1",
+            [segment_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         tx.execute(
             "UPDATE meeting_segments
              SET start_ms = ?2, end_ms = ?3, text = ?4, raw_text = ?4, words_json = ?5
@@ -366,15 +371,29 @@ mod tests {
         let m = db
             .create_meeting("Splunk sync", MeetingMode::OnlineCall, Some("Teams"))
             .expect("meeting");
-        let you = db.add_meeting_speaker(m, "You", true, None, None).expect("you");
+        let you = db
+            .add_meeting_speaker(m, "You", true, None, None)
+            .expect("you");
         let seg = db
-            .insert_meeting_segment_detailed(m, Some(you), 0, 2_000, "dat zit in de plunkdata", Some("mic"), None)
+            .insert_meeting_segment_detailed(
+                m,
+                Some(you),
+                0,
+                2_000,
+                "dat zit in de plunkdata",
+                Some("mic"),
+                None,
+            )
             .expect("seg");
         let c = db
             .apply_meeting_correction(m, seg.id, "plunkdata", "Splunkdata", "llm")
             .expect("apply")
             .expect("applied");
-        assert!(db.apply_meeting_correction(m, seg.id, "absent", "x", "llm").expect("ok").is_none());
+        assert!(
+            db.apply_meeting_correction(m, seg.id, "absent", "x", "llm")
+                .expect("ok")
+                .is_none()
+        );
         let d = db.meeting_detail(m).expect("detail").expect("some");
         assert_eq!(d.segments[0].text, "dat zit in de Splunkdata");
         assert_eq!(d.corrections.len(), 1);
@@ -389,7 +408,11 @@ mod tests {
         assert!(db.set_meeting_correction_applied(c, true).expect("redo"));
         let raw: String = db
             .conn()
-            .query_row("SELECT raw_text FROM meeting_segments WHERE id = ?1", [seg.id], |r| r.get(0))
+            .query_row(
+                "SELECT raw_text FROM meeting_segments WHERE id = ?1",
+                [seg.id],
+                |r| r.get(0),
+            )
             .expect("raw");
         assert_eq!(raw, "dat zit in de plunkdata");
     }
@@ -397,17 +420,47 @@ mod tests {
     #[test]
     fn split_hide_and_language() {
         let db = ContextDatabase::open_in_memory().expect("db");
-        let m = db.create_meeting("t", MeetingMode::OnlineCall, None).expect("meeting");
-        let s1 = db.add_meeting_speaker(m, "Speaker 1", false, None, None).expect("s1");
-        let you = db.add_meeting_speaker(m, "You", true, None, None).expect("you");
+        let m = db
+            .create_meeting("t", MeetingMode::OnlineCall, None)
+            .expect("meeting");
+        let s1 = db
+            .add_meeting_speaker(m, "Speaker 1", false, None, None)
+            .expect("s1");
+        let you = db
+            .add_meeting_speaker(m, "You", true, None, None)
+            .expect("you");
         let noise = db
-            .insert_meeting_segment_detailed(m, Some(s1), 0, 1_500, "quiero hary human", Some("remote"), None)
+            .insert_meeting_segment_detailed(
+                m,
+                Some(s1),
+                0,
+                1_500,
+                "quiero hary human",
+                Some("remote"),
+                None,
+            )
             .expect("noise");
         let long = db
-            .insert_meeting_segment_detailed(m, Some(s1), 120_000, 140_000, "dus dat werkt ja precies", Some("remote"), Some("[]"))
+            .insert_meeting_segment_detailed(
+                m,
+                Some(s1),
+                120_000,
+                140_000,
+                "dus dat werkt ja precies",
+                Some("remote"),
+                Some("[]"),
+            )
             .expect("long");
-        db.insert_meeting_segment_detailed(m, Some(you), 134_800, 135_400, "Toch?", Some("mic"), None)
-            .expect("toch");
+        db.insert_meeting_segment_detailed(
+            m,
+            Some(you),
+            134_800,
+            135_400,
+            "Toch?",
+            Some("mic"),
+            None,
+        )
+        .expect("toch");
         let ids = db
             .split_meeting_segment(
                 long.id,
@@ -423,7 +476,12 @@ mod tests {
         let texts: Vec<&str> = d.segments.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(texts, ["dus dat werkt", "Toch?", "ja precies"]);
         assert_eq!(d.blocks.len(), 3);
-        assert_eq!(db.meeting_segment_extras(m).expect("extras")[1].1.as_deref(), Some("mic"));
+        assert_eq!(
+            db.meeting_segment_extras(m).expect("extras")[1]
+                .1
+                .as_deref(),
+            Some("mic")
+        );
 
         assert_eq!(db.meeting_language(m).expect("lang"), None);
         db.set_meeting_language(m, Some("nl")).expect("set");
@@ -434,9 +492,15 @@ mod tests {
 
     #[test]
     fn phrase_search_is_whole_word_and_utf8_safe() {
-        assert_eq!(apply_replacement("de leen en de leening", "leen", "lane").as_deref(), Some("de lane en de leening"));
+        assert_eq!(
+            apply_replacement("de leen en de leening", "leen", "lane").as_deref(),
+            Some("de lane en de leening")
+        );
         assert_eq!(apply_replacement("kleen", "leen", "lane"), None);
-        assert_eq!(apply_replacement("Ëmiël zegt Emiël", "Emiël", "Emiel").as_deref(), Some("Ëmiël zegt Emiel"));
+        assert_eq!(
+            apply_replacement("Ëmiël zegt Emiël", "Emiël", "Emiel").as_deref(),
+            Some("Ëmiël zegt Emiel")
+        );
         assert_eq!(find_phrase("ééé", "é"), None);
     }
 
@@ -451,7 +515,13 @@ mod tests {
             (7, Some(1), 8_100, 8_500),
             (6, Some(2), 9_000, 9_500),
         ];
-        let ids: Vec<Vec<i64>> = transcript_blocks(&segs).iter().map(|x| x.segment_ids.clone()).collect();
-        assert_eq!(ids, vec![vec![1, 2], vec![3], vec![4], vec![5], vec![7], vec![6]]);
+        let ids: Vec<Vec<i64>> = transcript_blocks(&segs)
+            .iter()
+            .map(|x| x.segment_ids.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![vec![1, 2], vec![3], vec![4], vec![5], vec![7], vec![6]]
+        );
     }
 }

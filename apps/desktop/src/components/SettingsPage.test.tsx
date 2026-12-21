@@ -41,6 +41,10 @@ const BASE_SETTINGS: AppSettings_Serialize = {
   meetingDetection: true,
   meetingEchoCancellation: true,
   meetingTeamsMuteSync: true,
+  meetingLanguage: null,
+  meetingRedecodeSuspects: true,
+  meetingDictionaryPass: true,
+  meetingCorrectionTier: null,
   meetingAutoStop: true,
   meetingSilenceStopSecs: 60,
 };
@@ -77,14 +81,17 @@ const MOCK_DIAG: DiagnosticsReport_Serialize = {
 };
 
 const invoked: string[] = [];
+const preparedDumpFlags: unknown[] = [];
 
 function installTauriMock() {
   invoked.length = 0;
+  preparedDumpFlags.length = 0;
   let cbId = 1;
   const win = window as unknown as Record<string, unknown>;
   win.__TAURI_INTERNALS__ = {
-    invoke: async (cmd: string) => {
+    invoke: async (cmd: string, args?: Record<string, unknown>) => {
       invoked.push(cmd);
+      if (cmd === "prepare_crash_report") preparedDumpFlags.push(args?.includeMinidumps);
       switch (cmd) {
         case "prepare_crash_report":
           return {
@@ -97,6 +104,7 @@ function installTauriMock() {
             zipFileName: "moustache-crash-report-20261221T100000Z.zip",
             files: [{ name: "report.md", bytes: 10 }],
             previewText: "PREVIEW_TEXT_MARKER",
+            includeMinidumps: preparedDumpFlags.at(-1) === true,
           };
         case "send_crash_report":
           return {
@@ -191,6 +199,26 @@ describe("SettingsPage layout and overflow guards", () => {
     expect(await screen.findByText(/Zip saved: .*moustache-crash-report-/)).toBeTruthy();
     expect(invoked).toContain("send_crash_report");
     expect(screen.getByRole("button", { name: "Show in folder" })).toBeTruthy();
+  });
+
+  it("crash dumps are off by default and the preview is rebuilt when the checkbox changes", async () => {
+    render(
+      <AppProvider initial={BASE_SETTINGS}>
+        <SettingsPage section="updates" onSection={() => {}} onRunWizard={() => {}} />
+      </AppProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Send Crash Report…" }));
+    await screen.findByLabelText("Crash report preview");
+    const box = screen.getByRole("checkbox", {
+      name: "Include crash dumps (can contain fragments of dictated or meeting text)",
+    }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(preparedDumpFlags).toEqual([false]);
+    fireEvent.click(box);
+    await vi.waitFor(() => expect(preparedDumpFlags).toEqual([false, true]));
+    expect(await screen.findByRole("checkbox", { name: /Include crash dumps/ })).toHaveProperty("checked", true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(invoked).toContain("send_crash_report");
   });
 
   it("renders Integrations long CLI path with wrappable pill and every Settings tab cleanly", async () => {

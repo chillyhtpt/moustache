@@ -766,7 +766,13 @@ pub async fn import_dictionary(
     for (term, miss) in &rows {
         runtime
             .db
-            .upsert_dictionary_entry(term, miss.as_deref(), &matcher.primary_code(term), "import", true)
+            .upsert_dictionary_entry(
+                term,
+                miss.as_deref(),
+                &matcher.primary_code(term),
+                "import",
+                true,
+            )
             .map_err(|e| e.to_string())?;
     }
     tracing::info!(terms = rows.len(), "dictionary import");
@@ -795,7 +801,9 @@ pub async fn suggest_dictionary_terms(
         .map(|p| p.name)
         .collect();
     let texts = runtime.db.recent_meeting_texts(20).unwrap_or_default();
-    Ok(core_meetings::quality::suggest_terms(&names, &texts, &existing, 3))
+    Ok(core_meetings::quality::suggest_terms(
+        &names, &texts, &existing, 3,
+    ))
 }
 
 #[tauri::command]

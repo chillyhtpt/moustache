@@ -379,11 +379,13 @@ export const MEETING_LANGUAGES: { code: string; label: string }[] = [
 ];
 
 /** Language of this meeting only. "Default" follows Settings > Meetings. */
-function MeetingLanguageSelect({ meetingId }: { meetingId: number }) {
+function MeetingLanguageSelect({ meetingId }: { meetingId: number | null }) {
   const [value, setValue] = useState("default");
   useEffect(() => {
+    if (meetingId == null) return;
     void commands.getMeetingLanguage(meetingId).then((l) => setValue(l ?? "default"));
   }, [meetingId]);
+  if (meetingId == null) return null;
   return (
     <select
       className="select"

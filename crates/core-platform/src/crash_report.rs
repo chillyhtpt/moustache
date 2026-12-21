@@ -462,6 +462,8 @@ pub struct CrashReportPreview {
     pub files: Vec<CrashReportFile>,
     /// Human-readable preview of the issue text and of every file in the zip.
     pub preview_text: String,
+    /// True when the zip holds Windows minidumps (`.dmp`). Opt-in, default off.
+    pub include_minidumps: bool,
 }
 
 /// Result of Send: where the zip is and which link was built.
@@ -489,11 +491,16 @@ impl CrashReportBundle {
     }
 }
 
+/// Sentence shown in the preview when minidumps are included.
+pub const MINIDUMP_PRIVACY_SENTENCE: &str = "Crash dumps contain memory from the moment of the crash. They can contain fragments of text you dictated or of a meeting.";
+
 /// Collects a redacted crash report from `data_root/logs` only.
+/// Minidumps (`.dmp`) are read only when `include_minidumps` is true.
 pub fn build_crash_report(
     data_root: &Path,
     app_version: &str,
     ctx: &RedactionContext,
+    include_minidumps: bool,
 ) -> CrashReportBundle {
     let report = collect_diagnostics_report(data_root, app_version, CRASH_REPORT_LOG_LINES);
     let red = |s: &str| redact_report_text(s, ctx);
@@ -618,7 +625,10 @@ pub fn build_crash_report(
                 .unwrap_or(0);
             if name.ends_with(".txt") {
                 texts.push((mtime, name, path));
-            } else if name.ends_with(".dmp") && meta.len() <= MAX_MINIDUMP_BYTES {
+            } else if include_minidumps
+                && name.ends_with(".dmp")
+                && meta.len() <= MAX_MINIDUMP_BYTES
+            {
                 dumps.push((mtime, name, path, meta.len()));
             }
         }
@@ -659,6 +669,9 @@ pub fn build_crash_report(
     for f in &files {
         let _ = writeln!(preview_text, "- {} ({} bytes)", f.name, f.bytes);
     }
+    if include_minidumps {
+        let _ = writeln!(preview_text, "\n{MINIDUMP_PRIVACY_SENTENCE}");
+    }
     for (name, bytes) in &entries {
         if name.ends_with(".dmp") {
             let _ = writeln!(
@@ -686,6 +699,7 @@ pub fn build_crash_report(
             zip_file_name,
             files,
             preview_text,
+            include_minidumps,
         },
         entries,
     }
@@ -1005,13 +1019,20 @@ mod tests {
         .expect("crash");
         fs::write(logs.join("crash_20261221T100000Z.dmp"), b"MDMP-binary").expect("dmp");
 
-        let bundle = build_crash_report(root, "2.4.9", &ctx());
+        let bundle = build_crash_report(root, "2.4.9", &ctx(), true);
         let names = bundle.entry_names();
         assert!(names.contains(&"report.md"));
         assert!(names.contains(&"summary.json"));
         assert!(names.contains(&"logs/recent.log"));
         assert!(names.contains(&"crash/crash_20261221T100000Z.txt"));
         assert!(names.contains(&"crash/crash_20261221T100000Z.dmp"));
+        assert!(bundle.preview.include_minidumps);
+        assert!(
+            bundle
+                .preview
+                .preview_text
+                .contains(MINIDUMP_PRIVACY_SENTENCE)
+        );
         assert!(!names.iter().any(|n| n.ends_with(".db")
             || n.ends_with(".pcm")
             || n.ends_with(".wav")
@@ -1055,6 +1076,59 @@ mod tests {
                 assert!(!text.contains(secret), "{secret} leaked in zip");
             }
         }
+    }
+
+    fn zip_entry_names(archive: &mut ZipArchive<File>) -> Vec<String> {
+        (0..archive.len())
+            .filter_map(|i| archive.name_for_index(i)?.ok().map(|n| n.into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn minidumps_are_excluded_by_default_and_included_on_opt_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).expect("logs");
+        fs::write(
+            logs.join("crash_20261221T100000Z.txt"),
+            "Moustache Crash Report (Rust Panic)\nMessage: boom\n",
+        )
+        .expect("crash");
+        fs::write(logs.join("crash_20261221T100000Z.dmp"), b"MDMP-binary").expect("dmp");
+
+        let off = build_crash_report(root, "2.4.9", &ctx(), false);
+        assert!(!off.entry_names().iter().any(|n| n.ends_with(".dmp")));
+        assert!(!off.preview.files.iter().any(|f| f.name.ends_with(".dmp")));
+        assert!(!off.preview.preview_text.contains("MDMP"));
+        assert!(!off.preview.preview_text.contains(MINIDUMP_PRIVACY_SENTENCE));
+        assert!(!off.preview.include_minidumps);
+        let out = root.join("out-off");
+        let saved = write_crash_report_zip(&off, &out).expect("zip");
+        let mut archive =
+            ZipArchive::new(File::open(&saved.zip_path).expect("open")).expect("archive");
+        let names_off = zip_entry_names(&mut archive);
+        assert!(
+            !names_off.iter().any(|n| n.ends_with(".dmp")),
+            "{names_off:?}"
+        );
+
+        let on = build_crash_report(root, "2.4.9", &ctx(), true);
+        assert!(
+            on.entry_names()
+                .contains(&"crash/crash_20261221T100000Z.dmp")
+        );
+        assert!(on.preview.files.iter().any(|f| f.name.ends_with(".dmp")));
+        assert!(on.preview.preview_text.contains(MINIDUMP_PRIVACY_SENTENCE));
+        let out = root.join("out-on");
+        let saved = write_crash_report_zip(&on, &out).expect("zip");
+        let mut archive =
+            ZipArchive::new(File::open(&saved.zip_path).expect("open")).expect("archive");
+        assert!(
+            zip_entry_names(&mut archive)
+                .iter()
+                .any(|n| n.ends_with(".dmp"))
+        );
     }
 
     #[test]

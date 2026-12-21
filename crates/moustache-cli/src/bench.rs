@@ -139,7 +139,7 @@ fn segment_channel(samples: &[f32], vad: Option<&Path>, threshold: f32) -> Vec<S
     let mut vad = vad.and_then(|p| SileroVadSession::load(p, threshold).ok());
     let mut seg = Segmenter::new();
     let mut out = Vec::new();
-    for frame in samples.chunks_exact(FRAME) {
+    for frame in samples.as_chunks::<FRAME>().0 {
         let speech = match vad.as_mut() {
             Some(v) => {
                 let s = v
@@ -172,7 +172,8 @@ fn clean_reference(text: &str) -> String {
             }
             if let Some(i) = l.find(':') {
                 let head = &l[..i];
-                if head.split_whitespace().count() <= 3 && !head.chars().any(|c| c.is_ascii_digit()) {
+                if head.split_whitespace().count() <= 3 && !head.chars().any(|c| c.is_ascii_digit())
+                {
                     return l[i + 1..].trim().to_owned();
                 }
             }
@@ -196,7 +197,10 @@ fn dir_size(path: &Path) -> u64 {
 
 const STT_EDGE_PADDING: usize = 4_000;
 
-pub async fn run_bench(models: Arc<FileModelManager>, args: &BenchArgs) -> Result<BenchResult, String> {
+pub async fn run_bench(
+    models: Arc<FileModelManager>,
+    args: &BenchArgs,
+) -> Result<BenchResult, String> {
     let mic = read_pcm(&args.dir.join("mic.pcm"))?;
     let remote = read_pcm(&args.dir.join("remote.pcm"))?;
     let reference = clean_reference(
@@ -221,7 +225,11 @@ pub async fn run_bench(models: Arc<FileModelManager>, args: &BenchArgs) -> Resul
         })
         .collect();
     let terms: Vec<String> = match &args.terms {
-        Some(t) => t.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
+        Some(t) => t
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
         None => dictionary.iter().map(|d| d.term.clone()).collect(),
     };
     let attendees: Vec<String> = args
@@ -242,7 +250,9 @@ pub async fn run_bench(models: Arc<FileModelManager>, args: &BenchArgs) -> Resul
     let parakeet = LocalParakeetStt::with_plan(Arc::clone(&models), plan);
     let whisper = LocalWhisperTurboStt::new(Arc::clone(&models));
     if (args.stt == BenchStt::Whisper || args.redecode) && !whisper.is_installed() {
-        return Err("Whisper Large v3 Turbo is not installed (Settings > Voice & AI Models)".into());
+        return Err(
+            "Whisper Large v3 Turbo is not installed (Settings > Voice & AI Models)".into(),
+        );
     }
 
     let db = ContextDatabase::open_in_memory().map_err(|e| e.to_string())?;
@@ -302,7 +312,9 @@ pub async fn run_bench(models: Arc<FileModelManager>, args: &BenchArgs) -> Resul
                 .unwrap_or_default();
             with_timing += words.len();
             with_lp += words.iter().filter(|w| w.logprob.is_some()).count();
-            let words_json = (!words.is_empty()).then(|| serde_json::to_string(&words).ok()).flatten();
+            let words_json = (!words.is_empty())
+                .then(|| serde_json::to_string(&words).ok())
+                .flatten();
             db.insert_meeting_segment_detailed(
                 meeting,
                 Some(speaker),
@@ -351,8 +363,11 @@ pub async fn run_bench(models: Arc<FileModelManager>, args: &BenchArgs) -> Resul
         Some(t) => return Err(format!("local AI tier {t:?} is not installed")),
         None => None,
     };
-    let redecoder = args.redecode.then(|| WhisperRedecoder(&whisper));
-    let audio = ChannelAudio { mic: mic.clone(), remote: remote.clone() };
+    let redecoder = args.redecode.then_some(WhisperRedecoder(&whisper));
+    let audio = ChannelAudio {
+        mic: mic.clone(),
+        remote: remote.clone(),
+    };
     let input = PostCallInput {
         meeting_id: meeting,
         language: lang_opt.as_deref(),
@@ -380,7 +395,12 @@ pub async fn run_bench(models: Arc<FileModelManager>, args: &BenchArgs) -> Resul
     if let Some(p) = &args.transcript_out {
         std::fs::write(p, &transcript).map_err(|e| e.to_string())?;
     }
-    let hyp: String = detail.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+    let hyp: String = detail
+        .segments
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     let texts: Vec<String> = detail.segments.iter().map(|s| s.text.clone()).collect();
     let main = main_language(lang_opt.as_deref(), texts.iter().map(String::as_str));
     let counted = term_counts(&reference, &hyp, &terms);
@@ -408,8 +428,16 @@ pub async fn run_bench(models: Arc<FileModelManager>, args: &BenchArgs) -> Resul
         setup: format!(
             "{:?}{}{}{}",
             args.stt,
-            if args.redecode { "+whisper-redecode" } else { "" },
-            if args.dictionary_pass { "+dictionary" } else { "" },
+            if args.redecode {
+                "+whisper-redecode"
+            } else {
+                ""
+            },
+            if args.dictionary_pass {
+                "+dictionary"
+            } else {
+                ""
+            },
             match args.llm {
                 BenchLlm::Off => String::new(),
                 l => format!("+llm-{l:?}").to_lowercase(),
@@ -437,7 +465,14 @@ pub async fn run_bench(models: Arc<FileModelManager>, args: &BenchArgs) -> Resul
         corrections: detail
             .corrections
             .iter()
-            .map(|c| (c.segment_id, c.source.clone(), c.old_text.clone(), c.new_text.clone()))
+            .map(|c| {
+                (
+                    c.segment_id,
+                    c.source.clone(),
+                    c.old_text.clone(),
+                    c.new_text.clone(),
+                )
+            })
             .collect(),
     })
 }
@@ -448,7 +483,9 @@ mod tests {
 
     #[test]
     fn reference_cleanup_drops_labels_and_times() {
-        let r = clean_reference("[00:00:01] Jari: Hoi Emiel\nEmiel van Dam: ja, de lane\nGewoon tekst: met dubbelepunt 12:00");
+        let r = clean_reference(
+            "[00:00:01] Jari: Hoi Emiel\nEmiel van Dam: ja, de lane\nGewoon tekst: met dubbelepunt 12:00",
+        );
         assert_eq!(r, "Hoi Emiel ja, de lane met dubbelepunt 12:00");
     }
 }

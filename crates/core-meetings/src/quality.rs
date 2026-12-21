@@ -87,31 +87,185 @@ pub fn mean_logprob(words: &[Word]) -> Option<f32> {
 /// Function words that occur in one language only (words shared between the
 /// languages, such as "in", "is", "we", "de", "en", "no", are left out).
 const NL_WORDS: &[&str] = &[
-    "het", "een", "dat", "die", "niet", "ik", "je", "jij", "ze", "zijn", "van", "op", "met",
-    "voor", "naar", "maar", "ook", "nog", "wel", "dan", "als", "er", "om", "te", "wat", "hoe",
-    "waar", "kan", "moet", "gaat", "heb", "hebt", "heeft", "ja", "nee", "dus", "toch", "even",
-    "gewoon", "eigenlijk", "zit", "deze", "dit", "daar", "hier", "zo", "nu", "al", "kunnen",
-    "wordt", "worden", "mij", "mijn", "jouw", "hij", "zij", "ons", "onze", "hun", "bij", "uit",
-    "tot", "over", "door", "geen", "iets", "alles", "oké", "goed", "zeg", "zeggen", "weet",
-    "denk", "kijk", "klopt", "inderdaad", "precies", "heel", "veel", "wij", "jullie", "of",
-    "nou", "hè", "toen", "zou", "zal", "wil", "mee", "aan", "na", "geval", "ben", "bent",
-    "was", "waren", "komt", "komen", "doen", "doet", "ga", "zien", "zie",
+    "het",
+    "een",
+    "dat",
+    "die",
+    "niet",
+    "ik",
+    "je",
+    "jij",
+    "ze",
+    "zijn",
+    "van",
+    "op",
+    "met",
+    "voor",
+    "naar",
+    "maar",
+    "ook",
+    "nog",
+    "wel",
+    "dan",
+    "als",
+    "er",
+    "om",
+    "te",
+    "wat",
+    "hoe",
+    "waar",
+    "kan",
+    "moet",
+    "gaat",
+    "heb",
+    "hebt",
+    "heeft",
+    "ja",
+    "nee",
+    "dus",
+    "toch",
+    "even",
+    "gewoon",
+    "eigenlijk",
+    "zit",
+    "deze",
+    "dit",
+    "daar",
+    "hier",
+    "zo",
+    "nu",
+    "al",
+    "kunnen",
+    "wordt",
+    "worden",
+    "mij",
+    "mijn",
+    "jouw",
+    "hij",
+    "zij",
+    "ons",
+    "onze",
+    "hun",
+    "bij",
+    "uit",
+    "tot",
+    "over",
+    "door",
+    "geen",
+    "iets",
+    "alles",
+    "oké",
+    "goed",
+    "zeg",
+    "zeggen",
+    "weet",
+    "denk",
+    "kijk",
+    "klopt",
+    "inderdaad",
+    "precies",
+    "heel",
+    "veel",
+    "wij",
+    "jullie",
+    "of",
+    "nou",
+    "hè",
+    "toen",
+    "zou",
+    "zal",
+    "wil",
+    "mee",
+    "aan",
+    "na",
+    "geval",
+    "ben",
+    "bent",
+    "was",
+    "waren",
+    "komt",
+    "komen",
+    "doen",
+    "doet",
+    "ga",
+    "zien",
+    "zie",
 ];
 const EN_WORDS: &[&str] = &[
-    "the", "a", "and", "are", "that", "this", "it", "i", "you", "they", "not", "with", "for",
-    "but", "also", "well", "then", "what", "how", "where", "can", "must", "going", "have",
-    "has", "yes", "so", "just", "actually", "there", "now", "don't", "do", "does", "be",
-    "were", "my", "your", "he", "she", "our", "their", "at", "from", "by", "about", "all",
-    "some", "interesting", "think", "know", "right", "okay", "yeah", "really", "would",
-    "could", "should", "very", "because", "it's", "i'm", "that's", "there's", "of", "to",
+    "the",
+    "a",
+    "and",
+    "are",
+    "that",
+    "this",
+    "it",
+    "i",
+    "you",
+    "they",
+    "not",
+    "with",
+    "for",
+    "but",
+    "also",
+    "well",
+    "then",
+    "what",
+    "how",
+    "where",
+    "can",
+    "must",
+    "going",
+    "have",
+    "has",
+    "yes",
+    "so",
+    "just",
+    "actually",
+    "there",
+    "now",
+    "don't",
+    "do",
+    "does",
+    "be",
+    "were",
+    "my",
+    "your",
+    "he",
+    "she",
+    "our",
+    "their",
+    "at",
+    "from",
+    "by",
+    "about",
+    "all",
+    "some",
+    "interesting",
+    "think",
+    "know",
+    "right",
+    "okay",
+    "yeah",
+    "really",
+    "would",
+    "could",
+    "should",
+    "very",
+    "because",
+    "it's",
+    "i'm",
+    "that's",
+    "there's",
+    "of",
+    "to",
 ];
 const ES_WORDS: &[&str] = &[
-    "que", "quiero", "el", "la", "los", "las", "y", "es", "un", "una", "por", "para", "con",
-    "sí", "pero", "yo", "tu", "muy", "hola", "bueno", "pues", "esto", "eso",
+    "que", "quiero", "el", "la", "los", "las", "y", "es", "un", "una", "por", "para", "con", "sí",
+    "pero", "yo", "tu", "muy", "hola", "bueno", "pues", "esto", "eso",
 ];
 const DE_WORDS: &[&str] = &[
-    "ich", "nicht", "und", "ist", "das", "der", "die", "sie", "wir", "auch", "noch", "aber",
-    "mit", "für", "auf", "doch", "sehr", "jetzt",
+    "ich", "nicht", "und", "ist", "das", "der", "die", "sie", "wir", "auch", "noch", "aber", "mit",
+    "für", "auf", "doch", "sehr", "jetzt",
 ];
 
 /// Language hits per language code for a text.
@@ -158,11 +312,7 @@ pub fn detect_language(text: &str) -> Option<&'static str> {
 /// Main language of a meeting: the fixed setting, or the language with most hits.
 pub fn main_language<'a>(fixed: Option<&str>, texts: impl Iterator<Item = &'a str>) -> String {
     if let Some(code) = fixed.filter(|c| !c.is_empty() && *c != "auto") {
-        return code
-            .split(['-', '_'])
-            .next()
-            .unwrap_or(code)
-            .to_lowercase();
+        return code.split(['-', '_']).next().unwrap_or(code).to_lowercase();
     }
     let mut total: BTreeMap<&'static str, usize> = BTreeMap::new();
     for t in texts {
@@ -665,7 +815,8 @@ pub fn chunk_segments(segments: &[(i64, String)], max_chars: usize) -> Vec<Vec<(
     let mut out: Vec<Vec<(i64, String)>> = Vec::new();
     let mut size = 0;
     for s in segments {
-        if out.is_empty() || (size + s.1.len() > max_chars && !out.last().is_some_and(Vec::is_empty))
+        if out.is_empty()
+            || (size + s.1.len() > max_chars && !out.last().is_some_and(Vec::is_empty))
         {
             out.push(Vec::new());
             size = 0;
@@ -728,7 +879,10 @@ pub fn suggest_terms(
                 && part.chars().next().is_some_and(char::is_uppercase)
                 && !["van", "de", "der", "den", "het", "ter", "ten"].contains(&lower.as_str())
             {
-                push(part.trim_matches(|c: char| !c.is_alphanumeric()).to_owned(), &mut out);
+                push(
+                    part.trim_matches(|c: char| !c.is_alphanumeric()).to_owned(),
+                    &mut out,
+                );
             }
         }
     }
@@ -737,17 +891,22 @@ pub fn suggest_terms(
         let mut sentence_start = true;
         for raw in t.split_whitespace() {
             let w = raw.trim_matches(|c: char| !c.is_alphanumeric());
-            let is_acronym = w.len() >= 2 && w.len() <= 6 && w.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_uppercase());
+            let is_acronym = w.len() >= 2
+                && w.len() <= 6
+                && w.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && w.chars().any(|c| c.is_ascii_uppercase());
             let is_cap = w.chars().next().is_some_and(char::is_uppercase) && w.chars().count() >= 3;
-            if (is_acronym || (is_cap && !sentence_start))
-                && language_hits(w).is_empty()
-            {
+            if (is_acronym || (is_cap && !sentence_start)) && language_hits(w).is_empty() {
                 *counts.entry(w.to_owned()).or_insert(0) += 1;
             }
             sentence_start = raw.ends_with(['.', '?', '!']);
         }
     }
-    let mut ranked: Vec<(String, usize)> = counts.into_iter().filter(|(_, n)| *n >= min_count).collect();
+    let mut ranked: Vec<(String, usize)> = counts
+        .into_iter()
+        .filter(|(_, n)| *n >= min_count)
+        .collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     for (w, _) in ranked.into_iter().take(50) {
         push(w, &mut out);
@@ -794,7 +953,10 @@ pub fn term_counts(reference: &str, hyp: &str, terms: &[String]) -> Vec<(String,
     let count = |text: &str, term: &str| -> usize {
         let t = term.to_lowercase();
         text.split_whitespace()
-            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
             .filter(|w| {
                 if t.contains(' ') {
                     false
@@ -861,31 +1023,60 @@ mod tests {
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
-        let w = words_from_tokens(&toks, &[0.25, 0.4, 0.8, 1.2, 1.5], Some(&[-0.1, -0.3, -0.2, -2.0, -0.1]), 10_000, 12_000);
+        let w = words_from_tokens(
+            &toks,
+            &[0.25, 0.4, 0.8, 1.2, 1.5],
+            Some(&[-0.1, -0.3, -0.2, -2.0, -0.1]),
+            10_000,
+            12_000,
+        );
         let texts: Vec<&str> = w.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(texts, ["Splunk", "data", "is", "er"]);
         assert_eq!(w[0].start_ms, 10_250);
         assert_eq!(w[0].end_ms, 10_800);
         assert_eq!(w[3].end_ms, 12_000);
-        assert!((w[0].logprob.unwrap() + 0.2).abs() < 1e-6);
+        assert!((w[0].logprob.expect("logprob") + 0.2).abs() < 1e-6);
     }
 
     #[test]
     fn language_check_flags_the_brief_examples() {
-        assert_eq!(suspect_reason("quiero hary human", None, "nl"), Some(SuspectReason::ShortForeign));
-        assert_eq!(suspect_reason("I don't", None, "nl"), Some(SuspectReason::ShortForeign));
-        assert_eq!(suspect_reason("Yo, well there", None, "nl"), Some(SuspectReason::ShortForeign));
         assert_eq!(
-            suspect_reason("Is interesting... ATRlogging zit in the splunkdata", None, "nl"),
+            suspect_reason("quiero hary human", None, "nl"),
+            Some(SuspectReason::ShortForeign)
+        );
+        assert_eq!(
+            suspect_reason("I don't", None, "nl"),
+            Some(SuspectReason::ShortForeign)
+        );
+        assert_eq!(
+            suspect_reason("Yo, well there", None, "nl"),
+            Some(SuspectReason::ShortForeign)
+        );
+        assert_eq!(
+            suspect_reason(
+                "Is interesting... ATRlogging zit in the splunkdata",
+                None,
+                "nl"
+            ),
             Some(SuspectReason::MixedLanguage)
         );
-        assert_eq!(suspect_reason("Ja, dat klopt, ik kijk even in Splunk.", None, "nl"), None);
-        // Long English with no Dutch is left alone: the speaker really said it.
         assert_eq!(
-            suspect_reason("I think that the lane should be empty before we start the test", None, "nl"),
+            suspect_reason("Ja, dat klopt, ik kijk even in Splunk.", None, "nl"),
             None
         );
-        assert_eq!(suspect_reason("Snapchat", Some(-2.0), "nl"), Some(SuspectReason::LowConfidence));
+        // Long English with no Dutch is left alone: the speaker really said it.
+        assert_eq!(
+            suspect_reason(
+                "I think that the lane should be empty before we start the test",
+                None,
+                "nl"
+            ),
+            None
+        );
+        assert_eq!(
+            suspect_reason("Snapchat", Some(-2.0), "nl"),
+            Some(SuspectReason::LowConfidence)
+        );
     }
 
     #[test]
@@ -898,7 +1089,13 @@ mod tests {
     #[test]
     fn early_noise_is_hidden_but_real_speech_kept() {
         let segs = vec![
-            q(1, 1, 0, 1_800, &[("quiero", 100), ("hary", 600), ("human", 1_000)]),
+            q(
+                1,
+                1,
+                0,
+                1_800,
+                &[("quiero", 100), ("hary", 600), ("human", 1_000)],
+            ),
             q(2, 2, 2_500, 4_000, &[("Hoi", 2_600), ("Emiel", 3_000)]),
             q(3, 1, 9_000, 10_000, &[("I", 9_100), ("don't", 9_400)]),
         ];
@@ -913,7 +1110,13 @@ mod tests {
             2,
             120_000,
             140_000,
-            &[("dus", 120_100), ("dat", 121_000), ("werkt", 125_000), ("ja", 135_600), ("precies", 136_000)],
+            &[
+                ("dus", 120_100),
+                ("dat", 121_000),
+                ("werkt", 125_000),
+                ("ja", 135_600),
+                ("precies", 136_000),
+            ],
         );
         let mic = q(11, 1, 134_800, 135_400, &[("Toch?", 134_900)]);
         let splits = split_at_interjections(&[remote, mic]);
@@ -925,7 +1128,7 @@ mod tests {
         assert_eq!(pieces[1].text, "ja precies");
         assert_eq!(pieces[1].start_ms, 135_600);
         // After the split, ordering by start puts "Toch?" before the answer.
-        let mut rows = vec![
+        let mut rows = [
             (10, Some(2), pieces[0].start_ms, pieces[0].end_ms),
             (12, Some(2), pieces[1].start_ms, pieces[1].end_ms),
             (11, Some(1), 134_800, 135_400),
@@ -937,12 +1140,19 @@ mod tests {
     #[test]
     fn small_clusters_join_nearest_large_cluster() {
         // Cluster 0: 60 s. Cluster 5: 1.5 s at the end. Cluster 7: 2 s.
-        let turns = vec![(0.0, 60.0, 0), (280.0, 281.5, 5), (100.0, 102.0, 7), (110.0, 150.0, 3)];
+        let turns = vec![
+            (0.0, 60.0, 0),
+            (280.0, 281.5, 5),
+            (100.0, 102.0, 7),
+            (110.0, 150.0, 3),
+        ];
         let m = absorb_small_clusters(&turns, MIN_CLUSTER_SPEECH_S, |_, _| None);
         assert_eq!(m.get(&5), Some(&3));
         assert_eq!(m.get(&7), Some(&3));
         assert!(!m.contains_key(&0));
-        let m = absorb_small_clusters(&turns, MIN_CLUSTER_SPEECH_S, |s, l| Some(if s == 5 && l == 0 { 0.9 } else { 0.1 }));
+        let m = absorb_small_clusters(&turns, MIN_CLUSTER_SPEECH_S, |s, l| {
+            Some(if s == 5 && l == 0 { 0.9 } else { 0.1 })
+        });
         assert_eq!(m.get(&5), Some(&0));
     }
 
@@ -956,7 +1166,10 @@ mod tests {
 
     #[test]
     fn guards_accept_terms_and_spelling_only() {
-        let terms: Vec<String> = ["Splunk", "lane", "ATR", "Emiel", "Nick"].iter().map(|s| (*s).to_owned()).collect();
+        let terms: Vec<String> = ["Splunk", "lane", "ATR", "Emiel", "Nick"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
         let segs: BTreeMap<i64, String> = [
             (1, "dat zit in de plunkdata van de ITR".to_owned()),
             (2, "Hoi Nik, en éu ook".to_owned()),
@@ -975,8 +1188,20 @@ mod tests {
             {"id":1,"old":"lane","new":"lane"}
         ]}"#;
         let v = check_chunk(raw, &segs, &terms);
-        let ok: Vec<(&str, &str)> = v.accepted.iter().map(|r| (r.old.as_str(), r.new.as_str())).collect();
-        assert_eq!(ok, [("plunkdata", "Splunkdata"), ("ITR", "ATR"), ("Nik", "Nick"), ("Snapchat", "Snap ik")]);
+        let ok: Vec<(&str, &str)> = v
+            .accepted
+            .iter()
+            .map(|r| (r.old.as_str(), r.new.as_str()))
+            .collect();
+        assert_eq!(
+            ok,
+            [
+                ("plunkdata", "Splunkdata"),
+                ("ITR", "ATR"),
+                ("Nik", "Nick"),
+                ("Snapchat", "Snap ik")
+            ]
+        );
         let why: Vec<&Rejection> = v.rejected.iter().map(|(_, e)| e).collect();
         assert_eq!(
             why,
@@ -992,7 +1217,11 @@ mod tests {
     #[test]
     fn guards_reject_translation_and_free_text() {
         let segs: BTreeMap<i64, String> = [(1, "I don't".to_owned())].into_iter().collect();
-        let v = check_chunk(r#"{"replacements":[{"id":1,"old":"I don't","new":"ik niet"}]}"#, &segs, &[]);
+        let v = check_chunk(
+            r#"{"replacements":[{"id":1,"old":"I don't","new":"ik niet"}]}"#,
+            &segs,
+            &[],
+        );
         assert!(v.accepted.is_empty());
         let v = check_chunk("Here is the corrected transcript: ...", &segs, &[]);
         assert_eq!(v.chunk_rejected, Some(Rejection::NotJson));
@@ -1003,7 +1232,10 @@ mod tests {
         let looped = "de lane de lane de lane de lane de lane de lane de lane de lane";
         assert!(looks_like_loop(looped));
         let segs: BTreeMap<i64, String> = BTreeMap::new();
-        assert_eq!(check_chunk(looped, &segs, &[]).chunk_rejected, Some(Rejection::Loop));
+        assert_eq!(
+            check_chunk(looped, &segs, &[]).chunk_rejected,
+            Some(Rejection::Loop)
+        );
         let dup = r#"{"replacements":[{"id":1,"old":"a","new":"b"},{"id":1,"old":"a","new":"b"},{"id":1,"old":"a","new":"b"},{"id":1,"old":"a","new":"b"}]}"#;
         assert_eq!(parse_replacements(dup), Err(Rejection::Loop));
         assert!(!looks_like_loop(r#"{"replacements":[]}"#));
@@ -1025,7 +1257,10 @@ mod tests {
     #[test]
     fn suggestions_from_attendees_and_transcripts() {
         let s = suggest_terms(
-            &["Salm, Jari van der".into(), "Emiel Jansen <e.jansen@example.com>".into()],
+            &[
+                "Salm, Jari van der".into(),
+                "Emiel Jansen <e.jansen@example.com>".into(),
+            ],
             &["We kijken in Splunk. De ATR logt naar Splunk en de ATR ook.".into()],
             &["Jansen".into()],
             2,
@@ -1036,7 +1271,11 @@ mod tests {
     #[test]
     fn metrics() {
         assert!((word_error_rate("de lane is leeg", "de leen is leeg") - 0.25).abs() < 1e-9);
-        let c = term_counts("Splunk data in Splunk, lane", "plunkdata in Splunkdata, leen", &["Splunk".into(), "lane".into()]);
+        let c = term_counts(
+            "Splunk data in Splunk, lane",
+            "plunkdata in Splunkdata, leen",
+            &["Splunk".into(), "lane".into()],
+        );
         assert_eq!(c, vec![("Splunk".into(), 2, 1), ("lane".into(), 1, 0)]);
         assert_eq!(
             language_switches(&["I don't".into(), "ja dat klopt".into()], "nl"),

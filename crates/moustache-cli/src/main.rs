@@ -237,9 +237,10 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
             emit(None, &text).map_err(|e| (1, e))
         }
         Command::Bench(args) => {
-            let result = moustache_cli::bench::run_bench(std::sync::Arc::clone(&backend.models), args)
-                .await
-                .map_err(|e| (1, e))?;
+            let result =
+                moustache_cli::bench::run_bench(std::sync::Arc::clone(&backend.models), args)
+                    .await
+                    .map_err(|e| (1, e))?;
             let text = format::to_json(&result);
             emit(args.out.as_deref(), &text).map_err(|e| (1, e))?;
             if !quiet && args.out.is_some() {
@@ -255,8 +256,12 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
             }
             Ok(())
         }
-        Command::Diagnostics { bundle: true, .. } => {
-            let saved = backend.crash_report_bundle()?;
+        Command::Diagnostics {
+            bundle: true,
+            include_minidumps,
+            ..
+        } => {
+            let saved = backend.crash_report_bundle(*include_minidumps)?;
             let text = format!(
                 "Crash report zip: {}\nPrefilled issue link (open it in your browser, then attach the zip):\n{}\n",
                 saved.zip_path, saved.issue_url
