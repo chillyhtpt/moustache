@@ -45,6 +45,7 @@ const BASE_SETTINGS: AppSettings_Serialize = {
   alwaysShowBar: true,
   meetingDetection: true,
   meetingEchoCancellation: true,
+  meetingTeamsMuteSync: true,
 };
 
 const MEETING_8_SUMMARY: MeetingSummary_Serialize = {

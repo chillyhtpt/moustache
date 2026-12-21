@@ -67,6 +67,9 @@ pub struct AppSettings {
     pub meeting_detection: bool,
     /// Remove the call audio from your microphone during online calls (AEC3).
     pub meeting_echo_cancellation: bool,
+    /// Follow the Teams mute button: while you are muted in Teams, your
+    /// microphone is not transcribed. Uses the Teams third-party app API.
+    pub meeting_teams_mute_sync: bool,
 }
 
 impl Default for AppSettings {
@@ -87,6 +90,7 @@ impl Default for AppSettings {
             always_show_bar: true,
             meeting_detection: true,
             meeting_echo_cancellation: true,
+            meeting_teams_mute_sync: true,
         }
     }
 }
@@ -622,6 +626,17 @@ pub async fn stop_meeting(engine: State<'_, Arc<MeetingEngine>>) -> Result<Optio
     Ok(engine.inner().stop().await?.map(|id| id as f64))
 }
 
+/// Mutes or unmutes your microphone in the running meeting transcript. The
+/// meeting app itself is not changed. Returns `None` when no meeting records.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_meeting_mic_muted(
+    engine: State<'_, Arc<MeetingEngine>>,
+    muted: bool,
+) -> Result<Option<ActiveMeetingInfo>, String> {
+    Ok(engine.inner().set_mic_muted(muted).await)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn get_active_meeting(
@@ -1137,6 +1152,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             search_history,
             start_meeting,
             stop_meeting,
+            set_meeting_mic_muted,
             get_active_meeting,
             meeting_pack_installed,
             list_meetings,

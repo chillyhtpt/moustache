@@ -889,6 +889,19 @@ impl ContextDatabase {
         Ok(speaker)
     }
 
+    /// Changes only the label of a meeting speaker (no enrollment, confidence unchanged).
+    pub fn set_meeting_speaker_label(
+        &self,
+        speaker_id: i64,
+        label: &str,
+    ) -> Result<(), ContextError> {
+        self.conn().execute(
+            "UPDATE meeting_speakers SET label = ?2 WHERE id = ?1",
+            params![speaker_id, label],
+        )?;
+        Ok(())
+    }
+
     /// Renames a meeting speaker across the meeting. Only enrolls into `speaker_profiles`
     /// when `remember_voice` is true AND that speaker has at least one clean turn
     /// `>= min_clean_ms` (default 3000 ms).
