@@ -1126,10 +1126,12 @@ pub fn acknowledge_crash_banner(data_root: &Path, report: &DiagnosticsReport) {
 
 /// Exports a sanitized diagnostic ZIP bundle (`logs/*.log`, crash/WER reports, `status.json`).
 /// Never includes SQLite databases, transcripts, `.pcm` recordings, or API keys.
+/// Minidumps (`.dmp`) can hold raw memory, so they are copied only when `include_minidumps` is true.
 pub fn export_diagnostic_bundle(
     data_root: &Path,
     dest_zip: &Path,
     status_json: &serde_json::Value,
+    include_minidumps: bool,
 ) -> Result<u64, std::io::Error> {
     let logs_dir = data_root.join("logs");
     if let Some(parent) = dest_zip.parent() {
@@ -1157,7 +1159,8 @@ pub fn export_diagnostic_bundle(
                     zip.start_file(format!("logs/{name}"), opts)?;
                     zip.write_all(crate::crash_report::redact_report_text(&raw, &ctx).as_bytes())?;
                 }
-            } else if name.starts_with("crash_")
+            } else if include_minidumps
+                && name.starts_with("crash_")
                 && name.ends_with(".dmp")
                 && let Ok(meta) = entry.metadata()
                 && meta.len() <= 16 * 1024 * 1024
@@ -1260,6 +1263,7 @@ Response: Not available
             dir.path(),
             &zip_path,
             &serde_json::json!({"version": "2.4.2", "clipboard": "do not include"}),
+            false,
         )
         .expect("export bundle");
         assert!(bytes > 0);
@@ -1291,6 +1295,46 @@ Response: Not available
             .read_to_string(&mut log_content)
             .expect("read log");
         assert!(!log_content.contains("must never leak"));
+    }
+
+    #[test]
+    fn diagnostic_bundle_includes_minidump_only_when_opted_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).expect("logs");
+        fs::write(
+            logs.join("crash_20261221T110000Z.txt"),
+            "Moustache Crash Report (Win32 SEH)\nExceptionCode: 0xc0000005\n",
+        )
+        .expect("crash");
+        fs::write(logs.join("crash_20261221T110000Z.dmp"), b"MDMP_RAW_MEMORY").expect("dmp");
+        let status = serde_json::json!({"version": "2.4.9"});
+
+        let names_of = |zip_path: &Path| -> Vec<String> {
+            let mut archive =
+                ZipArchive::new(File::open(zip_path).expect("open zip")).expect("zip");
+            (0..archive.len())
+                .map(|i| {
+                    archive
+                        .by_index(i)
+                        .expect("entry")
+                        .name()
+                        .expect("utf8 name")
+                        .into_owned()
+                })
+                .collect()
+        };
+
+        let without = dir.path().join("without.zip");
+        export_diagnostic_bundle(dir.path(), &without, &status, false).expect("export without");
+        let names = names_of(&without);
+        assert!(names.contains(&"logs/crash_20261221T110000Z.txt".to_owned()));
+        assert!(!names.iter().any(|n| n.ends_with(".dmp")));
+
+        let with = dir.path().join("with.zip");
+        export_diagnostic_bundle(dir.path(), &with, &status, true).expect("export with");
+        let names = names_of(&with);
+        assert!(names.contains(&"logs/crash_20261221T110000Z.dmp".to_owned()));
     }
 
     #[test]

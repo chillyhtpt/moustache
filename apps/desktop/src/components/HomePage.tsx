@@ -156,7 +156,7 @@ export function HomePage({
         filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
       });
       if (!dest) return;
-      await commands.exportDiagnosticsZip(dest);
+      await commands.exportDiagnosticsZip(dest, false);
       toast("Diagnostic bundle saved.");
     } catch (e) {
       toast(formatError(e));

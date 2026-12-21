@@ -188,6 +188,7 @@ pub async fn export_diagnostics_zip(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     dest_path: String,
+    include_minidumps: bool,
 ) -> Result<f64, String> {
     let version = app.package_info().version.to_string();
     let root = runtime.data_root.clone();
@@ -206,7 +207,12 @@ pub async fn export_diagnostics_zip(
         "hookHealth": hook_health,
     });
     tokio::task::spawn_blocking(move || {
-        export_diagnostic_bundle(&root, Path::new(&dest_path), &status_json)
+        export_diagnostic_bundle(
+            &root,
+            Path::new(&dest_path),
+            &status_json,
+            include_minidumps,
+        )
     })
     .await
     .map_err(|e| e.to_string())?

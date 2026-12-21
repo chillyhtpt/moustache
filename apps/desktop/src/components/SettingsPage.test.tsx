@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppInfo_Serialize, AppSettings_Serialize, DiagnosticsReport_Serialize } from "../bindings";
 import { AppProvider } from "../lib/state";
@@ -208,15 +208,18 @@ describe("SettingsPage layout and overflow guards", () => {
       </AppProvider>,
     );
     fireEvent.click(await screen.findByRole("button", { name: "Send Crash Report…" }));
-    await screen.findByLabelText("Crash report preview");
-    const box = screen.getByRole("checkbox", {
+    // The diagnostics section has its own "Include crash dumps" checkbox, so scope to the crash modal.
+    const modal = (await screen.findByLabelText("Crash report preview")).parentElement as HTMLElement;
+    const box = within(modal).getByRole("checkbox", {
       name: "Include crash dumps (can contain fragments of dictated or meeting text)",
     }) as HTMLInputElement;
     expect(box.checked).toBe(false);
     expect(preparedDumpFlags).toEqual([false]);
     fireEvent.click(box);
     await vi.waitFor(() => expect(preparedDumpFlags).toEqual([false, true]));
-    expect(await screen.findByRole("checkbox", { name: /Include crash dumps/ })).toHaveProperty("checked", true);
+    await vi.waitFor(() =>
+      expect(within(modal).getByRole("checkbox", { name: /Include crash dumps/ })).toHaveProperty("checked", true),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(invoked).toContain("send_crash_report");
   });

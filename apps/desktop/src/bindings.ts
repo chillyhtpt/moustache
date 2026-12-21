@@ -36,7 +36,7 @@ export const commands = {
 	getDiagnosticsReport: (tailLines: number | null, options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticsReport_Serialize>("get_diagnostics_report", { tailLines }, options),
 	acknowledgeCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<null>("acknowledge_crash_report", undefined, options),
 	dismissCrashReport: (options?: InvokeOptions) => __TAURI_INVOKE<null>("dismiss_crash_report", undefined, options),
-	exportDiagnosticsZip: (destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_diagnostics_zip", { destPath }, options),
+	exportDiagnosticsZip: (destPath: string, includeMinidumps: boolean, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_diagnostics_zip", { destPath, includeMinidumps }, options),
 	/**
 	 *  Builds a redacted crash report preview. Nothing leaves the PC.
 	 *  `include_minidumps` adds Windows crash dumps (opt-in, default off).

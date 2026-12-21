@@ -1474,6 +1474,7 @@ function UpdatesSection() {
   const [confirm, setConfirm] = useState<"models" | "uninstall" | null>(null);
   const [diag, setDiag] = useState<DiagnosticsReport_Serialize | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
+  const [diagIncludeMinidumps, setDiagIncludeMinidumps] = useState(false);
   const [crashPreview, setCrashPreview] = useState<CrashReportPreview_Serialize | null>(null);
   const [crashSaved, setCrashSaved] = useState<CrashReportSaved_Serialize | null>(null);
   const [crashBusy, setCrashBusy] = useState(false);
@@ -1518,7 +1519,7 @@ function UpdatesSection() {
         filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
       });
       if (!dest) return;
-      await commands.exportDiagnosticsZip(dest);
+      await commands.exportDiagnosticsZip(dest, diagIncludeMinidumps);
       toast("Diagnostic bundle saved.");
     } catch (e) {
       toast(formatError(e));
@@ -1660,6 +1661,15 @@ function UpdatesSection() {
             >
               {exportingDiag ? "Exporting…" : "Export Diagnostic Bundle (.zip)"}
             </button>
+            <label className="row" style={{ gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={diagIncludeMinidumps}
+                disabled={exportingDiag}
+                onChange={(e) => setDiagIncludeMinidumps(e.target.checked)}
+              />
+              <span className="small">Include crash dumps (can contain fragments of dictated or meeting text)</span>
+            </label>
           </div>
         </SettingRow>
         <div className="divider" />
