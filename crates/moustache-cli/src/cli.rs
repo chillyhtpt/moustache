@@ -58,6 +58,9 @@ pub enum Command {
     },
     /// Run a Model Context Protocol server on stdin/stdout.
     Mcp,
+    /// Measure one STT + post-call set-up on a recorded meeting folder against a
+    /// reference transcript (WER, term errors, language switches, timings). Offline.
+    Bench(crate::bench::BenchArgs),
 }
 
 #[derive(Debug, Clone, clap::Args)]

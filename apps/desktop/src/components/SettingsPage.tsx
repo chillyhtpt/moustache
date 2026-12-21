@@ -1031,6 +1031,64 @@ function ModelsSection({ onOpenPolish }: { onOpenPolish: () => void }) {
             label="Follow my Teams mute button"
           />
         </SettingRow>
+        <SettingRow
+          title="Meeting language"
+          sub="The main language of your meetings. Moustache uses it to find lines that came out in the wrong language. You can change it per meeting while it records."
+        >
+          <select
+            className="select"
+            aria-label="Meeting language"
+            value={settings.meetingLanguage ?? "auto"}
+            onChange={(e) => saveSettings({ meetingLanguage: e.target.value === "auto" ? null : e.target.value })}
+          >
+            <option value="auto">Detect</option>
+            <option value="nl">Dutch</option>
+            <option value="en">English</option>
+            <option value="de">German</option>
+            <option value="fr">French</option>
+            <option value="es">Spanish</option>
+          </select>
+        </SettingRow>
+        <SettingRow
+          title="Check short lines in another language again"
+          sub="After the meeting, lines that look like the wrong language or have low confidence are decoded again with Whisper Large v3 Turbo in the meeting language. Needs Whisper installed. Runs on this PC."
+        >
+          <Toggle
+            on={settings.meetingRedecodeSuspects}
+            onChange={(v) => saveSettings({ meetingRedecodeSuspects: v })}
+            label="Check short lines again"
+          />
+        </SettingRow>
+        <SettingRow
+          title="Fix dictionary words in transcripts"
+          sub="After the meeting, words that sound like a dictionary term are replaced by that term. Every change is underlined and you can undo it."
+        >
+          <Toggle
+            on={settings.meetingDictionaryPass}
+            onChange={(v) => saveSettings({ meetingDictionaryPass: v })}
+            label="Fix dictionary words"
+          />
+        </SettingRow>
+        <SettingRow
+          title="Local AI transcript check"
+          sub="After the meeting, the local AI may replace a word or a short phrase with a dictionary term, a name or a clear spelling fix. It cannot rewrite or translate text. Every change is underlined and you can undo it. Runs on this PC."
+        >
+          <select
+            className="select"
+            aria-label="Local AI transcript check"
+            value={settings.meetingCorrectionTier ?? "off"}
+            onChange={(e) =>
+              saveSettings({
+                meetingCorrectionTier: e.target.value === "off" ? null : (e.target.value as "fast" | "balanced" | "deep"),
+              })
+            }
+          >
+            <option value="off">Off</option>
+            <option value="fast">Fast (Qwen3.5 0.8B)</option>
+            <option value="balanced">Balanced (Qwen3.5 2B)</option>
+            <option value="deep">Deep (Gemma 4 E2B)</option>
+          </select>
+        </SettingRow>
       </div>
       <div className="card settings-card">
         <label className="label" htmlFor="lang">

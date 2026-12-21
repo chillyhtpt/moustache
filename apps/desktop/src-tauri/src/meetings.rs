@@ -722,24 +722,33 @@ impl MeetingEngine {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let dict = self.runtime.db.list_dictionary().unwrap_or_default();
+        let language = self
+            .runtime
+            .db
+            .meeting_language(id)
+            .ok()
+            .flatten()
+            .or_else(|| settings.meeting_language.clone())
+            .or_else(|| settings.language_hint.clone());
         let req = SttRequest {
-            language_hint: settings.language_hint.clone(),
+            language_hint: language,
             hotwords: rank_hotwords(&dict, &[]),
         };
         let audio = pad_for_stt(&seg.samples);
         let stt = if supports_parakeet_language(req.language_hint.as_deref()) {
             self.runtime
                 .parakeet
-                .transcribe_16khz_with_diagnostics(&audio, &req)
+                .transcribe_segment(&audio, &req)
                 .await
         } else {
             self.runtime
                 .whisper_turbo
                 .transcribe_16khz_with_diagnostics(&audio, &req)
                 .await
+                .map(|(r, _)| (r, None))
         };
-        let text = match stt {
-            Ok((t, _)) => clean_fillers(&t.text),
+        let (text, detail) = match stt {
+            Ok((t, d)) => (clean_fillers(&t.text), d),
             Err(err) => {
                 tracing::warn!("meeting STT failed: {err}");
                 return;
@@ -748,20 +757,42 @@ impl MeetingEngine {
         if text.trim().is_empty() {
             return;
         }
+        // Word timings in meeting time: the decoded audio starts STT_EDGE_PADDING
+        // samples before the segment.
+        let words_json = detail.and_then(|d| {
+            let pad_ms = (STT_EDGE_PADDING / 16) as i64;
+            let words = core_meetings::quality::words_from_tokens(
+                &d.tokens,
+                &d.timestamps,
+                d.log_probs.as_deref(),
+                seg.start_ms - pad_ms,
+                seg.end_ms,
+            );
+            (!words.is_empty())
+                .then(|| serde_json::to_string(&words).ok())
+                .flatten()
+        });
 
         let speaker = if mode == MeetingMode::OnlineCall && stream == Stream::Mic {
-            speakers.you.clone()
+            self.mic_speaker(id, &seg.samples, speakers, enrolled).await
         } else {
-            self.resolve_remote_speaker(id, &seg.samples, speakers, enrolled)
+            self.resolve_remote_speaker(id, mode, &seg.samples, speakers, enrolled)
                 .await
         };
         let Some(speaker) = speaker else { return };
-        match self.runtime.db.insert_meeting_segment(
+        let channel = match (mode, stream) {
+            (MeetingMode::OnlineCall, Stream::Mic) => "mic",
+            (MeetingMode::OnlineCall, Stream::Remote) => "remote",
+            (MeetingMode::InPerson, _) => "mic",
+        };
+        match self.runtime.db.insert_meeting_segment_detailed(
             id,
             Some(speaker.id),
             seg.start_ms,
             seg.end_ms,
             &text,
+            Some(channel),
+            words_json.as_deref(),
         ) {
             Ok(segment) => {
                 if let Some(app) = self.app() {
@@ -807,13 +838,67 @@ impl MeetingEngine {
         })
     }
 
-    async fn resolve_remote_speaker(
+    /// Mic speech in an online call is "You", unless your enrolled voiceprint
+    /// clearly does not match and another enrolled voice does (for example a
+    /// colleague who talks into your laptop). Needs an enrolled self voice.
+    async fn mic_speaker(
         &self,
         id: i64,
         samples: &[f32],
         speakers: &mut SessionSpeakers,
         enrolled: &[(i64, String, bool, Vec<f32>)],
     ) -> Option<MeetingSpeaker> {
+        let you = speakers.you.clone();
+        let has_self = enrolled.iter().any(|(_, _, is_self, _)| *is_self);
+        let has_other = enrolled.iter().any(|(_, _, is_self, _)| !*is_self);
+        if !has_self || !has_other || samples.len() < MIN_NEW_SPEAKER_SAMPLES || !self.models.is_installed() {
+            return you;
+        }
+        let Ok(Some(emb)) = self.models.embed(samples.to_vec()).await else {
+            return you;
+        };
+        let best = |want_self: bool| {
+            enrolled
+                .iter()
+                .filter(|(_, _, s, _)| *s == want_self)
+                .map(|(p, n, _, e)| (*p, n.clone(), cosine_similarity(e, &emb)))
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+        };
+        let self_sim = best(true).map(|b| b.2);
+        let other = best(false);
+        if core_meetings::quality::mic_is_you(self_sim, other.as_ref().map(|o| o.2)) {
+            return you;
+        }
+        let (profile, name, sim) = other?;
+        tracing::info!(meeting_id = id, self_sim = ?self_sim, other_sim = sim, "mic segment matches another enrolled voice, not You");
+        if let Some(i) = speakers.speaker_by_profile(profile) {
+            return Some(speakers.others[i].0.clone());
+        }
+        let speaker = self.new_speaker(id, name, false, Some(profile), Some(&emb), "high")?;
+        speakers.others.push((speaker.clone(), emb, 1));
+        Some(speaker)
+    }
+
+    async fn resolve_remote_speaker(
+        &self,
+        id: i64,
+        mode: MeetingMode,
+        samples: &[f32],
+        speakers: &mut SessionSpeakers,
+        enrolled: &[(i64, String, bool, Vec<f32>)],
+    ) -> Option<MeetingSpeaker> {
+        // Remote-channel speech is never "You": drop the self voice from matching.
+        let filtered: Vec<(i64, String, bool, Vec<f32>)>;
+        let enrolled = if mode == MeetingMode::OnlineCall {
+            filtered = enrolled
+                .iter()
+                .filter(|(_, _, is_self, _)| !*is_self)
+                .cloned()
+                .collect();
+            filtered.as_slice()
+        } else {
+            enrolled
+        };
         let embedding = if self.models.is_installed() {
             self.models.embed(samples.to_vec()).await.ok().flatten()
         } else {
@@ -910,6 +995,9 @@ impl MeetingEngine {
                 tracing::warn!("speaker refinement skipped: {err}");
             }
             self.models.unload().await;
+            // Speakers are final: show them now, then improve the text.
+            self.emit_updated(id);
+            self.improve_transcript(id, &dir).await;
             let _ = std::fs::remove_dir_all(&dir);
             self.emit_updated(id);
 
@@ -1100,6 +1188,7 @@ impl MeetingEngine {
             .await
             .map_err(|e| e.to_string())?;
         let turns = postprocess_diarization_turns(&raw_turns);
+        let turns = self.absorb_small_clusters(id, &samples, turns).await;
         let plan = plan_reassignment(&detail, &turns);
         if plan.segment_cluster.is_empty() {
             return Ok(());
@@ -1112,11 +1201,16 @@ impl MeetingEngine {
             .iter()
             .map(|(c, s)| (*c, *s))
             .collect();
-        let enrolled = self
+        let online = detail.meeting.mode == MeetingMode::OnlineCall;
+        let enrolled: Vec<(i64, String, bool, Vec<f32>)> = self
             .runtime
             .db
             .speaker_voiceprint_samples()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            // The remote channel is never "You".
+            .filter(|(_, _, is_self, _)| !(online && *is_self))
+            .collect();
         let prints: Vec<(i64, Vec<f32>)> = enrolled
             .iter()
             .map(|(p, _, _, e)| (*p, e.clone()))
@@ -1194,6 +1288,122 @@ impl MeetingEngine {
             }
         }
         Ok(())
+    }
+
+    /// Diarization clusters with less than about 3 s of speech join the nearest
+    /// large cluster (most similar voiceprint, else closest in time), so a few
+    /// short lines never create a new speaker.
+    async fn absorb_small_clusters(
+        &self,
+        id: i64,
+        samples: &[f32],
+        turns: Vec<DiarizationTurn>,
+    ) -> Vec<DiarizationTurn> {
+        let tuples: Vec<(f32, f32, i32)> = turns
+            .iter()
+            .map(|t| (t.start_s, t.end_s, t.speaker))
+            .collect();
+        let clusters: std::collections::BTreeSet<i32> = turns.iter().map(|t| t.speaker).collect();
+        if clusters.len() < 2 {
+            return turns;
+        }
+        let mut centroids: std::collections::HashMap<i32, Vec<f32>> = std::collections::HashMap::new();
+        for c in &clusters {
+            let audio = cluster_audio(samples, &turns, *c, 30);
+            // 1.5 s is the shortest audio that gives a usable voiceprint.
+            if audio.len() >= 24_000
+                && let Ok(Some(e)) = self.models.embed(audio).await
+            {
+                centroids.insert(*c, e);
+            }
+        }
+        let map = core_meetings::quality::absorb_small_clusters(
+            &tuples,
+            core_meetings::quality::MIN_CLUSTER_SPEECH_S,
+            |a, b| Some(cosine_similarity(centroids.get(&a)?, centroids.get(&b)?)),
+        );
+        if !map.is_empty() {
+            tracing::info!(meeting_id = id, absorbed = ?map, "small diarization clusters joined the nearest large cluster");
+        }
+        turns
+            .into_iter()
+            .map(|mut t| {
+                if let Some(target) = map.get(&t.speaker) {
+                    t.speaker = *target;
+                }
+                t
+            })
+            .collect()
+    }
+
+    /// Post-call transcript improvement (see `core_meetings::postcall`).
+    async fn improve_transcript(&self, id: i64, dir: &Path) {
+        let settings = self
+            .runtime
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let language = self
+            .runtime
+            .db
+            .meeting_language(id)
+            .ok()
+            .flatten()
+            .or(settings.meeting_language.clone());
+        let dictionary = self.runtime.db.list_dictionary().unwrap_or_default();
+        // No calendar access: attendee names come from named speakers of this meeting.
+        let attendees: Vec<String> = self
+            .runtime
+            .db
+            .meeting_detail(id)
+            .ok()
+            .flatten()
+            .map(|d| {
+                d.speakers
+                    .iter()
+                    .filter(|s| s.profile_id.is_some() && !s.is_self)
+                    .map(|s| s.label.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let whisper = (settings.meeting_redecode_suspects && self.runtime.whisper_turbo.is_installed())
+            .then(|| core_meetings::postcall::WhisperRedecoder(&self.runtime.whisper_turbo));
+        let audio = whisper.as_ref().map(|_| core_meetings::postcall::ChannelAudio {
+            mic: read_pcm(&dir.join("mic.pcm")),
+            remote: read_pcm(&dir.join("remote.pcm")),
+        });
+        let corrector = settings.meeting_correction_tier.and_then(|tier| {
+            self.runtime
+                .local_llm
+                .is_available(tier)
+                .then(|| core_meetings::postcall::LocalCorrector {
+                    engine: Arc::clone(&self.runtime.local_llm),
+                    tier,
+                })
+        });
+        let input = core_meetings::postcall::PostCallInput {
+            meeting_id: id,
+            language: language.as_deref(),
+            dictionary: &dictionary,
+            attendees: &attendees,
+            dictionary_pass: settings.meeting_dictionary_pass,
+            llm_chunk_chars: 1_500,
+        };
+        let report = core_meetings::postcall::improve_transcript(
+            &self.runtime.db,
+            &input,
+            audio.as_ref(),
+            whisper.as_ref().map(|w| w as &dyn core_meetings::postcall::Redecoder),
+            corrector.as_ref().map(|c| c as &dyn core_meetings::postcall::Corrector),
+        )
+        .await;
+        if !report.errors.is_empty() {
+            tracing::warn!(meeting_id = id, errors = ?report.errors, "post-call transcript pass had errors");
+        }
+        if whisper.is_some() {
+            self.runtime.whisper_turbo.unload().await;
+        }
     }
 
     pub async fn write_ai_notes(&self, id: i64) -> Result<(), String> {
@@ -1686,6 +1896,8 @@ mod tests {
             ai_notes: None,
             speakers,
             segments,
+            corrections: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -1801,6 +2013,8 @@ mod tests {
                 seg(13, 3, 5_000, 7_000), // live speaker 3, cluster 1
                 seg(14, 3, 7_000, 9_000), // cluster 2: new speaker
             ],
+            corrections: Vec::new(),
+            blocks: Vec::new(),
         };
         let turns = vec![
             DiarizationTurn {

@@ -236,6 +236,25 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
             };
             emit(None, &text).map_err(|e| (1, e))
         }
+        Command::Bench(args) => {
+            let result = moustache_cli::bench::run_bench(std::sync::Arc::clone(&backend.models), args)
+                .await
+                .map_err(|e| (1, e))?;
+            let text = format::to_json(&result);
+            emit(args.out.as_deref(), &text).map_err(|e| (1, e))?;
+            if !quiet && args.out.is_some() {
+                eprintln!(
+                    "{}: WER {:.3}, term errors {}, language switches {}, live STT {} ms, post-call {} ms",
+                    result.setup,
+                    result.wer_vs_reference,
+                    result.term_errors,
+                    result.language_switches.len(),
+                    result.live_stt_ms,
+                    result.postcall.total_ms
+                );
+            }
+            Ok(())
+        }
         Command::Diagnostics { tail, json } => {
             let report = backend.diagnostics(*tail);
             let text = if *json {

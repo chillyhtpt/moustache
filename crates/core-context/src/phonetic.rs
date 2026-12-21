@@ -795,6 +795,120 @@ pub fn apply_dictionary_and_phonetic_passes(
     out_tokens.join(" ")
 }
 
+/// The dictionary pass as a list of `(old phrase, new phrase)` replacements on
+/// whole words, so every change can be stored as a marked, undoable correction.
+/// Besides exact misspellings and 1..3-word phonetic matches it also fixes a
+/// term (5+ letters) glued in front of a compound, for example
+/// "plunkdata" -> "Splunkdata". `is_common` protects ordinary words of the
+/// meeting language from being replaced.
+pub fn dictionary_replacements(
+    text: &str,
+    entries: &[DictionaryEntry],
+    matcher: &PhoneticMatcher,
+    is_common: &dyn Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if text.trim().is_empty() || entries.is_empty() {
+        return out;
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut matched: Option<(usize, String, String)> = None;
+        for width in (1..=3).rev() {
+            if i + width > tokens.len() {
+                continue;
+            }
+            if width > 1 {
+                let first_core = strip_punct(tokens[i]).1;
+                let last_core = strip_punct(tokens[i + width - 1]).1;
+                if is_stopword(first_core) || is_stopword(last_core) {
+                    continue;
+                }
+                // A phrase never swallows a common word or a term that is already right.
+                let window_has = |t: &&str| {
+                    let c = strip_punct(t).1;
+                    is_common(c) || entries.iter().any(|e| e.term == c)
+                };
+                if tokens[i..i + width].iter().any(window_has) {
+                    continue;
+                }
+            }
+            let raw_window = tokens[i..i + width].join(" ");
+            let (_, core, _) = strip_punct(&raw_window);
+            if core.is_empty() {
+                continue;
+            }
+            let exact = entries.iter().find(|e| {
+                e.misspelling
+                    .as_deref()
+                    .is_some_and(|m| !m.is_empty() && m.eq_ignore_ascii_case(core))
+            });
+            let found = exact.or_else(|| {
+                entries
+                    .iter()
+                    .find(|e| matcher.matches_candidate(core, &e.term, |w| is_common(w)))
+            });
+            if let Some(e) = found
+                && core != e.term
+            {
+                matched = Some((width, core.to_owned(), e.term.clone()));
+                break;
+            }
+        }
+        if matched.is_none() {
+            let (_, core, _) = strip_punct(tokens[i]);
+            matched = glued_term(core, entries, matcher).map(|new| (1, core.to_owned(), new));
+        }
+        if let Some((used, old, new)) = matched {
+            if !out.iter().any(|(o, _)| *o == old) {
+                out.push((old, new));
+            }
+            i += used;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// "plunkdata" -> "Splunkdata" when the start of a long word sounds like a
+/// dictionary term of 5+ letters and at least 3 letters follow it.
+fn glued_term(word: &str, entries: &[DictionaryEntry], matcher: &PhoneticMatcher) -> Option<String> {
+    let chars: Vec<char> = word.chars().collect();
+    for e in entries {
+        let n = e.term.chars().count();
+        if n < 5 || e.term.contains(' ') || chars.len() < n + 2 {
+            continue;
+        }
+        // The cut whose head is most similar to the term wins.
+        let mut best: Option<(f64, String)> = None;
+        let target = fold_unicode_to_ascii_lower(&e.term);
+        for cut in [n, n - 1, n + 1] {
+            if cut + 3 > chars.len() {
+                continue;
+            }
+            let head: String = chars[..cut].iter().collect();
+            let rest: String = chars[cut..].iter().collect();
+            if head == e.term {
+                return None;
+            }
+            if head.eq_ignore_ascii_case(&e.term)
+                || matcher.matches_candidate(&head, &e.term, |_| false)
+            {
+                let sim = jaro_winkler(&fold_unicode_to_ascii_lower(&head), &target);
+                if best.as_ref().is_none_or(|(b, _)| sim > *b) {
+                    best = Some((sim, format!("{}{}", e.term, rest)));
+                }
+            }
+        }
+        if let Some((_, fixed)) = best {
+            return Some(fixed);
+        }
+    }
+    None
+}
+
 fn is_stopword(word: &str) -> bool {
     matches!(
         word.trim().to_ascii_lowercase().as_str(),
@@ -995,5 +1109,28 @@ mod tests {
         assert!(matcher.matches_candidate("belgie", "België", is_common_english_word));
         assert!(matcher.matches_candidate("abresh", "Abresch", is_common_english_word));
         assert!(matcher.matches_candidate("avancon", "Avancon", is_common_english_word));
+    }
+
+    #[test]
+    fn dictionary_replacements_fix_the_brief_terms_without_touching_dutch() {
+        let entries = vec![
+            entry("Splunk", None),
+            entry("lane", None),
+            entry("ATR", None),
+            entry("Emiel", None),
+            entry("Empty Tray Detection", None),
+        ];
+        let m = PhoneticMatcher::new();
+        let dutch = |w: &str| matches!(w.to_lowercase().as_str(), "lenen" | "land" | "lijn" | "het" | "een" | "en" | "de" | "in");
+        let r = dictionary_replacements("dat zit in de plunkdata en spunk data", &entries, &m, &dutch);
+        assert!(r.contains(&("plunkdata".into(), "Splunkdata".into())), "{r:?}");
+        assert!(r.contains(&("spunk".into(), "Splunk".into())), "{r:?}");
+        let r = dictionary_replacements("sprunkdata", &entries, &m, &dutch);
+        assert_eq!(r, vec![("sprunkdata".to_owned(), "Splunkdata".to_owned())]);
+        // Ordinary Dutch words stay.
+        assert!(dictionary_replacements("ik wil het land een lijn lenen", &entries, &m, &dutch).is_empty());
+        // Already correct terms are not reported.
+        let r = dictionary_replacements("Splunk en Splunkdata", &entries, &m, &dutch);
+        assert!(r.is_empty(), "{r:?}");
     }
 }

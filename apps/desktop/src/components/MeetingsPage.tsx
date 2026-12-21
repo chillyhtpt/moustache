@@ -369,6 +369,43 @@ function muteStatus(info: ActiveMeetingInfo_Serialize): string {
   }
 }
 
+export const MEETING_LANGUAGES: { code: string; label: string }[] = [
+  { code: "auto", label: "Detect" },
+  { code: "nl", label: "Dutch" },
+  { code: "en", label: "English" },
+  { code: "de", label: "German" },
+  { code: "fr", label: "French" },
+  { code: "es", label: "Spanish" },
+];
+
+/** Language of this meeting only. "Default" follows Settings > Meetings. */
+function MeetingLanguageSelect({ meetingId }: { meetingId: number }) {
+  const [value, setValue] = useState("default");
+  useEffect(() => {
+    void commands.getMeetingLanguage(meetingId).then((l) => setValue(l ?? "default"));
+  }, [meetingId]);
+  return (
+    <select
+      className="select"
+      aria-label="Meeting language"
+      title="Language of this meeting"
+      value={value}
+      onChange={(e) => {
+        const v = e.target.value;
+        setValue(v);
+        void commands.setMeetingLanguage(meetingId, v === "default" ? null : v);
+      }}
+    >
+      <option value="default">Language: default</option>
+      {MEETING_LANGUAGES.filter((l) => l.code !== "auto").map((l) => (
+        <option key={l.code} value={l.code}>
+          Language: {l.label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 function LiveMeeting({
   info,
   onStop,
@@ -444,6 +481,7 @@ function LiveMeeting({
             <Icon name={info.micMuted ? "mic-off" : "mic"} size={16} />
             {info.micMuted ? "My mic is not transcribed" : "Pause my mic"}
           </button>
+          <MeetingLanguageSelect meetingId={info.id} />
           <button type="button" className="btn" onClick={onBrowse}>
             All meetings
           </button>
@@ -772,6 +810,65 @@ function defaultDisplayName(label: string): string {
   return label.startsWith("Speaker ") || label === "Others" ? "" : label;
 }
 
+type Correction = NonNullable<MeetingDetail_Serialize["corrections"]>[number];
+
+const CORRECTION_SOURCE: Record<string, string> = {
+  dictionary: "dictionary",
+  llm: "local AI",
+  redecode: "second recognizer pass",
+};
+
+/** Segment text with applied corrections underlined; click one to undo it. */
+export function CorrectedText({
+  text,
+  corrections,
+  onUndo,
+}: {
+  text: string;
+  corrections: Correction[];
+  onUndo: (c: Correction) => void;
+}) {
+  if (corrections.length === 0) return <>{text}</>;
+  type Part = { text: string; correction?: Correction };
+  let parts: Part[] = [{ text }];
+  for (const c of corrections) {
+    const next: Part[] = [];
+    let done = false;
+    for (const p of parts) {
+      const at = p.correction || done ? -1 : p.text.indexOf(c.newText);
+      if (at < 0) {
+        next.push(p);
+        continue;
+      }
+      done = true;
+      if (at > 0) next.push({ text: p.text.slice(0, at) });
+      next.push({ text: c.newText, correction: c });
+      const rest = p.text.slice(at + c.newText.length);
+      if (rest) next.push({ text: rest });
+    }
+    parts = next;
+  }
+  return (
+    <>
+      {parts.map((p, i) =>
+        p.correction ? (
+          <button
+            key={i}
+            type="button"
+            className="correction-mark"
+            title={`Changed from "${p.correction.oldText}" by the ${CORRECTION_SOURCE[p.correction.source] ?? p.correction.source}. Click to undo.`}
+            onClick={() => p.correction && onUndo(p.correction)}
+          >
+            {p.text}
+          </button>
+        ) : (
+          <span key={i}>{p.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
 function Transcript({ detail, onChanged }: { detail: MeetingDetail_Serialize; onChanged: () => void }) {
   const { toast } = useApp();
   const [target, setTarget] = useState<SpeakerEditTarget | null>(null);
@@ -831,6 +928,21 @@ function Transcript({ detail, onChanged }: { detail: MeetingDetail_Serialize; on
     }
   };
 
+  const applied = (detail.corrections ?? []).filter((c) => c.applied);
+  const blocks =
+    detail.blocks && detail.blocks.length > 0
+      ? detail.blocks
+      : detail.segments.map((s) => ({ speakerId: s.speakerId, startMs: s.startMs, endMs: s.endMs, segmentIds: [s.id] }));
+
+  const undoCorrection = async (c: Correction) => {
+    try {
+      await commands.setMeetingCorrectionApplied(detail.meeting.id, c.id, false);
+      onChanged();
+    } catch (err) {
+      toast(formatError(err));
+    }
+  };
+
   if (detail.segments.length === 0) return <div className="empty">This meeting has no transcript.</div>;
 
   return (
@@ -864,16 +976,27 @@ function Transcript({ detail, onChanged }: { detail: MeetingDetail_Serialize; on
         </div>
         <p className="hint">Click any speaker badge or turn label to fix one turn or rename everyone cleanly.</p>
       </div>
+      {applied.length > 0 && (
+        <p className="hint">
+          {applied.length} automatic {applied.length === 1 ? "correction is" : "corrections are"} underlined. Click
+          one to undo it. The original recognizer text is kept.
+        </p>
+      )}
       <div className="card transcript transcript-primary">
-        {detail.segments.map((seg) => {
-          const sp = detail.speakers.find((s) => s.id === seg.speakerId);
+        {blocks.map((block) => {
+          const segs = block.segmentIds
+            .map((sid) => detail.segments.find((s) => s.id === sid))
+            .filter((s): s is MeetingSegment_Serialize => Boolean(s));
+          const first = segs[0];
+          if (!first) return null;
+          const sp = detail.speakers.find((s) => s.id === block.speakerId);
           return (
-            <div key={seg.id} className={`line ${sp?.isSelf ? "self" : ""}`}>
+            <div key={first.id} className={`line ${sp?.isSelf ? "self" : ""}`}>
               <button
                 type="button"
                 className="who turn-speaker-btn"
                 title="Click to fix just this turn or rename speaker"
-                onClick={() => sp && openEditor(sp, seg)}
+                onClick={() => sp && openEditor(sp, first)}
               >
                 {sp?.label ?? "Unknown"}
                 {sp?.matchConfidence === "low" && (
@@ -882,8 +1005,19 @@ function Transcript({ detail, onChanged }: { detail: MeetingDetail_Serialize; on
                   </span>
                 )}
               </button>
-              <span className="when">{stamp(seg.startMs)}</span>
-              <div>{seg.text}</div>
+              <span className="when">{stamp(block.startMs)}</span>
+              <div>
+                {segs.map((seg, i) => (
+                  <span key={seg.id}>
+                    {i > 0 ? " " : ""}
+                    <CorrectedText
+                      text={seg.text}
+                      corrections={applied.filter((c) => c.segmentId === seg.id)}
+                      onUndo={(c) => void undoCorrection(c)}
+                    />
+                  </span>
+                ))}
+              </div>
             </div>
           );
         })}

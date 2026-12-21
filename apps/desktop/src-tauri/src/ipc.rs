@@ -70,6 +70,17 @@ pub struct AppSettings {
     /// Follow the Teams mute button: while you are muted in Teams, your
     /// microphone is not transcribed. Uses the Teams third-party app API.
     pub meeting_teams_mute_sync: bool,
+    /// Main meeting language (`nl`, `en`, ...). `None` detects it per meeting.
+    /// A meeting can override it. Whisper gets it as a forced language; Parakeet
+    /// has no language option, so it is used to find suspect segments.
+    pub meeting_language: Option<String>,
+    /// After a meeting, decode short foreign or low-confidence segments again
+    /// with Whisper Large v3 Turbo and the language forced (only when installed).
+    pub meeting_redecode_suspects: bool,
+    /// Fix dictionary terms in meeting transcripts after the meeting.
+    pub meeting_dictionary_pass: bool,
+    /// Local AI tier for the guarded transcript correction pass; `None` = off.
+    pub meeting_correction_tier: Option<core_voice::LocalLlmTier>,
 }
 
 impl Default for AppSettings {
@@ -91,6 +102,10 @@ impl Default for AppSettings {
             meeting_detection: true,
             meeting_echo_cancellation: true,
             meeting_teams_mute_sync: true,
+            meeting_language: None,
+            meeting_redecode_suspects: true,
+            meeting_dictionary_pass: true,
+            meeting_correction_tier: None,
         }
     }
 }
@@ -675,6 +690,100 @@ pub async fn get_meeting(
         .map_err(|e| e.to_string())
 }
 
+/// Undoes (`applied = false`) or re-applies one marked transcript correction.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_meeting_correction_applied(
+    runtime: State<'_, Arc<AppRuntime>>,
+    meeting_id: f64,
+    correction_id: f64,
+    applied: bool,
+) -> Result<Option<MeetingDetail>, String> {
+    let ok = runtime
+        .db
+        .set_meeting_correction_applied(correction_id as i64, applied)
+        .map_err(|e| e.to_string())?;
+    if !ok {
+        return Err("The text changed; this correction cannot be switched back.".into());
+    }
+    runtime
+        .db
+        .meeting_detail(meeting_id as i64)
+        .map_err(|e| e.to_string())
+}
+
+/// Per-meeting language override (`auto` or empty follows the setting).
+/// Applies to segments transcribed after the change and to the post-call pass.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_meeting_language(
+    runtime: State<'_, Arc<AppRuntime>>,
+    meeting_id: f64,
+    language: Option<String>,
+) -> Result<(), String> {
+    runtime
+        .db
+        .set_meeting_language(meeting_id as i64, language.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_meeting_language(
+    runtime: State<'_, Arc<AppRuntime>>,
+    meeting_id: f64,
+) -> Result<Option<String>, String> {
+    runtime
+        .db
+        .meeting_language(meeting_id as i64)
+        .map_err(|e| e.to_string())
+}
+
+/// Imports dictionary terms from text or CSV (one term per line, or
+/// `term,misspelling`). Returns the updated dictionary.
+#[tauri::command]
+#[specta::specta]
+pub async fn import_dictionary(
+    runtime: State<'_, Arc<AppRuntime>>,
+    content: String,
+) -> Result<Vec<DictionaryEntry>, String> {
+    let rows = core_meetings::quality::parse_dictionary_import(&content);
+    let matcher = PhoneticMatcher::new();
+    for (term, miss) in &rows {
+        runtime
+            .db
+            .upsert_dictionary_entry(term, miss.as_deref(), &matcher.primary_code(term), "import", true)
+            .map_err(|e| e.to_string())?;
+    }
+    tracing::info!(terms = rows.len(), "dictionary import");
+    runtime.db.list_dictionary().map_err(|e| e.to_string())
+}
+
+/// Term suggestions from named speakers (enrolled voices) and the last 20 meetings.
+#[tauri::command]
+#[specta::specta]
+pub async fn suggest_dictionary_terms(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<String>, String> {
+    let existing: Vec<String> = runtime
+        .db
+        .list_dictionary()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|e| e.term)
+        .collect();
+    let names: Vec<String> = runtime
+        .db
+        .list_speaker_profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !p.is_self)
+        .map(|p| p.name)
+        .collect();
+    let texts = runtime.db.recent_meeting_texts(20).unwrap_or_default();
+    Ok(core_meetings::quality::suggest_terms(&names, &texts, &existing, 3))
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn update_meeting_notes(
@@ -1157,6 +1266,11 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             meeting_pack_installed,
             list_meetings,
             get_meeting,
+            set_meeting_correction_applied,
+            set_meeting_language,
+            get_meeting_language,
+            import_dictionary,
+            suggest_dictionary_terms,
             update_meeting_notes,
             rename_meeting,
             delete_meeting,

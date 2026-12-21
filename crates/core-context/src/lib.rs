@@ -9,6 +9,7 @@ pub mod learn;
 pub mod meetings;
 pub mod phonetic;
 pub mod snippets;
+pub mod transcript;
 pub mod style;
 
 pub use app_rules::{AppRule, MatchKind, resolve_rule};
@@ -24,6 +25,12 @@ pub use meetings::{
     MeetingSummary, SpeakerProfile, SpeakerSample, blob_to_embedding, embedding_to_blob,
     format_transcript,
 };
-pub use phonetic::{PhoneticMatcher, apply_dictionary_and_phonetic_passes, is_common_english_word};
+pub use transcript::{
+    MeetingCorrection, SegmentPiece, TranscriptBlock, apply_replacement, find_phrase, transcript_blocks,
+};
+pub use phonetic::{
+    PhoneticMatcher, apply_dictionary_and_phonetic_passes, dictionary_replacements,
+    is_common_english_word,
+};
 pub use snippets::{SnippetVars, expand_snippet};
 pub use style::{StyleCategory, StyleProfile, classify_window};

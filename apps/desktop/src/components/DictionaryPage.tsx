@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { type DictionaryEntry_Serialize, type LearnedCandidate, commands } from "../bindings";
 import { formatError } from "../lib/format";
 import { useApp } from "../lib/state";
@@ -10,6 +10,8 @@ export function DictionaryPage() {
   const [candidates, setCandidates] = useState<LearnedCandidate[]>([]);
   const [term, setTerm] = useState("");
   const [soundsLike, setSoundsLike] = useState("");
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const fileInput = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -24,6 +26,36 @@ export function DictionaryPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const importFile = async (file: File) => {
+    try {
+      const before = entries.length;
+      const next = await commands.importDictionary(await file.text());
+      setEntries(next);
+      toast(`Imported ${Math.max(0, next.length - before)} new terms from ${file.name}.`);
+    } catch (e) {
+      toast(formatError(e));
+    }
+  };
+
+  const suggest = async () => {
+    try {
+      const s = await commands.suggestDictionaryTerms();
+      setSuggestions(s);
+      if (s.length === 0) toast("No new suggestions. Suggestions come from named speakers and your last 20 meetings.");
+    } catch (e) {
+      toast(formatError(e));
+    }
+  };
+
+  const acceptSuggestion = async (t: string) => {
+    try {
+      setEntries(await commands.addDictionaryTerm(t, null, true));
+      setSuggestions((s) => s.filter((x) => x !== t));
+    } catch (e) {
+      toast(formatError(e));
+    }
+  };
 
   const add = async () => {
     if (!term.trim()) return;
@@ -72,13 +104,49 @@ export function DictionaryPage() {
             />
           </div>
         </div>
-        <div className="row" style={{ marginTop: 14, justifyContent: "flex-end" }}>
+        <div className="row" style={{ marginTop: 14, justifyContent: "flex-end", gap: 8 }}>
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".txt,.csv,text/plain,text/csv"
+            hidden
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void importFile(f);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            className="btn"
+            title="Text or CSV file: one term per line, or term,misspelling"
+            onClick={() => fileInput.current?.click()}
+          >
+            Import file
+          </button>
+          <button type="button" className="btn" onClick={() => void suggest()}>
+            Suggest terms
+          </button>
           <button type="button" className="btn btn-primary" onClick={add} disabled={!term.trim()}>
             <Icon name="plus" size={16} />
             Add word
           </button>
         </div>
       </div>
+      {suggestions.length > 0 && (
+        <div className="card">
+          <div className="label">Suggested terms</div>
+          <p className="hint">From named speakers and words that come back in your recent meetings. Click a term to add it.</p>
+          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+            {suggestions.map((t) => (
+              <button key={t} type="button" className="pill" onClick={() => void acceptSuggestion(t)}>
+                <Icon name="plus" size={12} />
+                {t}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {candidates.length > 0 && (
         <>
