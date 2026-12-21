@@ -55,6 +55,10 @@ pub enum Command {
         tail: usize,
         #[arg(long)]
         json: bool,
+        /// Write a redacted crash report zip (Downloads folder, else the logs folder) and
+        /// print its path and a prefilled GitHub issue link. Nothing is uploaded.
+        #[arg(long)]
+        bundle: bool,
     },
     /// Run a Model Context Protocol server on stdin/stdout.
     Mcp,

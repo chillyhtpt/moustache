@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppInfo_Serialize, AppSettings_Serialize, DiagnosticsReport_Serialize } from "../bindings";
 import { AppProvider } from "../lib/state";
@@ -66,6 +66,7 @@ const MOCK_DIAG: DiagnosticsReport_Serialize = {
   os: "windows",
   logsDir: LONG_WIN_LOGS,
   previousUncleanExit: false,
+  previousExitKind: null,
   hasUnacknowledgedCrash: false,
   latestCrashSummary: null,
   latestCrashFile: null,
@@ -73,12 +74,36 @@ const MOCK_DIAG: DiagnosticsReport_Serialize = {
   recentLogLines: [],
 };
 
+const invoked: string[] = [];
+
 function installTauriMock() {
+  invoked.length = 0;
   let cbId = 1;
   const win = window as unknown as Record<string, unknown>;
   win.__TAURI_INTERNALS__ = {
     invoke: async (cmd: string) => {
+      invoked.push(cmd);
       switch (cmd) {
+        case "prepare_crash_report":
+          return {
+            repo: "chillyhtpt/moustache-crashes",
+            title: "[2.4.4] boom",
+            issueBody: "body",
+            issueUrl: "https://github.com/chillyhtpt/moustache-crashes/issues/new?title=x&body=y",
+            bodyTruncated: false,
+            exitKind: "panic",
+            zipFileName: "moustache-crash-report-20261221T100000Z.zip",
+            files: [{ name: "report.md", bytes: 10 }],
+            previewText: "PREVIEW_TEXT_MARKER",
+          };
+        case "send_crash_report":
+          return {
+            zipPath: "C:\\Users\\x\\Downloads\\moustache-crash-report-20261221T100000Z.zip",
+            issueUrl: "https://github.com/chillyhtpt/moustache-crashes/issues/new?title=x&body=y",
+            zipBytes: 100,
+            fileCount: 1,
+            browserError: null,
+          };
         case "list_models":
           return [];
         case "list_audio_devices":
@@ -147,6 +172,23 @@ describe("SettingsPage layout and overflow guards", () => {
     expect(container.querySelector(".settings-row-sub")).toBeTruthy();
     expect(container.querySelector(".settings-row-control")).toBeTruthy();
     expect(container.querySelector(".settings-actions")).toBeTruthy();
+  });
+
+  it("crash report sends only after preview and Send click", async () => {
+    render(
+      <AppProvider initial={BASE_SETTINGS}>
+        <SettingsPage section="updates" onSection={() => {}} onRunWizard={() => {}} />
+      </AppProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Send Crash Report…" }));
+    const preview = (await screen.findByLabelText("Crash report preview")) as HTMLTextAreaElement;
+    expect(preview.value).toBe("PREVIEW_TEXT_MARKER");
+    expect(preview.readOnly).toBe(true);
+    expect(invoked).not.toContain("send_crash_report");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText(/Zip saved: .*moustache-crash-report-/)).toBeTruthy();
+    expect(invoked).toContain("send_crash_report");
+    expect(screen.getByRole("button", { name: "Show in folder" })).toBeTruthy();
   });
 
   it("renders Integrations long CLI path with wrappable pill and every Settings tab cleanly", async () => {

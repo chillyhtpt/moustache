@@ -85,6 +85,7 @@ function installHomeMock() {
             os: "windows (x86_64)",
             logsDir: "C:\\Users\\demo\\logs",
             previousUncleanExit: true,
+            previousExitKind: "panic",
             hasUnacknowledgedCrash: !dismissed,
             latestCrashSummary: HUGE_BACKTRACE_CRASH,
             latestCrashFile: "crash_20261203T100000Z.txt",

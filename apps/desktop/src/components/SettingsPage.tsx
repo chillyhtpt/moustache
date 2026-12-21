@@ -2,6 +2,8 @@ import { downloadDir, join } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 import {
+  type CrashReportPreview_Serialize,
+  type CrashReportSaved_Serialize,
   type DiagnosticsReport_Serialize,
   type HudEdge,
   type LlmConfig_Serialize,
@@ -1394,6 +1396,9 @@ function UpdatesSection() {
   const [confirm, setConfirm] = useState<"models" | "uninstall" | null>(null);
   const [diag, setDiag] = useState<DiagnosticsReport_Serialize | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
+  const [crashPreview, setCrashPreview] = useState<CrashReportPreview_Serialize | null>(null);
+  const [crashSaved, setCrashSaved] = useState<CrashReportSaved_Serialize | null>(null);
+  const [crashBusy, setCrashBusy] = useState(false);
 
   useEffect(() => {
     void commands.getDiagnosticsReport(80).then(setDiag).catch(() => setDiag(null));
@@ -1440,6 +1445,33 @@ function UpdatesSection() {
       toast(formatError(e));
     } finally {
       setExportingDiag(false);
+    }
+  };
+
+  const prepareCrashReport = async () => {
+    if (crashBusy) return;
+    setCrashBusy(true);
+    setCrashSaved(null);
+    try {
+      setCrashPreview(await commands.prepareCrashReport());
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setCrashBusy(false);
+    }
+  };
+
+  const sendCrashReport = async () => {
+    if (crashBusy) return;
+    setCrashBusy(true);
+    try {
+      const saved = await commands.sendCrashReport();
+      setCrashSaved(saved);
+      if (saved.browserError) toast(`Zip saved. ${saved.browserError}`);
+    } catch (e) {
+      toast(formatError(e));
+    } finally {
+      setCrashBusy(false);
     }
   };
 
@@ -1550,6 +1582,19 @@ function UpdatesSection() {
           </div>
         </SettingRow>
         <div className="divider" />
+        <SettingRow
+          title="Report a problem"
+          sub={
+            diag?.previousExitKind
+              ? `The last run ended without a clean shutdown (${diag.previousExitKind}). You see the full report before anything is sent.`
+              : "Send a crash report to the Moustache team. You see the full report before anything is sent."
+          }
+        >
+          <button type="button" className="btn btn-sm" disabled={crashBusy} onClick={() => void prepareCrashReport()}>
+            {crashBusy && !crashPreview ? "Preparing…" : "Send Crash Report…"}
+          </button>
+        </SettingRow>
+        <div className="divider" />
         <SettingRow title="Data folder" sub={info?.dataDir ?? ""}>
           <button type="button" className="btn btn-sm" onClick={() => commands.openDataFolder().catch((e) => toast(formatError(e)))}>
             <Icon name="folder" size={14} />
@@ -1579,6 +1624,62 @@ function UpdatesSection() {
         )}
       </div>
 
+      {crashPreview && (
+        <Modal
+          title="Send crash report"
+          onClose={() => {
+            setCrashPreview(null);
+            setCrashSaved(null);
+          }}
+        >
+          <p className="small muted">
+            Send opens a new issue in the private repository {crashPreview.repo} in your browser, with the text below.
+            You can edit it there before you submit. It also saves a zip file on this PC that you can drag into the
+            issue. Audio, meeting text, transcripts, history and settings are never included. User names, e-mail
+            addresses, device names and the computer name are removed.
+            {crashPreview.bodyTruncated ? " The issue text is shortened to fit in the link; the zip has everything." : ""}
+          </p>
+          <textarea
+            className="textarea"
+            readOnly
+            value={crashPreview.previewText}
+            aria-label="Crash report preview"
+            style={{ minHeight: 280, fontFamily: "monospace", fontSize: 12 }}
+          />
+          {crashSaved ? (
+            <div className="banner" style={{ marginTop: 12, marginBottom: 0, display: "block" }}>
+              <div className="small">Zip saved: {crashSaved.zipPath}</div>
+              <div className="small muted">Drag this file into the GitHub issue, then click Submit new issue.</div>
+              <div className="row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    commands.showCrashReportInFolder(crashSaved.zipPath).catch((e) => toast(formatError(e)))
+                  }
+                >
+                  <Icon name="folder" size={14} />
+                  Show in folder
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+              <button type="button" className="btn" onClick={() => setCrashPreview(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={crashBusy}
+                onClick={() => void sendCrashReport()}
+              >
+                {crashBusy ? "Sending…" : "Send"}
+              </button>
+            </div>
+          )}
+        </Modal>
+      )}
       {confirm === "models" && (
         <Modal title="Clear all downloaded models?" onClose={() => setConfirm(null)}>
           <p className="muted">
