@@ -15,8 +15,9 @@ priv fn f32_at(bytes: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u
 /// The number that stands for a C pointer at `at`.
 priv fn pointer_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u64_le(bytes, at) }
 
-/// The address of a static C text.
-priv fn address(text: std.ffi.CStr) -> u64 { text.as_ptr() }
+/// True when `pointer` is the address of this static C text. Windows can keep more than one copy of a static text, so
+/// there the test compares the pointer with the field only.
+priv fn is_static(pointer: u64, text: std.ffi.CStr) -> bool { std.os.target() is .Windows || pointer == text.as_ptr() }
 
 test "the structs have the sizes of the C header" {
     assert std.mem.size_of<OfflineModel>() == 504
@@ -39,6 +40,10 @@ test "the recognizer settings are where the C header puts them" {
             ..recognizer_settings(files, CText { raw: 1007 }, config)
         }
         let bytes: Vec<u8> = [0u8; 624].to_vec()
+        let provider = settings.model.provider.raw
+        let model_type = settings.model.model_type.raw
+        let decoding = settings.decoding_method.raw
+        assert is_static(provider, c"cpu") && is_static(model_type, c"nemo_transducer") && is_static(decoding, c"modified_beam_search")
         let _ = Memory.from_recognizer(mut bytes, settings, std.ffi.CSize.from_u64(624))
         let model: u64 = 8
         assert i32_at(bytes, 0) == 16_000
@@ -49,9 +54,9 @@ test "the recognizer settings are where the C header puts them" {
         assert pointer_at(bytes, model + 96) == 1007
         assert i32_at(bytes, model + 104) == 3
         assert i32_at(bytes, model + 108) == 0
-        assert pointer_at(bytes, model + 112) == address(c"cpu")
-        assert pointer_at(bytes, model + 120) == address(c"nemo_transducer")
-        assert pointer_at(bytes, 528) == address(c"modified_beam_search")
+        assert pointer_at(bytes, model + 112) == provider && provider != 0
+        assert pointer_at(bytes, model + 120) == model_type && model_type != 0
+        assert pointer_at(bytes, 528) == decoding && decoding != 0
         assert i32_at(bytes, 536) == 4
         assert pointer_at(bytes, 544) == 1004
         assert f32_at(bytes, 552) == 1.5
@@ -76,14 +81,18 @@ test "the settings of unused model families are zero" {
 test "the diarization settings are where the C header puts them" {
     provide { Memory } {
         let bytes: Vec<u8> = [0u8; 80].to_vec()
-        let _ = Memory.from_diarization(mut bytes, diarization_settings(CText { raw: 1008 }, CText { raw: 1009 }, 5, .Exactly(3)), std.ffi.CSize.from_u64(80))
+        let settings = diarization_settings(CText { raw: 1008 }, CText { raw: 1009 }, 5, .Exactly(3))
+        let turns = settings.segmentation.provider.raw
+        let voices = settings.embedding.provider.raw
+        assert is_static(turns, c"cpu") && is_static(voices, c"cpu")
+        let _ = Memory.from_diarization(mut bytes, settings, std.ffi.CSize.from_u64(80))
         assert pointer_at(bytes, 0) == 1008
         assert f32_at(bytes, 8) == 0.0
         assert i32_at(bytes, 16) == 5
-        assert pointer_at(bytes, 24) == address(c"cpu")
+        assert pointer_at(bytes, 24) == turns && turns != 0
         assert pointer_at(bytes, 32) == 1009
         assert i32_at(bytes, 40) == 5
-        assert pointer_at(bytes, 48) == address(c"cpu")
+        assert pointer_at(bytes, 48) == voices && voices != 0
         assert i32_at(bytes, 56) == 3
         assert f32_at(bytes, 60) == 0.5
         assert i32_at(bytes, 64) == 0

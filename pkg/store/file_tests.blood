@@ -85,6 +85,8 @@ priv const HOLD_LOCK: str = """
     """
 
 test "a change waits for another program that writes" {
+    // The helper program uses `fork`, and Windows does not have it.
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("busy")?
         defer std.r#test.TempDir.close_quiet(move tmp)

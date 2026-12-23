@@ -25,16 +25,24 @@ test "Gemma without its file gives ModelMissing" {
 }
 
 test "a damaged Gemma file gives an engine error and not a stop" {
-    provide { LiteRt, std.sys.SystemFs, std.sys.Clock.Live } {
-        provide { Gemma.Live(GemmaConfig { model: "/dev/null", cache_dir: "/tmp", backends: [.Cpu] }) } {
+    provide { LiteRt, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("gemma")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.write("$folder/model.litertlm", [])?
+        provide { Gemma.Live(GemmaConfig { model: "$folder/model.litertlm", cache_dir: folder.clone(), backends: [.Cpu] }) } {
             assert (try Gemma.prewarm()) is .Err(.Engine { .. })
         }
     }
 }
 
 test "an engine without a backend gives an engine error" {
-    provide { LiteRt, std.sys.SystemFs, std.sys.Clock.Live } {
-        provide { Gemma.Live(GemmaConfig { model: "/dev/null", cache_dir: "/tmp", backends: [] }) } {
+    provide { LiteRt, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("gemma")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.write("$folder/model.litertlm", [])?
+        provide { Gemma.Live(GemmaConfig { model: "$folder/model.litertlm", cache_dir: folder.clone(), backends: [] }) } {
             assert (try Gemma.prewarm()) is .Err(.Engine { .. })
         }
     }

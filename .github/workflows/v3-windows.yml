@@ -233,7 +233,12 @@ jobs:
         run: |
           python .github/scripts/v3_native.py
           if ($LASTEXITCODE -ne 0) { throw "The native libraries are not here" }
-          "$env:RUNNER_TEMP\native" >> $env:GITHUB_PATH
+          # `blood test` starts some tests without PATH. Windows always looks in its own folder.
+          Copy-Item "$env:RUNNER_TEMP\native\*.dll" $env:SystemRoot
+          Copy-Item "$env:RUNNER_TEMP\native\*.dll" $env:RUNNER_TEMP
+          if (Test-Path "$env:SystemRoot\System32\onnxruntime.dll") {
+            Write-Host "Windows has its own onnxruntime.dll: $((Get-Item "$env:SystemRoot\System32\onnxruntime.dll").VersionInfo.FileVersion)"
+          }
 
       # Each step continues after an error in one part, so one run shows all errors.
       - name: Check
@@ -276,6 +281,58 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "The command line does not start" }
           & "$env:RUNNER_TEMP\moustache-cli.exe" --data-dir "$env:RUNNER_TEMP\data" status
           if ($LASTEXITCODE -ne 0) { throw "The status command failed" }
+
+      # This uses the download, the SHA-256 check, sherpa-onnx and the recognizer of Moustache. The sound is the
+      # English example of the publisher of the model.
+      - name: Install Parakeet and write the words of a recording
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cli = "$env:RUNNER_TEMP\moustache-cli.exe"
+          $data = "$env:RUNNER_TEMP\data"
+          & $cli --data-dir $data models install parakeet
+          if ($LASTEXITCODE -ne 0) { throw "The installation of the model failed" }
+          curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP\en.wav" "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/test_wavs/en.wav"
+          if ($LASTEXITCODE -ne 0) { throw "The example is not here" }
+          $words = & $cli --data-dir $data transcribe "$env:RUNNER_TEMP\en.wav" --mode memo --model parakeet --format txt --no-save | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "The recognition failed" }
+          Write-Host "Words: $words"
+          if ($words.Trim().Length -lt 10) { throw "The recognition gave no words" }
+
+      - name: Start the app and make pictures of the screen
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $pictures = "$env:RUNNER_TEMP\pictures"
+          New-Item -ItemType Directory -Force -Path $pictures | Out-Null
+          function Save-Screen($name) {
+            $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+            $draw = [System.Drawing.Graphics]::FromImage($image)
+            $draw.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+            $image.Save("$pictures\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          }
+          Save-Screen "0-before"
+          $app = Start-Process "$env:RUNNER_TEMP\Moustache.exe" -PassThru -RedirectStandardError "$pictures\errors.txt" -RedirectStandardOutput "$pictures\output.txt"
+          foreach ($second in 5, 20) {
+            Start-Sleep -Seconds $(if ($second -eq 5) { 5 } else { 15 })
+            Save-Screen "after-$second-seconds"
+          }
+          Get-Content "$pictures\errors.txt", "$pictures\output.txt"
+          if ($app.HasExited) { throw "The app stopped by itself with code $($app.ExitCode)" }
+          $app.Refresh()
+          Write-Host "Window: '$($app.MainWindowTitle)', memory: $([math]::Round($app.WorkingSet64 / 1MB)) MB"
+          Stop-Process -Id $app.Id
+
+      - name: Keep the pictures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: v3-windows-pictures
+          path: ${{ runner.temp }}/pictures
+          if-no-files-found: warn
+          retention-days: 7
 
       # The probe only reads settings and lists. This computer has no microphone and perhaps no sound service,
       # so a failed line is information and not an error of the build.
