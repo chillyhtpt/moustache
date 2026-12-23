@@ -101,7 +101,9 @@ LiteRT-LM replaces llama.cpp, Qwen and Whisper.
 Gemma 4 accepts a maximum of 30 seconds of audio in one request. Moustache divides longer audio at pauses.
 Moustache uses Parakeet when Gemma is not installed, does not load, or fails. The user can also select Parakeet in Settings.
 Google publishes a FLEURS word error rate of 0.09 for Gemma 4 E2B. Google does not publish a result for Dutch.
-A benchmark with public Dutch FLEURS audio must compare the two engines before the first release.
+A benchmark on 2026-12-23 compared the two engines on 120 public Dutch FLEURS recordings (21 minutes) on a GitHub processor.
+Parakeet had a word error rate of 11.7% in 94 seconds. Gemma had 14.4% in 396 seconds.
+The user must decide if Parakeet becomes the default for speech.
 
 ## Data
 
@@ -118,8 +120,9 @@ Date: 2026-12-23. This table compares version 3 with version 2.4.9.
 - "Partial" means that a part is missing.
 - "Missing" means that version 3 does not have the function.
 
-No part of version 3 has run on Windows, with a microphone, or with a graphics processor.
-The compiler accepts the Windows layers and writes Windows code for them, but no Windows program was linked. Tests with fake devices do not show that the devices work.
+On 2026-12-23 all tests passed on a GitHub computer with Windows. The app started there and showed the setup window and the bar.
+The command line downloaded Parakeet there and wrote the words of a recording.
+No part of version 3 has run with a microphone, a real keyboard or a graphics processor. Nobody has tested the paste function in another application.
 A file name in the "Evidence" column is a test file, unless the text says something different.
 
 | Function of version 2.4.9 | State | Evidence or missing part |
@@ -165,10 +168,10 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 
 ## Checks before a release
 
-1. Run the workflow `.github/workflows/v3-windows.yml`. It did not run until now.
+1. Run the workflow `.github/workflows/v3-windows.yml`. It passed on 2026-12-23.
 2. Make the installer and test it on a clean Windows computer.
 3. Test the keyboard, the microphone, the paste function and the notification area by hand.
-4. Measure Gemma and Parakeet with public Dutch audio.
+4. Select the default speech engine. The measurement is complete.
 5. Test one real Teams call from the offer to the notes.
 
 ## Known limits
