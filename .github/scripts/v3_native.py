@@ -1,4 +1,6 @@
-"""Gets the Linux libraries of Moustache 3, and the model of one engine: v3_native.py [gemma|parakeet MODEL_ROOT]
+"""Gets the native libraries of Moustache 3, and the model of one engine: v3_native.py [gemma|parakeet MODEL_ROOT]
+
+On Windows it puts the DLL files in RUNNER_TEMP/native.
 
 The addresses and the SHA-256 values come from pkg/speech/catalog.blood, so there is one list.
 """
@@ -25,9 +27,11 @@ def get(url, sha256, path):
         raise SystemExit(f"Wrong SHA-256: {url}")
 
 
-native = pathlib.Path("pkg/speech/native/linux").resolve()
-(native / "lib").mkdir(parents=True, exist_ok=True)
-archives = re.findall(r'platform: \.Linux.*?url: "(.*?)".*?sha256: "(.*?)".*?files: \[(.*?)\]', text, re.S)
+windows = os.name == "nt"
+native = temp / "native" if windows else pathlib.Path("pkg/speech/native/linux").resolve()
+libraries = native if windows else native / "lib"
+libraries.mkdir(parents=True, exist_ok=True)
+archives = re.findall(r'platform: \.' + ("Windows" if windows else "Linux") + r'.*?url: "(.*?)".*?sha256: "(.*?)".*?files: \[(.*?)\]', text, re.S)
 if len(archives) != 2:
     raise SystemExit("The catalog has another form")
 for url, sha256, files in archives:
@@ -37,9 +41,9 @@ for url, sha256, files in archives:
     opened = zipfile.ZipFile(archive) if wheel else tarfile.open(archive)
     for name in re.findall(r'"(.*?)"', files):
         data = opened.read(name) if wheel else opened.extractfile(name).read()
-        (native / "lib" / name.rsplit("/", 1)[1]).write_bytes(data)
+        (libraries / name.rsplit("/", 1)[1]).write_bytes(data)
 # The link files contain an absolute path, because the tests run in another folder.
-for name in ("liblitert-lm.so", "libsherpa-onnx-c-api.so"):
+for name in () if windows else ("liblitert-lm.so", "libsherpa-onnx-c-api.so"):
     subprocess.run(["llvm-ifs", "--input-format=ELF", f"--output-elf={native / name}",
                     f"--soname={native / 'lib' / name}", str(native / "lib" / name)], check=True)
 
