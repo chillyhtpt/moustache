@@ -1,0 +1,55 @@
+/// Layers for tests, without a network. Do not use `moustache.Sha256.InBlood` in the app: the cryptography package of Blood
+/// has no audit.
+namespace moustache.speech
+
+/// How the server in memory behaves.
+@derive(Copy, Eq, Show)
+pub enum FakeServer {
+    /// Continues a download.
+    Normal
+    /// Always sends the complete file.
+    NoResume
+    /// Continues, and loses the connection after this number of bytes in each download.
+    BreaksAfter { bytes: u64 }
+    Offline
+}
+
+@derive(Copy)
+priv struct FakeDownload { at: u64 = 0, sent: u64 = 0 }
+
+/// Gives `body` for each address, in pieces of 4 bytes.
+pub layer moustache.Fetch.Memory(body: Vec<u8>, server: FakeServer): moustache.Fetch {
+    let state: std.sync.Mutex<FakeDownload> = std.sync.Mutex.new(FakeDownload {})
+
+    fn open(_url: str, from: u64) -> u64 fails { moustache.FetchError } {
+        if server is .Offline { fail .Offline }
+        let start = if server is .NoResume { 0 } else { from }
+        state.with { mut s => s = FakeDownload { at: start } }
+        start
+    }
+    fn read(mut out: Vec<u8>) -> u64 fails { moustache.FetchError } {
+        state.with_try { mut s =>
+            if server is .BreaksAfter { bytes } && s.sent >= bytes { fail moustache.FetchError.Interrupted }
+            let count = std.num.min(body.len() - std.num.min(s.at, body.len()), 4)
+            for i in 0..count { out.push(body[s.at + i]) }
+            s.at += count
+            s.sent += count
+            count
+        }
+    }
+    fn close() {}
+}
+
+pub layer moustache.Sha256.InBlood: moustache.Sha256 {
+    let state: std.sync.Mutex<std.crypto.Sha256> = std.sync.Mutex.new(std.crypto.Sha256.new())
+
+    fn begin() { state.with { mut h => h = std.crypto.Sha256.new() } }
+    fn add(bytes: [u8]) { state.with { mut h => h.update(bytes) } }
+    fn finish() -> str {
+        let hash = ""
+        state.with { mut h => hash = hex_of(mut h) }
+        hash
+    }
+}
+
+priv fn hex_of(mut h: std.crypto.Sha256) -> str { std.enc.hex_32(h.finish()) }

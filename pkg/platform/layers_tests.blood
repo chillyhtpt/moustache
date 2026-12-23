@@ -1,0 +1,107 @@
+/// The layers on another operating system: each one answers that it needs Windows, and never pretends.
+namespace moustache.platform
+
+@target(os: "linux", os: "macos")
+test "the keyboard needs Windows" {
+    provide { std.Unsafe } { provide { Native, std.sys.Clock.Live, Keyboard.Live } {
+        assert (try Keyboard.start(KeyOptions {})) is .Err(.Unsupported)
+        assert Keyboard.next(std.time.millis(1)) == .None
+        assert (try Keyboard.tap_caps_lock()) is .Err(.Unsupported)
+        Keyboard.stop()
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "the notification area needs Windows" {
+    provide { std.Unsafe } { provide { Native, NotificationArea.Live } {
+        assert (try NotificationArea.show(TrayLook { icon: [], tip: "Moustache", menu: [] })) is .Err(.Unsupported)
+        assert NotificationArea.next(std.time.millis(1)) == .None
+        NotificationArea.hide()
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "recording needs Windows" {
+    provide { std.Unsafe } { provide { Native, std.sys.Clock.Live, SoundDevices.Live, moustache.Microphone.Live, MeetingSound.Live } {
+        let sound: Vec<f32> = []
+        assert (try moustache.Microphone.start()) is .Err(.Unsupported)
+        assert (try moustache.Microphone.drain(mut sound)) is .Err(.DeviceLost)
+        assert (try moustache.Microphone.stop()) is .Ok(_)
+        assert (try MeetingSound.start(.Online, .On)) is .Err(.Unsupported)
+        let speakers: Vec<f32> = []
+        MeetingSound.drain(mut sound, mut speakers)
+        assert sound.is_empty()
+        assert speakers.is_empty()
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "the microphone switch needs Windows" {
+    provide { std.Unsafe } { provide { Native, SoundDevices.Live } {
+        assert (try SoundDevices.microphones()) is .Err(.Unsupported)
+        assert (try SoundDevices.microphone_switch()) is .Err(.Unsupported)
+        assert (try SoundDevices.set_microphone_switch(.Muted)) is .Err(.Unsupported)
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "the chosen microphone is remembered" {
+    provide { std.Unsafe } { provide { Native, SoundDevices.Live } {
+        assert SoundDevices.chosen() == .None
+        SoundDevices.choose(.Some("id"))
+        assert SoundDevices.chosen() == .Some("id")
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "pasting needs Windows" {
+    provide { std.Unsafe } { provide { Native, std.sys.Clock.Live, moustache.Desktop.Live } {
+        assert (try moustache.Desktop.target()) is .Err(.Unsupported)
+        assert (try moustache.Desktop.copy("text")) is .Err(.Unsupported)
+        assert (try moustache.Desktop.paste(moustache.Target { window: 1, executable: "", title: "" }, "text")) is .Err(.Unsupported)
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "call detection needs Windows" {
+    provide { std.Unsafe } { provide { Native, CallProbe.Live } {
+        assert (try CallProbe.active_call()) is .Err(.Unsupported)
+        assert (try CallProbe.signs("Zoom")) is .Err(.Unsupported)
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "the settings of the computer need Windows" {
+    provide { std.Unsafe } { provide { Native, Startup.Live, SingleInstance.Windows, DataFolders.Live } {
+        assert (try Startup.setting()) is .Err(.Unsupported)
+        assert (try Startup.set(.On)) is .Err(.Unsupported)
+        assert (try SingleInstance.claim()) is .Err(.Unsupported)
+        assert (try DataFolders.find()) is .Err(.Unsupported)
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "the colors of applications need Windows" {
+    provide { std.Unsafe } { provide { Native, Appearance.Live } { assert (try Appearance.colors()) is .Err(.Unsupported) } }
+}
+
+@target(os: "linux", os: "macos")
+test "credentials need Windows" {
+    provide { std.Unsafe } { provide { Native, Credentials.Live } {
+        assert (try Credentials.read("a")) is .Err(.Unsupported)
+        assert (try Credentials.save("a", "secret")) is .Err(.Unsupported)
+        assert (try Credentials.delete("a")) is .Err(.Unsupported)
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "downloads need Windows" {
+    provide { std.Unsafe } { provide { Native, moustache.Fetch.Windows, moustache.Sha256.Windows } {
+        assert (try moustache.Fetch.open("https://example.test/a", 0)) is .Err(.Failed(NOT_IMPLEMENTED))
+        let bytes: Vec<u8> = []
+        assert (try moustache.Fetch.read(mut bytes)) is .Err(.Failed(NOT_IMPLEMENTED))
+        moustache.Sha256.begin()
+        moustache.Sha256.add([1u8])
+        assert moustache.Sha256.finish() == ""
+    } }
+}

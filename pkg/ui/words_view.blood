@@ -1,0 +1,149 @@
+/// The words page: how Moustache writes for this user.
+namespace moustache.ui
+
+pub fn WordsPart.label(w: WordsPart) -> str {
+    match w { .Terms => "Terms", .Snippets => "Snippets", .Tone => "Tone", .Applications => "Applications" }
+}
+
+pub fn WordsPart.help(w: WordsPart) -> str {
+    match w {
+        .Terms => "Names and words that Moustache must spell your way. Moustache also learns from your corrections."
+        .Snippets => "Say the short text, and Moustache types the long text. You can use {{date}}, {{time}} and {{clipboard}}."
+        .Tone => "How the AI writes in each kind of application."
+        .Applications => "Your own choice for one application or web site."
+    }
+}
+
+fn draw_words(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let w = s.words.clone()
+    v.row("word parts", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for part in WordsPart.values() { option(mut v, p, part.label(), part.label(), part == w.part, .WordsPart(part)) }
+    }
+    para(mut v, "word help", w.part.help(), p.muted, inter(13.0))
+    if w.loading is .Failed(error) {
+        state_text(mut v, p, "words failed", "Moustache cannot read your words", advice(error))
+        button(mut v, p, "words again", "Try again", .Quiet, .Reload)
+        return
+    }
+    if w.loading is .Waiting && !(w.part is .Tone) && w.terms.is_empty() && w.snippets.is_empty() && w.rules.is_empty() {
+        state_text(mut v, p, "words loading", "Loading", "One moment.")
+        return
+    }
+    let clip = v.style(ui.Style { clip_children: true })
+    let rows = w.rows()
+    v.col("words", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: clip }) { mut v =>
+        for i in w.reel.first..std.num.min(w.reel.first + SHOWN_ROWS, rows.len()) {
+            v.col_ix(i, ui.Box { w: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), ..card(p) }) }) { mut v => draw_word_row(s, mut v, p, rows[i]) }
+        }
+    }
+    v.on_input(|move e| if wheel(e) is .Some(by) { .Send(.Scroll(by)) } else { .Pass })
+}
+
+fn draw_word_row(s: State, mut v: ui.View<Msg>, p: Palette, row: WordRow) {
+    let w = s.words.clone()
+    match row {
+        .AddTerm => {
+            entry(mut v, p, "term", "Write it this way", w.term, |move text| .EditTerm(move text))
+            v.on_key(.Enter, ui.Mods {}, .AddTerm)
+            entry(mut v, p, "misheard", "When Moustache hears this (optional)", w.misheard, |move text| .EditMisheard(move text))
+            v.on_key(.Enter, ui.Mods {}, .AddTerm)
+            button(mut v, p, "add", "Add the term", .Primary, .AddTerm)
+        }
+        .AddSnippet => {
+            entry(mut v, p, "trigger", "When you say", w.trigger, |move text| .EditTrigger(move text))
+            entry(mut v, p, "expansion", "Moustache types", w.expansion, |move text| .EditExpansion(move text))
+            v.on_key(.Enter, ui.Mods {}, .AddSnippet)
+            button(mut v, p, "add", "Add the snippet", .Primary, .AddSnippet)
+        }
+        .AddRule => {
+            entry(mut v, p, "pattern", "Web site or program, for example mail.example.com or notepad.exe",
+                w.pattern, |move text| .EditPattern(move text))
+            v.row("add", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                button(mut v, p, "site", "Add the web site", .Quiet, .AddRule(.Domain))
+                button(mut v, p, "program", "Add the program", .Quiet, .AddRule(.Executable))
+            }
+        }
+        .Term(at) => draw_term(mut v, p, w.terms[at], at)
+        .Snippet(at) => {
+            v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                para(mut v, "trigger", w.snippets[at].trigger, p.text, inter(14.0, ui.FACE_MEDIUM))
+                button(mut v, p, "delete", "Delete", .Bare, .DeleteSnippet(at))
+                v.describe(0, w.snippets[at].trigger)
+            }
+            para(mut v, "expansion", snippet(w.snippets[at].expansion, 200), p.muted, inter(13.0))
+        }
+        .Tone(activity) => draw_tone(s, mut v, p, activity)
+        .Rule(at) => draw_rule(mut v, p, w.rules[at], at)
+        .Empty => para(mut v, "empty", empty_words(w.part), p.muted, inter(13.0))
+    }
+}
+
+fn empty_words(part: WordsPart) -> str {
+    match part {
+        .Terms => "There are no terms yet. Correct a word after a dictation, and it shows here."
+        .Snippets => "There are no snippets yet."
+        .Applications => "There are no rules yet. The tone of the activity applies everywhere."
+        .Tone => ""
+    }
+}
+
+fn draw_term(mut v: ui.View<Msg>, p: Palette, term: moustache.text.Term, at: u64) {
+    v.row("term", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        para(mut v, "text", term.text, p.text, inter(14.0, ui.FACE_MEDIUM))
+        if term.misheard is .Some(heard) { para(mut v, "heard", "for \"$heard\"", p.muted, inter(13.0)) }
+        button(mut v, p, "pin", if term.pinned { "Unpin" } else { "Pin" }, .Bare, .PinTerm(at))
+        v.describe(0, term.text)
+        button(mut v, p, "delete", "Delete", .Bare, .DeleteTerm(at))
+        v.describe(0, term.text)
+    }
+}
+
+pub fn style_label(style: moustache.text.Style) -> str {
+    match style { .Natural => "Natural", .Formal => "Formal", .Casual => "Casual", .Concise => "Concise" }
+}
+
+pub fn activity_label(a: moustache.text.Activity) -> str {
+    match a { .WorkChat => "Chat", .Email => "Email", .Notes => "Notes and documents", .Code => "Code editors", .Other => "Everything else" }
+}
+
+fn with_style(all: moustache.text.Styles, a: moustache.text.Activity, style: moustache.text.Style) -> moustache.text.Styles {
+    match a {
+        .WorkChat => moustache.text.Styles { work_chat: style, ..all }
+        .Email => moustache.text.Styles { email: style, ..all }
+        .Notes => moustache.text.Styles { notes: style, ..all }
+        .Code => moustache.text.Styles { code: style, ..all }
+        .Other => moustache.text.Styles { other: style, ..all }
+    }
+}
+
+fn draw_tone(s: State, mut v: ui.View<Msg>, p: Palette, activity: moustache.text.Activity) {
+    let polish = s.settings.polish
+    line(mut v, "activity", activity_label(activity), p.text, inter(14.0, ui.FACE_MEDIUM))
+    v.row("styles", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for style in STYLES {
+            let next = moustache.store.PolishSettings { styles: with_style(polish.styles, activity, style), ..polish }
+            option(mut v, p, style_label(style), style_label(style), polish.styles.style_for(activity) == style,
+                .Settings(moustache.store.Settings { polish: next, ..s.settings.clone() }))
+        }
+    }
+}
+
+fn draw_rule(mut v: ui.View<Msg>, p: Palette, rule: moustache.text.AppRule, at: u64) {
+    v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        para(mut v, "pattern", rule.pattern, p.text, inter(14.0, ui.FACE_MEDIUM))
+        button(mut v, p, "delete", "Delete", .Bare, .DeleteRule(at))
+        v.describe(0, rule.pattern)
+    }
+    v.row("styles", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        let as_heard = rule.cleanup is .AsHeard
+        for style in STYLES {
+            option(mut v, p, style_label(style), style_label(style), !as_heard && rule.style == style,
+                .ChangeRule(moustache.text.AppRule { style, cleanup: .Polish, ..rule.clone() }))
+        }
+        option(mut v, p, "as heard", "As heard", as_heard, .ChangeRule(moustache.text.AppRule { cleanup: .AsHeard, ..rule.clone() }))
+    }
+    let presses = rule.after_paste is .PressEnter
+    let after_paste: moustache.text.AfterPaste = if presses { .Nothing } else { .PressEnter }
+    switch(mut v, p, "press", "Press Enter after the paste", "", presses, .ChangeRule(moustache.text.AppRule { after_paste, ..rule.clone() }))
+    switch(mut v, p, "enabled", "Use this rule", "", rule.enabled, .ChangeRule(moustache.text.AppRule { enabled: !rule.enabled, ..rule.clone() }))
+}

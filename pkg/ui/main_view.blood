@@ -1,0 +1,176 @@
+/// The main window: three destinations, one page beside them.
+namespace moustache.ui
+
+pub fn draw_main(s: State, mut v: ui.View<Msg>) {
+    let p = Palette.of(s.theme)
+    let ground = v.style(ui.Style { bg: paint(p.ground) })
+    if s.is_setup() {
+        v.col("main", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: ground }) { mut v => draw_setup(s, mut v, p) }
+        return
+    }
+    v.row("main", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        draw_nav(s, mut v, p)
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+            draw_recording(s, mut v, p)
+            draw_banners(s, mut v, p)
+            match s.page {
+                .Timeline => draw_timeline(s, mut v, p)
+                .Words => draw_words(s, mut v, p)
+                .Settings => draw_settings(s, mut v, p)
+            }
+            draw_note(s, mut v, p)
+        }
+        v.key(.Char { ch: '1' }, CTRL, .Go(.Timeline))
+        v.key(.Char { ch: '2' }, CTRL, .Go(.Words))
+        v.key(.Char { ch: '3' }, CTRL, .Go(.Settings))
+        v.key(.PageDown, ui.Mods {}, s.scroll_message(.Rows(8)))
+        v.key(.PageUp, ui.Mods {}, s.scroll_message(.Rows(-8)))
+        v.key(.Down, ui.Mods {}, s.scroll_message(.Rows(1)))
+        v.key(.Up, ui.Mods {}, s.scroll_message(.Rows(-1)))
+        v.key(.Home, ui.Mods {}, s.scroll_message(.Start))
+        v.key(.End, ui.Mods {}, s.scroll_message(.End))
+        if !(s.detail is .Nothing) && s.page is .Timeline { v.key(.Escape, ui.Mods {}, .CloseDetail) }
+    }
+}
+
+const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+/// The keys scroll an open meeting, or else the list of the page.
+fn State.scroll_message(s: State, by: Travel) -> Msg {
+    if s.page is .Timeline && s.detail is .Meeting(_) { .ScrollDetail(by) } else { .Scroll(by) }
+}
+
+pub fn Page.label(page: Page) -> str {
+    match page { .Timeline => "Timeline", .Words => "Words", .Settings => "Settings" }
+}
+
+fn draw_nav(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let side = v.style(ui.Style { bg: paint(p.surface) })
+    v.col("nav", ui.Box { w: .Fixed(176.0), h: .Fill, gap: 6.0, pad: ui.Insets.xy(12.0, 16.0), style: side }) { mut v =>
+        line(mut v, "name", "Moustache", p.accent, inter(18.0, ui.FACE_SEMIBOLD))
+        v.spacer("under name", .Fill, .Fixed(10.0))
+        for page in Page.values() { draw_place(mut v, p, page, s.page == page) }
+        v.space()
+        draw_download(s, mut v, p, 150.0)
+        if s.recording is .None {
+            button(mut v, p, "take notes", "Take notes", .Primary, .StartMeeting(.OnlineCall))
+            button(mut v, p, "in the room", "Notes in a room", .Quiet, .StartMeeting(.InPerson))
+            button(mut v, p, "import", "Open a recording", .Bare, .ImportRecording)
+        }
+    }
+}
+
+fn draw_place(mut v: ui.View<Msg>, p: Palette, page: Page, is_here: bool) {
+    let back = if is_here { p.hover } else { p.surface }
+    let ink = if is_here { p.accent } else { p.text }
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0), radius: RADIUS, bg: paint(back), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken)
+        color: paint(ink), hover_color: paint(ink), pressed_color: paint(ink)
+        font: inter(14.0, if is_here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    })
+    v.button_box(page.label(), page.label(), .Fill, .Fixed(34.0), style, .Go(page))
+    v.describe(if is_here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+/// Every page shows that a meeting records.
+fn draw_recording(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let .Some(id) = s.recording else { return }
+    let style = v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0), ..card(p) })
+    let time = if s.bar is .Meeting { elapsed_ms, .. } { length(elapsed_ms) } else { "" }
+    let silent = s.bar is .Meeting { silent: true, .. }
+    v.row("recording", ui.Box { w: .Fill, gap: 10.0, align: .Center, style }) { mut v =>
+        draw_dot(mut v, p.live)
+        line(mut v, "text", "Recording in progress", p.text, inter(13.0, ui.FACE_MEDIUM))
+        line(mut v, "time", time, p.muted, inter(13.0, ui.FACE_TABULAR_MONO))
+        if silent { line(mut v, "silent", "No sound arrives. Check the microphone.", p.warn, inter(13.0)) }
+        v.space()
+        if s.detail.id() != .Some(id) || !(s.page is .Timeline) { button(mut v, p, "open", "Open notes", .Bare, .BarMeeting) }
+        button(mut v, p, "stop", "Stop", .Quiet, .StopMeeting)
+    }
+}
+
+/// One question at a time. The next banner shows when the user closes this one.
+fn draw_banners(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let .Some(banner) = s.banners.get_view(0) else { return }
+    v.col("banner", ui.Box { w: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), ..card(p) }) }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            para(mut v, "text", banner.text(), p.text, inter(13.0))
+            if banner is .Crash { open, .. } {
+                button(mut v, p, "details", if open { "Hide details" } else { "Show details" }, .Bare, .ToggleBanner)
+                v.describe(if open { ui.EXPANDED } else { 0 }, "")
+            }
+            button(mut v, p, "accept", banner.action(), .Quiet, .AcceptBanner)
+            button(mut v, p, "close", "Close", .Bare, .CloseBanner)
+        }
+        if banner is .Crash { summary, details, open } {
+            para(mut v, "summary", summary, p.muted, inter(12.0))
+            if open { para(mut v, "details", details, p.muted, inter(12.0, ui.FACE_MONO)) }
+        }
+    }
+}
+
+pub fn Banner.text(b: Banner) -> str {
+    match b {
+        .Crash { .. } => "Moustache closed unexpectedly last time."
+        .SavedAudio => "Moustache saved audio that has no words yet."
+        .CallOffer { app } => "$app uses the microphone. Do you want notes of this call?"
+        .Update { version } => "Version $version is ready."
+    }
+}
+
+pub fn Banner.action(b: Banner) -> str {
+    match b {
+        .Crash { .. } => "Report"
+        .SavedAudio => "Write the words"
+        .CallOffer { .. } => "Take notes"
+        .Update { .. } => "Install and restart"
+    }
+}
+
+fn draw_note(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let .Some(note) = s.note else { return }
+    v.row("note", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0), ..card(p) }) }) { mut v =>
+        para(mut v, "text", note.text, p.text, inter(13.0))
+        if note.undo is .Some(_) { button(mut v, p, "undo", "Undo", .Quiet, .UndoNote) }
+        button(mut v, p, "close", "Close", .Bare, .CloseNote)
+    }
+}
+
+/// The models load in the background. This shows only when there is something to know.
+fn draw_download(s: State, mut v: ui.View<Msg>, p: Palette, w: f32) {
+    match s.download {
+        .Waiting | .Ready => ()
+        .Running { done, total } => {
+            let share = if total == 0 { 0.0 } else { done.to_f32() / total.to_f32() }
+            para(mut v, "download text", "Download: ${size_text(done)} of ${size_text(total)}", p.muted, inter(12.0))
+            meter(mut v, "download", "Download, ${(share * 100.0).to_u64()} percent", share, w, p.line, p.accent)
+        }
+        .Failed(error) => {
+            para(mut v, "download text", error.text(), p.warn, inter(12.0))
+            button(mut v, p, "download again", "Download again", .Quiet, .Download)
+        }
+    }
+}
+
+pub fn DownloadError.text(e: DownloadError) -> str {
+    match e {
+        .Network => "The download stopped. Check the internet connection."
+        .DiskFull => "The disk is full. The models need more space."
+        .Disk => "Windows cannot write the models to the disk."
+        .WrongContent => "The downloaded file is damaged. Moustache deleted it."
+        .Cancelled => "The download was cancelled."
+    }
+}
+
+/// A number of bytes, as Windows shows it.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1_024 { return "$bytes B" }
+    let tenths = bytes * 10 / 1_024
+    let units = ["KB", "MB", "GB"]
+    let at: u64 = 0
+    while tenths >= 10_240 && at < 2 {
+        tenths /= 1_024
+        at += 1
+    }
+    if tenths >= 1_000 { "${tenths / 10} ${units[at]}" } else { "${tenths / 10}.${tenths % 10} ${units[at]}" }
+}

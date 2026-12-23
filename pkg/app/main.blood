@@ -1,0 +1,195 @@
+/// Moustache for Windows: the real layers, and the owner thread with the windows and the state.
+namespace moustache.app
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let start: StartMode = if std.sys.Env.arg(1) == .Some(moustache.platform.BACKGROUND_ARGUMENT) { .InBackground } else { .WithWindow }
+    let processors = std.num.clamp(std.text.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "4") ?? 4, 1, 8)
+    provide { std.Unsafe } { provide {
+        moustache.platform.Native, std.sys.Clock.Live, moustache.platform.DataFolders.Live, moustache.platform.SingleInstance.Windows
+    } {
+        let .Ok(folders) = (try moustache.platform.DataFolders.find()) else {
+            std.sys.Stdio.eprintln("error: Moustache needs Windows and a folder for its data")
+            return 1
+        }
+        // The first copy opens its window.
+        if (try moustache.platform.SingleInstance.claim()) is .Ok(.Second) { return 0 }
+        for folder in [folders.data.clone(), folders.models.clone(), folders.recovery.clone()] { let _ = try std.sys.Fs.make_dir_all(folder) }
+        let gemma_cache = "${folders.models}/${moustache.speech.ModelId.Gemma.folder()}"
+        provide {
+            std.tasks.PoolTasks
+            moustache.platform.SoundDevices.Live
+            moustache.Microphone.Live
+            moustache.platform.MeetingSound.Live
+            moustache.Desktop.Live
+            moustache.platform.Keyboard.Live
+            moustache.platform.NotificationArea.Live
+            moustache.platform.CallProbe.Live
+            moustache.platform.Startup.Live
+            moustache.platform.Appearance.Live
+            moustache.Fetch.Windows
+            moustache.Sha256.Windows
+            moustache.speech.LiteRt
+            moustache.speech.Sherpa
+            moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(folders.models, gemma_cache))
+            moustache.speech.Parakeet.Live(moustache.speech.ParakeetConfig.from_root(folders.models, processors))
+            moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(folders.models, processors))
+            moustache.Recognizer.Live
+            moustache.Polisher.Live
+            Engines.Live
+            Tapes.InMemory
+            Switch.Live
+            ui.WindowHost
+        } {
+            let refused = (try {
+                provide { moustache.store.Store.Live(.File("${folders.data}/moustache3.db")) } { run(folders, start, open_store(folders)) }
+            }).err()
+            // Dictation still works when the data file does not open. The user must know that nothing is stored.
+            if refused is .Some(_) {
+                let again = try { provide { moustache.store.Store.Live(.Memory) } { run(folders, start, .Some(NO_STORE)) } }
+                if again is .Err(_) { return 1 }
+            }
+            0
+        }
+    } }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StartMode { WithWindow, InBackground }
+
+priv const NO_STORE: str = "Moustache cannot open its data file. It does not store new dictations now."
+
+/// Brings the data of version 2, one time, and closes what a crash left open. The answer is a problem that the user must know.
+pub fn open_store(folders: moustache.platform.Folders) -> Option<str> needs { moustache.store.Store, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let old = try moustache.store.Store.import_v2("${folders.data}/moustache.db", now)
+    // Without these two the timeline shows more than it must, and the next start tries again.
+    let _ = try moustache.store.Store.recover_meetings(now)
+    let _ = try moustache.store.Store.delete_expired(now)
+    match old {
+        .Ok(_) => .None,
+        .Err(.OlderVersion) => .Some("The data of version 2 is too old. Start Moustache 2.4.9 one time, and then start this version."),
+        .Err(_) => .Some("Moustache could not copy the data of version 2. It tries again at the next start."),
+    }
+}
+
+priv bundle OwnerTools = {
+    Tools, moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.Startup, moustache.platform.Appearance, ui.WindowHost
+}
+
+/// The owner thread: the windows, the keys, the timers and the one `App`.
+priv struct Owner {
+    app: App
+    desk: moustache.ui.Desk
+    runner: ui.app.Runner<moustache.ui.Window, moustache.ui.Msg>
+    icon: Vec<u8>
+    ends: bool = false
+    clock_at: Option<std.time.Instant> = .None
+}
+
+/// How often the clock, the colors and the screen go to the windows.
+priv const CLOCK_TIME: std.time.Duration = std.time.seconds(5)
+
+priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Option<str>) needs { OwnerTools } {
+    let settings = moustache.store.Store.settings() ?? moustache.store.Settings {}
+    let lines = Lines.open()
+    defer Lines.release(move lines)
+    let state = moustache.ui.State.new(settings, VERSION)
+    state.main_open = start is .WithWindow
+    let owner = Owner {
+        app: App.new(settings, folders.clone()), desk: moustache.ui.Desk { state, requests: [] },
+        runner: ui.app.Runner.open<moustache.ui.Window, moustache.ui.Msg>(), icon: tray_icon(),
+    }
+    defer owner.runner.close()
+    owner.runner.set_quit_policy(.Explicit)
+    owner.runner.set_idle_wait_ms(16)
+    with_workers(lines, Places.of(folders)) {
+        owner.show_tray()
+        owner.desk.requests = owner.desk.state.start()
+        for work in move owner.app.start() { owner.carry(lines, move work) }
+        if problem is .Some(text) { owner.carry(lines, .Tell(.Said(text.clone()))) }
+        while owner.turn(lines) {}
+        owner.desk.state.main_open = false
+        moustache.platform.Keyboard.stop()
+        moustache.platform.NotificationArea.hide()
+    }
+}
+
+/// The installer puts the picture next to the program. Without it Windows shows its standard icon.
+priv fn tray_icon() -> Vec<u8> needs { std.sys.Process, std.sys.Fs } {
+    let .Ok(program) = (try std.sys.Process.self_path()) else { return [] }
+    let end: u64 = 0
+    for i in 0..program.len() { if program.byte(i) == '\\' || program.byte(i) == '/' { end = i + 1 } }
+    std.sys.Fs.read("${program[..end]}tray.png") ?? []
+}
+
+/// One turn. `false` when Moustache must end.
+priv fn Owner.turn(mut o: Owner, lines: Lines) -> bool needs { OwnerTools } {
+    let now = time_now()
+    if o.clock_at is .None || (o.clock_at is .Some(at) && std.time.since(at, now).ns >= CLOCK_TIME.ns) {
+        o.clock_at = .Some(now)
+        o.look_at_computer()
+    }
+    if !o.desk.next(mut o.runner) { return false }
+    for request in move std.mem.take(mut o.desk.requests) { o.hear(lines, .Ask(move request)) }
+    while moustache.platform.Keyboard.next(std.time.millis(0)) is .Some(event) { o.hear(lines, .Key(event)) }
+    while moustache.platform.NotificationArea.next(std.time.millis(0)) is .Some(event) { o.hear(lines, .Tray(event)) }
+    loop {
+        match move lines.news.try_recv() {
+            .Ok(news) => o.hear(lines, move news),
+            .Err(_) => break,
+        }
+    }
+    for work in move o.app.tick(time_now()) { o.carry(lines, move work) }
+    !o.ends
+}
+
+priv fn Owner.hear(mut o: Owner, lines: Lines, move news: News) needs { OwnerTools } {
+    for work in move o.app.take(time_now(), move news) { o.carry(lines, move work) }
+}
+
+/// Does the work of the owner thread, and gives the other work to the workers.
+priv fn Owner.carry(mut o: Owner, lines: Lines, move work: Work) needs { OwnerTools } {
+    let .Some(mine) = lines.hand_out(move work) else { return }
+    match move mine {
+        .Tell(msg) => o.tell(move msg),
+        .Keys(options) => if (try moustache.platform.Keyboard.start(options)) is .Err(_) { o.hear(lines, .KeysFailed) },
+        // The other dictation keys do nothing useful for a short press.
+        .PassKey => if o.desk.state.settings.keys.key is .CapsLock { let _ = try moustache.platform.Keyboard.tap_caps_lock() },
+        .SaveReport { path, text } => o.tell(if (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) { .ReportSent(path) } else { .ReportFailed }),
+        .ToggleStart => {
+            let next: moustache.platform.StartWithWindows = match moustache.platform.Startup.setting() ?? moustache.platform.StartWithWindows.Off { .Off => .On, .On => .Off }
+            if (try moustache.platform.Startup.set(next)) is .Err(_) { o.tell(.Said("Windows did not accept the change.")) }
+            o.show_tray()
+        },
+        .Quit => o.ends = true,
+        _ => (),
+    }
+}
+
+/// With both windows closed the state still changes.
+priv fn Owner.tell(mut o: Owner, move msg: moustache.ui.Msg) needs { OwnerTools } {
+    if o.desk.tell(mut o.runner, msg) { return }
+    for request in move o.desk.state.update(move msg) { o.desk.requests.push(move request) }
+}
+
+priv fn Owner.show_tray(o: Owner) needs { OwnerTools } {
+    let start = moustache.platform.Startup.setting() ?? moustache.platform.StartWithWindows.Off
+    // Without the icon the bar and the key still work, and a second start opens the window.
+    let _ = try moustache.platform.NotificationArea.show(tray_look(o.icon, start))
+}
+
+/// The time, the colors and the screen of the user.
+priv fn Owner.look_at_computer(mut o: Owner) needs { OwnerTools } {
+    let now = std.sys.Clock.wall()
+    let clock = moustache.ui.Clock { now, zone_s: std.sys.Clock.zone_offset(now) ?? 0 }
+    o.app.set_clock(clock)
+    o.tell(.Tick(clock))
+    let colors = moustache.platform.Appearance.colors() ?? moustache.platform.AppColors.Light
+    o.tell(.Theme(match colors { .Light => .Light, .Dark => .Dark }))
+    let screen: Option<ui.DisplayMetrics> = .None
+    let _ = o.runner.with_window(.Bar) { mut window => screen = window.display_at_pointer() }
+    if screen is .Some(metrics) {
+        let area = metrics.visible_rect()
+        o.tell(.Screen(moustache.ui.Screen { x: area.x, y: area.y, w: area.w, h: area.h }))
+    }
+}

@@ -1,0 +1,180 @@
+/// The commands and their options. Results go to standard output or `--out`. Progress and errors go to
+/// standard error.
+namespace moustache.cli
+
+pub const VERSION: str = "3.0.0"
+
+@derive(Copy, Eq, Show, cli.Value, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Mode {
+    /// Finds the speakers, and writes notes.
+    Meeting
+    /// One speaker. Faster.
+    Memo
+}
+
+@derive(Copy, Eq, Show, cli.Value, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EngineChoice {
+    /// The engine from the settings, or the other engine when the first cannot do the work.
+    Auto
+    Parakeet
+    Gemma
+}
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Format { Md, Json, Srt, Txt }
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum DocumentFormat { Md, Json }
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum ModelKey { Gemma, Parakeet, Speakers }
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum NotesChoice { On, Off }
+
+@derive(cli.Command)
+@cli.Command(name: "moustache-cli", about: "Moustache for the terminal and for coding agents. It works offline.")
+pub struct CommandLine {
+    @cli.Command(last_wins: true, value_name: "FOLDER", help: "Use this data folder. MOUSTACHE_DATA_DIR sets it too")
+    pub data_dir: Option<str>
+    @cli.Command(short: "q", help: "Show no progress")
+    pub quiet: bool
+    pub command: Command
+}
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Measure the quality of a recording")
+    Inspect {
+        @cli.Command(help: "Write JSON")
+        json: bool
+        @cli.Command(positional: true, help: "WAV or FLAC file")
+        file: str
+    }
+    @cli.Command(help: "Transcribe a recording")
+    Transcribe { options: TranscribeOptions }
+    @cli.Command(help: "Show the saved meetings and recordings")
+    Meetings { command: MeetingsCommand }
+    @cli.Command(help: "Show the models, the data folder and the number of words and voices")
+    Status {
+        @cli.Command(help: "Write JSON")
+        json: bool
+    }
+    @cli.Command(help: "Show or install the models")
+    Models { command: ModelsCommand }
+    @cli.Command(help: "Compare Parakeet and Gemma on one recording")
+    Bench { options: BenchOptions }
+    @cli.Command(help: "Start the Model Context Protocol server on standard input and output")
+    Mcp
+}
+
+@derive(cli.Command)
+pub struct TranscribeOptions {
+    @cli.Command(last_wins: true, default: "meeting", help: "meeting finds the speakers. memo is for one speaker")
+    pub mode: Mode
+    @cli.Command(last_wins: true, default: "auto", help: "The speech engine")
+    pub model: EngineChoice
+    @cli.Command(last_wins: true, default: "auto", value_name: "CODE", help: "auto, or a code such as en, nl or de")
+    pub lang: str
+    @cli.Command(last_wins: true, value_name: "NUMBER", help: "The number of speakers, if you know it")
+    pub speakers: Option<u64>
+    @cli.Command(last_wins: true, default: "md", help: "The format of the result")
+    pub format: Format
+    @cli.Command(last_wins: true, value_name: "FILE", help: "Write the result to this file")
+    pub out: Option<str>
+    @cli.Command(last_wins: true, help: "The title. The default is the file name")
+    pub title: Option<str>
+    @cli.Command(negatable: true, default: "true", help: "Save the result in Moustache")
+    pub save: bool
+    @cli.Command(last_wins: true, default_missing: "on", value_name: "ON|OFF", help: "Write notes. On for a meeting")
+    pub summarize: Option<NotesChoice>
+    @cli.Command(expand: "--summarize=off", help: "Write no notes")
+    pub no_summarize: bool
+    @cli.Command(positional: true, help: "WAV or FLAC file")
+    pub file: str
+}
+
+@derive(cli.Command)
+pub enum MeetingsCommand {
+    @cli.Command(help: "Show the last meetings")
+    List {
+        @cli.Command(last_wins: true, default: "20", value_name: "NUMBER", help: "The most meetings to show")
+        limit: u64
+        @cli.Command(help: "Write JSON")
+        json: bool
+    }
+    @cli.Command(help: "Show one meeting with its notes and transcript")
+    Show {
+        @cli.Command(last_wins: true, default: "md", help: "The format of the result")
+        format: DocumentFormat
+        @cli.Command(positional: true, help: "The number from the list")
+        id: i64
+    }
+    @cli.Command(help: "Find words in the meetings")
+    Search {
+        @cli.Command(last_wins: true, default: "20", value_name: "NUMBER", help: "The most meetings to show")
+        limit: u64
+        @cli.Command(help: "Write JSON")
+        json: bool
+        @cli.Command(positional: true, help: "The words to find")
+        query: str
+    }
+}
+
+@derive(Copy, cli.Command)
+pub enum ModelsCommand {
+    @cli.Command(root: true, help: "Show the models")
+    List {
+        @cli.Command(help: "Write JSON")
+        json: bool
+    }
+    @cli.Command(help: "Download a model. This is the only command that uses the network")
+    Install {
+        @cli.Command(positional: true, help: "The model")
+        model: ModelKey
+    }
+}
+
+@derive(cli.Command)
+pub struct BenchOptions {
+    @cli.Command(last_wins: true, value_name: "FILE", help: "The correct text of the recording")
+    pub reference: str
+    @cli.Command(last_wins: true, value_name: "FILE", help: "Terms: one on each line, or term,misheard")
+    pub dict: Option<str>
+    @cli.Command(last_wins: true, value_name: "LIST", help: "Terms to count, with commas. The default is the terms of --dict")
+    pub terms: Option<str>
+    @cli.Command(last_wins: true, default: "auto", value_name: "CODE", help: "auto, or a code such as en, nl or de")
+    pub lang: str
+    @cli.Command(last_wins: true, default: "moustache-bench", value_name: "FOLDER", help: "Write summary.md and summary.csv here")
+    pub out_dir: str
+    @cli.Command(last_wins: true, help: "Measure only this engine, and write JSON")
+    pub engine: Option<BenchEngine>
+    @cli.Command(help: "With --engine: give the terms to the engine and correct them")
+    pub use_dict: bool
+    @cli.Command(last_wins: true, value_name: "FILE", help: "With --engine: write the JSON to this file")
+    pub out: Option<str>
+    @cli.Command(last_wins: true, value_name: "FILE", help: "With --engine: write the transcript to this file")
+    pub transcript_out: Option<str>
+    @cli.Command(positional: true, help: "WAV or FLAC file, or a folder with mic.pcm and remote.pcm")
+    pub recording: str
+}
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum BenchEngine { Parakeet, Gemma }
+
+pub fn parse_line(args: Vec<str>) -> CommandLine fails { cli.Usage } {
+    cli.parse_versioned<CommandLine>("moustache-cli", VERSION, args)?
+}
+
+/// `.None` for "auto": the engine finds the language.
+pub fn language_of(text: str) -> Option<str> {
+    let code = std.text.lower(text.trim())
+    if code.is_empty() || code == "auto" { .None } else { .Some(code) }
+}
+
+/// Notes are on for a meeting, until the user says something else.
+pub fn TranscribeOptions.wants_notes(o: TranscribeOptions) -> bool {
+    if o.summarize is .Some(choice) { choice is .On } else { o.mode is .Meeting }
+}

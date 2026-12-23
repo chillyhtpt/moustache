@@ -1,0 +1,103 @@
+/// All dictations and meetings in one list, with one search and one trash.
+namespace moustache.store
+
+/// The user can restore an entry from the trash for this time.
+pub const TRASH_TIME: std.time.Duration = std.time.seconds(30 * 24 * 60 * 60)
+
+@derive(Copy, Eq, Show)
+pub enum Shelf { Timeline, Trash }
+
+/// Where the next page starts: after this entry.
+@derive(Copy, Eq)
+pub struct Cursor { pub at: std.time.Timestamp, pub id: EntryId }
+
+@derive(Eq)
+pub struct TimelineQuery {
+    /// Each word must start a word somewhere in the entry. Empty text gives all entries.
+    pub text: str = ""
+    pub shelf: Shelf = .Timeline
+    pub limit: u64 = 50
+    pub after: Option<Cursor> = .None
+}
+
+/// Newest first.
+@derive(Eq)
+pub struct Entry {
+    pub id: EntryId
+    pub at: std.time.Timestamp
+    pub trashed_at: Option<std.time.Timestamp>
+    pub content: Entry.Content
+}
+
+@derive(Eq)
+pub enum Entry.Content { Dictation(Dictation), Meeting(MeetingSummary) }
+
+/// The start of the next page.
+pub fn Entry.cursor(e: Entry) -> Cursor { Cursor { at: e.at, id: e.id } }
+
+@derive(Copy, Eq)
+priv struct Found { id: i64, at_ms: i64 }
+
+priv fn load_timeline(mut c: Connection, q: TimelineQuery) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let words = search_words(q.text)
+    let page = if q.text.trim_view().is_empty() { newest(mut c, q)? } else { matching(mut c, q, words)? }
+    let entries: Vec<Entry> = []
+    for found in page { entries.push(load_entry(mut c, EntryId { raw: found.id }, words)?) }
+    entries
+}
+
+/// `words` choose the text that a meeting shows.
+priv fn load_entry(mut c: Connection, id: EntryId, words: [str]) -> Entry needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut c, "SELECT kind, at_ms, trashed_ms FROM timeline WHERE id = ?", [int(id.raw)])?
+    if rows.is_empty() { fail .NotFound }
+    let cells = cells_of(rows[0])
+    let is_dictation = cells.text()? == "dictation"
+    let at = cells.time()?
+    let trashed_at = cells.maybe_time()?
+    let content: Entry.Content =
+        if is_dictation { .Dictation(load_dictation(mut c, id)?) } else { .Meeting(load_summary(mut c, id, words)?) }
+    Entry { id, at, trashed_at, content }
+}
+
+priv fn newest(mut c: Connection, q: TimelineQuery) -> Vec<Found> needs { std.sys.Fs } fails { Error } {
+    let trashed = match q.shelf { .Timeline => "IS NULL", .Trash => "IS NOT NULL" }
+    let after = q.after ?? Cursor { at: std.time.Timestamp { ns: std.i64.MAX }, id: EntryId { raw: std.i64.MAX } }
+    let rows = query(mut c, """
+        SELECT id, at_ms FROM timeline
+        WHERE trashed_ms $trashed AND at_ms <= ?1 AND (at_ms < ?1 OR id < ?2)
+        ORDER BY at_ms DESC, id DESC LIMIT ?3
+        """, [time(after.at), int(after.id.raw), count(q.limit)])?
+    read_found(rows)?
+}
+
+priv fn read_found(rows: [bsqlite.OutRow]) -> Vec<Found> fails { Error } {
+    let out = Vec.with_capacity<Found>(rows.len())
+    for row in rows {
+        let cells = cells_of(row)
+        out.push(Found { id: cells.int()?, at_ms: cells.int()? })
+    }
+    out
+}
+
+/// The entries that contain every word. The words of one meeting can be in different segments.
+priv fn matching(mut c: Connection, q: TimelineQuery, words: [str]) -> Vec<Found> needs { std.sys.Fs } fails { Error } {
+    if words.is_empty() { return [] }
+    let kept = entries_with(mut c, words[0], q.shelf)?
+    for i in 1..words.len() {
+        let also = entries_with(mut c, words[i], q.shelf)?
+        kept.retain { id, _ => also.contains(id) }
+    }
+    let found: Vec<Found> = []
+    kept.for_each { id, at_ms => found.push(Found { id, at_ms }) }
+    if q.after is .Some(after) {
+        let limit = Found { id: after.id.raw, at_ms: to_ms(after.at) }
+        found.retain { f => newest_first(limit, f) is .Less }
+    }
+    found.sort_by { a, b => newest_first(a, b) }
+    found.truncate(std.num.min(q.limit, found.len()))
+    found
+}
+
+priv fn newest_first(a: Found, b: Found) -> Ordering {
+    match b.at_ms.cmp(a.at_ms) { .Equal => b.id.cmp(a.id), order => order }
+}

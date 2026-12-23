@@ -1,0 +1,29 @@
+namespace moustache.speech
+
+priv const SAMPLE: str = r#"{"lang": "", "emotion": "", "event": "", "text": " Hallo wereld.", "timestamps": [0.08, 0.24, 0.80, 0.96], "tokens":[" Hal", "lo", " wereld", "."], "ys_log_probs": [], "words": []}"#
+
+test "pieces become words with their times" {
+    let heard = heard_of(std.json.decode(SAMPLE)?, [0.16, 0.08, 0.16, 0.24], .None)
+    assert heard.text == "Hallo wereld."
+    assert heard.language == .None
+    assert heard.words == [
+        moustache.Word { text: "Hallo", start_ms: 80, end_ms: 320 },
+        moustache.Word { text: "wereld.", start_ms: 800, end_ms: 1_200 },
+    ]
+}
+
+test "a piece without a length counts as one frame" {
+    let heard = heard_of(std.json.decode(SAMPLE)?, [], .None)
+    assert heard.words[1].end_ms == 1_040
+}
+
+test "the word mark of the vocabulary also starts a word" {
+    let words = words_of(Decoded { tokens: ["▁een", "▁", "t", "wee"], timestamps: [0.0, 0.5, 0.6, 0.7] }, [])
+    assert [w.text.clone() for w in words] == ["een", "twee"]
+    assert words[1].start_ms == 500
+}
+
+test "the asked language is used when the model gives none" {
+    assert heard_of(Decoded {}, [], .Some("nl")).language == .Some("nl")
+    assert heard_of(Decoded { lang: "de" }, [], .Some("nl")).language == .Some("de")
+}

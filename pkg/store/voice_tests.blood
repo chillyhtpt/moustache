@@ -1,0 +1,77 @@
+namespace moustache.store
+
+priv fn talker(ms: u64, person: Person) -> SpeakerId needs { Store } fails { Error } {
+    let id = Store.start_meeting("Review", .InPerson, .None, at(100))?
+    let speaker = Store.add_speaker(id, NewSpeaker { label: "Speaker 1", person, voiceprint: [0.6, 0.8, 0.0] })?
+    let _ = Store.add_segment(id, said(speaker, 0, ms, "Yeah"))?
+    speaker
+}
+
+test "a name for a speaker can store the voice" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let speaker = talker(3_000, .Unknown)?
+        let .Some(voice) = Store.name_speaker(speaker, " Anna ", .Voice, at(200))? else { fail Error.NotFound }
+        let prints = Store.voiceprints()?
+        assert prints.len() == 1
+        assert prints[0].voice == voice
+        assert prints[0].name == "Anna"
+    }
+}
+
+test "a short turn, the name only, or the user never stores a voice" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        assert Store.name_speaker(talker(2_999, .Unknown)?, "Bram", .Voice, at(200))? is .None
+        assert Store.name_speaker(talker(9_000, .Unknown)?, "Bram", .NameOnly, at(200))? is .None
+        assert Store.name_speaker(talker(9_000, .Me)?, "Me", .Voice, at(200))? is .None
+        assert Store.voices()?.is_empty()
+    }
+}
+
+test "a voice is the mean of its samples" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let me = Store.enroll_voice("You", .Me, [3.0, 4.0, 0.0], 15_000, at(10))?
+        assert me.owner == .Me
+        assert Store.voiceprints()?[0].values == [0.6f32, 0.8f32, 0.0f32]
+        assert Store.add_voice_sample(me.id, [0.8, 0.6, 0.0], 5_000, at(20))?.samples == 2
+        let samples = Store.voice_samples(me.id)?
+        assert samples[0].duration_ms == 5_000
+        Store.delete_voice_sample(samples[0].id, at(30))?
+        assert Store.voices()?[0].samples == 1
+    }
+}
+
+test "a sample of another length does not change the mean" {
+    let mean = mean_voiceprint([[0.6f32, 0.8f32], [1.0f32], [0.8f32, 0.6f32]])
+    assert mean.samples == 2
+    assert (mean.values[0] - mean.values[1]).abs() < 0.0001f32
+    assert (mean.values[0] - 0.70710677f32).abs() < 0.0001f32
+}
+
+test "the user has one voice" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let first = Store.enroll_voice("You", .Me, [1.0, 0.0], 4_000, at(10))?
+        let second = Store.enroll_voice("Sam", .Me, [0.0, 1.0], 4_000, at(20))?
+        assert second.id == first.id
+        assert second.name == "Sam"
+        assert second.samples == 2
+    }
+}
+
+test "the last sample takes the voice with it, and the label stays" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("Review", .InPerson, .None, at(100))?
+        let voice = Store.enroll_voice("Anna", .Other, [1.0, 0.0], 4_000, at(10))?
+        let _ = Store.add_speaker(id, NewSpeaker { label: "Anna", person: .Known(voice.id) })?
+        Store.delete_voice_sample(Store.voice_samples(voice.id)?[0].id, at(20))?
+        assert Store.voices()?.is_empty()
+        assert Store.meeting(id)?.speakers[0].label == "Anna"
+        assert Store.meeting(id)?.speakers[0].person == .Unknown
+    }
+}
+
+test "a voice needs a name and a measurement" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        assert (try Store.enroll_voice(" ", .Other, [1.0], 4_000, at(10))) is .Err(.Empty)
+        assert (try Store.enroll_voice("Anna", .Other, [], 4_000, at(10))) is .Err(.Empty)
+    }
+}

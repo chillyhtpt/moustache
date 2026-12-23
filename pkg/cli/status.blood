@@ -1,0 +1,43 @@
+/// What is installed and what Moustache knows.
+namespace moustache.cli
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    pub version: str
+    pub data_dir: str
+    pub database: str
+    pub models: Vec<ModelState>
+    pub dictionary_terms: u64
+    pub enrolled_speakers: Vec<str>
+    pub meetings: u64
+    pub ai_notes: str
+    /// Why the numbers of the data are not there. The models are still correct.
+    pub data_problem: Option<str>
+}
+
+priv const ALL: u64 = 1_000_000
+
+pub fn read_status(home: Home) -> Status needs { Models, std.sys.Fs } {
+    let status = Status {
+        version: VERSION, data_dir: home.root.clone(), database: home.data_file(), models: model_states(), dictionary_terms: 0,
+        enrolled_speakers: [], meetings: 0, data_problem: .None, ai_notes: if Models.installed(.Gemma) { "Gemma, on this computer" } else { "off" },
+    }
+    if (try count_data(home, mut status)) is .Err(e) { status.data_problem = .Some(e.message()) }
+    status
+}
+
+priv fn count_data(home: Home, mut status: Status) needs { std.sys.Fs } fails { Fault } {
+    let profile = read_profile(home) catch { e => fail .Data(e) }
+    status.dictionary_terms = profile.terms.len()
+    for v in profile.voices { if !status.enrolled_speakers.contains(v.name) { status.enrolled_speakers.push(v.name.clone()) } }
+    status.meetings = list_meetings(home, ALL)?.len()
+}
+
+pub fn Status.text(s: Status) -> str {
+    let voices = if s.enrolled_speakers.is_empty() { "none" } else { std.text.join(s.enrolled_speakers, ", ") }
+    let data = if s.data_problem is .Some(problem) { problem.clone() } else {
+        "Dictionary terms: ${s.dictionary_terms}\nVoices: $voices\nMeetings: ${s.meetings}"
+    }
+    "Moustache ${s.version}\nData folder: ${s.data_dir}\nAI notes: ${s.ai_notes}\n$data\n\nModels:\n${models_text(s.models)}"
+}

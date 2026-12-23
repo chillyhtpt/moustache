@@ -1,0 +1,172 @@
+/// The registry, the Credential Manager, the named lock and the data folder.
+namespace moustache.platform
+
+priv const CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
+priv const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const RUN_NAME: str = "Moustache"
+priv const TEXT_KIND: u32 = 1
+/// `RRF_RT_REG_SZ`
+priv const ONLY_TEXT: u32 = 2
+/// `ERROR_FILE_NOT_FOUND`
+priv const NO_VALUE: i32 = 2
+/// `ERROR_ALREADY_EXISTS`
+priv const EXISTS: i32 = 183
+/// `ERROR_NOT_FOUND`
+priv const NO_CREDENTIAL: i32 = 1_168
+priv const GENERIC_CREDENTIAL: u32 = 1
+
+priv const COLORS_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+/// `RRF_RT_REG_DWORD`
+priv const ONLY_NUMBER: u32 = 0x10
+
+pub layer Appearance.Live(): Appearance needs { Native } {
+    fn colors() -> AppColors fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        let number = Vec.filled<u16>(2, 0)
+        let bytes: u32 = 4
+        let code = Advapi32.read_value(CURRENT_USER, wide(COLORS_KEY), wide("AppsUseLightTheme"), ONLY_NUMBER, 0, mut number, mut bytes)
+        // Windows writes the value at the first change. Light is its default.
+        if code == NO_VALUE { return .Light }
+        if code != 0 { fail .Windows { code } }
+        if number[0] == 0 && number[1] == 0 { .Dark } else { .Light }
+    }
+}
+
+pub layer Startup.Live(): Startup needs { Native } {
+    fn setting() -> StartWithWindows fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        let units = Vec.filled<u16>(2_048, 0)
+        let bytes: u32 = 4_096
+        let code = Advapi32.read_value(CURRENT_USER, wide(RUN_KEY), wide(RUN_NAME), ONLY_TEXT, 0, mut units, mut bytes)
+        if code == NO_VALUE { return .Off }
+        if code != 0 { fail .Windows { code } }
+        // An entry of another folder does not start this copy.
+        if text_of(units) == startup_command(program_path()) { .On } else { .Off }
+    }
+    fn set(to: StartWithWindows) fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        let code = match to {
+            .On => {
+                let units = wide(startup_command(program_path()))
+                Advapi32.write_value(CURRENT_USER, wide(RUN_KEY), wide(RUN_NAME), TEXT_KIND, units, units.len().to_u32() * 2)
+            },
+            .Off => Advapi32.delete_value(CURRENT_USER, wide(RUN_KEY), wide(RUN_NAME)),
+        }
+        if code != 0 && !(to is .Off && code == NO_VALUE) { fail .Windows { code } }
+    }
+}
+
+priv fn program_path() -> str needs { Kernel32 } {
+    if !(std.os.target() is .Windows) { return "" }
+    let units = Vec.filled<u16>(32_768, 0)
+    let _ = Kernel32.module_path(0, mut units, 32_767)
+    text_of(units)
+}
+
+@derive(Copy)
+priv struct LockSlot { handle: u64 = 0 }
+
+pub layer SingleInstance.Windows(): SingleInstance needs { Native } {
+    let slot: std.sync.Mutex<LockSlot> = std.sync.Mutex.new(LockSlot {})
+    defer release_lock(slot)
+
+    fn claim() -> Copies fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        slot.with_try { mut s =>
+            if s.handle != 0 { return .First }
+            let handle = Kernel32.create_mutex(0, 0, wide("Local\\$APP_ID"))
+            let error = last_failure()
+            if handle == 0 { fail error }
+            if has_code(error, EXISTS) {
+                let _ = Kernel32.close_handle(handle)
+                open_first_copy()
+                return .Second
+            }
+            s.handle = handle
+            Copies.First
+        }
+    }
+}
+
+priv fn release_lock(slot: std.sync.Mutex<LockSlot>) needs { Kernel32 } {
+    slot.with { mut s =>
+        close_lock(s.handle)
+        s.handle = 0
+    }
+}
+
+priv fn close_lock(handle: u64) needs { Kernel32 } {
+    if !(std.os.target() is .Windows) || handle == 0 { return }
+    let _ = Kernel32.close_handle(handle)
+}
+
+/// Only the copy that the user started now may give the focus away.
+priv fn open_first_copy() needs { User32 } {
+    if !(std.os.target() is .Windows) { return }
+    let window = User32.find_window(wide(TRAY_CLASS), 0)
+    if window == 0 { return }
+    let _ = User32.allow_foreground(window_process(window))
+    let _ = User32.post_message(window, OPEN_AGAIN, 0, 0)
+}
+
+pub layer Credentials.Live(): Credentials needs { Native } {
+    fn read(account: str) -> Option<str> fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        let address: u64 = 0
+        if Advapi32.read_credential(wide(credential_name(account)), GENERIC_CREDENTIAL, 0, mut address) == 0 {
+            let error = last_failure()
+            if has_code(error, NO_CREDENTIAL) { return .None }
+            fail error
+        }
+        defer Advapi32.free_credential(address)
+        let record = CredentialRecord {}
+        let _ = Memory.read_credential(mut record, address, 80)
+        let bytes = Vec.filled<u8>(record.secret_bytes.to_u64(), 0)
+        let _ = Memory.read_bytes(mut bytes, record.secret, record.secret_bytes.to_u64())
+        let secret = text_of_secret(bytes)
+        bytes.zeroize()
+        if secret.is_empty() { .None } else { .Some(secret) }
+    }
+    fn save(account: str, secret: str) fails { SystemError } {
+        if secret.is_empty() { delete_credential(account)? } else { write_credential(account, secret)? }
+    }
+    fn delete(account: str) fails { SystemError } { delete_credential(account)? }
+}
+
+priv fn delete_credential(account: str) needs { Native } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    if Advapi32.delete_credential(wide(credential_name(account)), GENERIC_CREDENTIAL, 0) != 0 { return }
+    let error = last_failure()
+    if !has_code(error, NO_CREDENTIAL) { fail error }
+}
+
+priv fn write_credential(account: str, secret: str) needs { Native } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let target = wide_memory(wide(credential_name(account)))
+    defer { let _ = Kernel32.free(target) }
+    let user = wide_memory(wide(account))
+    defer { let _ = Kernel32.free(user) }
+    let units = std.utf16.utf8_to_utf16(secret)
+    let blob = wide_memory(units)
+    defer { let _ = Kernel32.free(blob) }
+    let record = CredentialRecord { target: Kernel32.lock(target), user: Kernel32.lock(user), secret: Kernel32.lock(blob), secret_bytes: units.len().to_u32() * 2 }
+    let done = Advapi32.write_credential(record, 0)
+    let error = last_failure()
+    let _ = Kernel32.unlock(target)
+    let _ = Kernel32.unlock(user)
+    let _ = Kernel32.unlock(blob)
+    if done == 0 { fail error }
+}
+
+pub layer DataFolders.Live(): DataFolders needs { Native } {
+    fn find() -> Folders fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        let address: u64 = 0
+        let code = Shell32.known_folder(FOLDER_LOCAL_DATA, 0, 0, mut address)
+        let path = text_at(address)
+        // Windows gives memory also when the call fails.
+        Ole32.free(address)
+        check_result(code)?
+        Folders.under(path)
+    }
+}

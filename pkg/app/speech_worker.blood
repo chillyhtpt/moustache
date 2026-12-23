@@ -1,0 +1,116 @@
+/// The engines for dictations: words, AI polish, the voice of the user, and the recording of a crash.
+namespace moustache.app
+
+pub enum SpeechJob {
+    /// Loads a model, so the words come faster.
+    Warm(moustache.Engine)
+    /// Finds the words of the parts that are complete. The user still speaks.
+    Prepare { ticket: Ticket, recipe: Recipe }
+    Recognize { ticket: Ticket, recipe: Recipe }
+    Rewrite { ticket: Ticket, part: u64, instructions: str, text: str }
+    Recover { recording: moustache.platform.LostRecording, recipe: Recipe }
+    LearnVoice { samples: Vec<f32> }
+}
+
+/// The parts of the engines that `moustache.Recognizer` does not have.
+pub shareable service Engines {
+    fn warm(engine: moustache.Engine) fails { moustache.SpeechError }
+    /// Takes models out of the memory that nobody used for some minutes.
+    fn rest()
+}
+
+pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech.Parakeet, moustache.speech.Speakers } {
+    fn warm(engine: moustache.Engine) fails { moustache.SpeechError } {
+        match engine { .Gemma => moustache.speech.Gemma.prewarm()?, .Parakeet => moustache.speech.Parakeet.prewarm()? }
+    }
+    fn rest() {
+        let _ = moustache.speech.Gemma.unload_if_idle()
+        let _ = moustache.speech.Parakeet.unload_if_idle()
+        let _ = moustache.speech.Speakers.unload_if_idle()
+    }
+}
+
+pub bundle Speech = { moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, Engines, Tapes, std.sys.Fs, std.sys.Clock }
+
+pub fn SpeechJob.ticket(job: SpeechJob) -> Option<Ticket> {
+    match job {
+        .Prepare { ticket, .. } | .Recognize { ticket, .. } | .Rewrite { ticket, .. } => .Some(ticket),
+        .Warm(_) | .Recover { .. } | .LearnVoice { .. } => .None,
+    }
+}
+
+pub fn do_speech(move job: SpeechJob) -> Vec<News> needs { Speech } {
+    match move job {
+        // A model that does not load gives its error at the first real work.
+        .Warm(engine) => { let _ = try Engines.warm(engine); [] },
+        .Prepare { ticket, recipe } => { let _ = try find_words(ticket.dictation, recipe); [] },
+        .Recognize { ticket, recipe } => [recognize(ticket.dictation, recipe)],
+        .Rewrite { ticket, part, instructions, text } => [rewrite(ticket.dictation, part, instructions, text)],
+        .Recover { recording, recipe } => [recover(move recording, recipe)],
+        .LearnVoice(samples) => match move (try moustache.speech.Speakers.voiceprint(samples)) {
+            .Ok(.Some(print)) => [.VoiceprintIs(print)],
+            .Ok(.None) => [.Tell(.Said("Moustache heard too little speech. Try again."))],
+            .Err(_) => [.Tell(.Said("The model for voices is not ready. Download the models first."))],
+        },
+    }
+}
+
+/// One recognizer call, with the spare engine after a failure.
+pub fn hear(engines: Engines.Plan, samples: [f32], language: Option<str>, hints: [str]) -> (moustache.Engine, moustache.Heard)
+    needs { moustache.Recognizer } fails { moustache.SpeechError } {
+    let failure = match move (try moustache.Recognizer.transcribe(engines.first, samples, language, hints)) {
+        .Ok(heard) => return (engines.first, heard),
+        .Err(e) => e,
+    }
+    let .Some(spare) = engines.spare else { fail failure }
+    if failure is .Cancelled { fail failure }
+    (spare, moustache.Recognizer.transcribe(spare, samples, language, hints)?)
+}
+
+/// Gives each complete part its words, and tells which engine did the last one.
+priv fn find_words(id: u64, recipe: Recipe) -> moustache.Engine needs { moustache.Recognizer, Tapes } fails { moustache.SpeechError } {
+    let engines = recipe.engines
+    while Tapes.next_part(id) is .Some(part) {
+        let samples = part.samples.clone()
+        let _ = moustache.flow.normalize_gain(mut samples)
+        let (engine, heard) = hear(engines, samples, recipe.language, recipe.hints)?
+        // An engine that failed one time does not get the next part.
+        if engine != engines.first { engines = Engines.Plan { first: engine } }
+        Tapes.keep_words(id, part.at, heard)
+    }
+    engines.first
+}
+
+priv fn recognize(id: u64, recipe: Recipe) -> News needs { moustache.Recognizer, Tapes, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    match move (try find_words(id, recipe)) {
+        .Ok(engine) => {
+            let heard = Tapes.words(id)
+            let (text, polish) = recipe.write(heard.text)
+            .Heard(HeardWords { id, engine, heard, text, polish, took_ms: timer.elapsed_ms() })
+        },
+        .Err(error) => .Session(.RecognitionFailed { id, error }),
+    }
+}
+
+priv fn rewrite(id: u64, part: u64, instructions: str, text: str) -> News needs { moustache.Polisher } {
+    match move (try moustache.Polisher.rewrite(instructions, text, moustache.flow.answer_tokens(text))) {
+        .Ok(answer) => .Session(.Rewritten { id, part, answer }),
+        .Err(_) => .Session(.RewriteFailed { id, part, reason: .EngineFailed }),
+    }
+}
+
+priv fn recover(move recording: moustache.platform.LostRecording, recipe: Recipe) -> News needs { moustache.Recognizer, std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let samples: Vec<f32> = []
+    if (try moustache.platform.read_recording(recording.path, 0, recording.samples, mut samples)) is .Err(_) { return .RecoveryFailed(recording) }
+    let engines: Vec<moustache.Engine> = [recipe.engines.first]
+    if recipe.engines.spare is .Some(spare) { engines.push(spare) }
+    for engine in engines {
+        if (try moustache.flow.recognize(engine, samples.clone(), recipe.language, recipe.hints)) is .Ok(heard) {
+            let text = recipe.correct(heard.text)
+            return .Recovered(RecoveredWords { recording, engine, heard, text, took_ms: timer.elapsed_ms() })
+        }
+    }
+    .RecoveryFailed(recording)
+}

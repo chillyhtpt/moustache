@@ -1,0 +1,197 @@
+/// The sound of a meeting, and the calls of other applications. One task owns it, and calls `Listener.listen` some
+/// times per second. The scribe gets each piece of speech, so a slow engine never stops the recording.
+namespace moustache.app
+
+pub enum ListenJob {
+    Start { mode: moustache.store.MeetingMode, app: Option<str>, recipe: Recipe, settings: moustache.store.MeetingSettings }
+    Stop
+}
+
+/// How often the app gets the levels of a meeting.
+priv const LEVEL_TIME: std.time.Duration = std.time.millis(500)
+/// How often Moustache looks for a call.
+priv const CALL_TIME: std.time.Duration = std.time.seconds(2)
+
+/// One of the two streams.
+priv struct Side {
+    channel: moustache.store.Channel
+    voice_rms: f32
+    waiting: Vec<f32> = []
+    segmenter: moustache.flow.Segmenter = moustache.flow.Segmenter.new()
+    squares: f64 = 0.0
+    samples: u64 = 0
+    voice_frames: u64 = 0
+}
+
+priv struct Capture {
+    id: moustache.store.EntryId
+    mode: moustache.store.MeetingMode
+    app: Option<str>
+    microphone: Side
+    computer: Side
+    /// The side with the other persons, for the search for speakers after the meeting.
+    spill: Option<moustache.platform.Spill>
+    levels_at: std.time.Instant
+}
+
+pub struct Listener {
+    priv folder: str
+    priv capture: Option<Capture> = .None
+    priv call: Option<str> = .None
+    priv looked_at: Option<std.time.Instant> = .None
+}
+
+pub bundle Meetings = { moustache.platform.MeetingSound, moustache.platform.SoundDevices, moustache.platform.CallProbe, moustache.store.Store, std.sys.Fs, std.sys.Clock }
+
+/// `folder` keeps the sound of a meeting until its transcript is ready. The sound of a meeting that a crash stopped goes
+/// away, because its words are in the store.
+pub fn Listener.new(folder: str) -> Listener needs { std.sys.Fs } {
+    while moustache.platform.find_lost_recording(folder, []) is .Some(old) {
+        if (try moustache.platform.delete_recording(old.path)) is .Err(_) { break }
+    }
+    Listener { folder: folder.clone() }
+}
+
+pub fn Listener.work(mut l: Listener, move job: ListenJob, mut news: Vec<News>, mut pages: Vec<ScribeJob>) needs { Meetings } {
+    match move job {
+        .Start { mode, app, recipe, settings } => l.start(mode, move app, move recipe, move settings, mut news, mut pages),
+        .Stop => l.stop(mut news, mut pages),
+    }
+}
+
+/// Reads the sound and looks for calls.
+pub fn Listener.listen(mut l: Listener, mut news: Vec<News>, mut pages: Vec<ScribeJob>) needs { Meetings } {
+    let now = time_now()
+    if std.mem.take(mut l.capture) is .Some(open) {
+        let c = move open
+        c.read(mut pages)
+        if std.time.since(c.levels_at, now).ns >= LEVEL_TIME.ns { news.push(.MeetingHeard(c.take_levels(now))) }
+        l.capture = .Some(c)
+    }
+    let is_early = l.looked_at is .Some(at) && std.time.since(at, now).ns < CALL_TIME.ns
+    if is_early { return }
+    l.looked_at = .Some(now)
+    l.look_for_calls(mut news)
+}
+
+priv fn Listener.look_for_calls(mut l: Listener, mut news: Vec<News>) needs { moustache.platform.CallProbe } {
+    if l.capture is .Some(c) {
+        let .Some(app) = c.app else { return }
+        if (try moustache.platform.CallProbe.signs(app)) is .Ok(signs) { news.push(.CallShows(signs)) }
+        return
+    }
+    let .Ok(call) = (try moustache.platform.CallProbe.active_call()) else { return }
+    if call == l.call { return }
+    l.call = call.clone()
+    news.push(.CallSeen(move call))
+}
+
+priv fn Listener.start(
+    mut l: Listener,
+    mode: moustache.store.MeetingMode,
+    move app: Option<str>,
+    move recipe: Recipe,
+    move settings: moustache.store.MeetingSettings,
+    mut news: Vec<News>,
+    mut pages: Vec<ScribeJob>,
+) needs { Meetings } {
+    let place: moustache.platform.MeetingPlace = match mode { .OnlineCall => .Online, .InPerson => .InRoom }
+    let echo: moustache.platform.EchoRemoval = if settings.remove_echo { .On } else { .Off }
+    if (try moustache.platform.MeetingSound.start(place, echo)).err() is .Some(error) {
+        news.push(.MeetingFailed(error))
+        return
+    }
+    let id = match (try moustache.store.Store.start_meeting(meeting_title(mode, app), mode, app, std.sys.Clock.wall())) {
+        .Ok(id) => id,
+        .Err(error) => {
+            moustache.platform.MeetingSound.stop()
+            news.push(.Tell(.SaveFailed(error)))
+            news.push(.MeetingEnded)
+            return
+        },
+    }
+    let note = moustache.platform.RecordingNote { app_name: app.clone() ?? "", started_ms: std.time.wall_ns() / 1_000_000 }
+    l.capture = .Some(Capture {
+        id, mode, app: app.clone(), levels_at: time_now(),
+        microphone: Side { channel: .Microphone, voice_rms: moustache.flow.MICROPHONE_VOICE_RMS },
+        computer: Side { channel: .Call, voice_rms: moustache.flow.REMOTE_VOICE_RMS },
+        spill: if recipe.models.speakers { (try moustache.platform.Spill.start(l.folder, note)).ok() } else { .None },
+    })
+    pages.push(.Begin { id, mode, recipe, settings })
+    news.push(.MeetingBegan { id, app })
+}
+
+priv fn Listener.stop(mut l: Listener, mut news: Vec<News>, mut pages: Vec<ScribeJob>) needs { Meetings } {
+    let .Some(open) = std.mem.take(mut l.capture) else { return }
+    let c = move open
+    c.read(mut pages)
+    moustache.platform.MeetingSound.stop()
+    if c.microphone.segmenter.finish() is .Some(speech) { pages.push(.Hear { channel: .Microphone, speech }) }
+    if c.computer.segmenter.finish() is .Some(speech) { pages.push(.Hear { channel: .Call, speech }) }
+    if (try moustache.store.Store.set_stage(c.id, .Refining, std.sys.Clock.wall())).err() is .Some(error) { news.push(.Tell(.SaveFailed(error))) }
+    let recording: Option<str> = match move c.spill {
+        .Some(spill) => (try moustache.platform.Spill.finish(move spill, l.folder)).ok(),
+        .None => .None,
+    }
+    pages.push(.Finish { recording })
+    news.push(.MeetingEnded)
+}
+
+/// The words of the meeting are in the store when this ends, except for speech without a pause at its end.
+pub fn Listener.shut_down(mut l: Listener, mut pages: Vec<ScribeJob>) needs { Meetings } {
+    let news: Vec<News> = []
+    l.stop(mut news, mut pages)
+}
+
+/// The title until the user writes another one.
+pub fn meeting_title(mode: moustache.store.MeetingMode, app: Option<str>) -> str {
+    if app is .Some(name) { return "$name call" }
+    match mode { .OnlineCall => "Online call", .InPerson => "In-person meeting" }
+}
+
+priv fn Capture.read(mut c: Capture, mut pages: Vec<ScribeJob>) needs { moustache.platform.MeetingSound, std.sys.Fs } {
+    let microphone: Vec<f32> = []
+    let computer: Vec<f32> = []
+    moustache.platform.MeetingSound.drain(mut microphone, mut computer)
+    let others: view [f32] = match c.mode { .OnlineCall => computer[..], .InPerson => microphone[..] }
+    // Without the file, the speakers of the live transcript stay.
+    if std.mem.take(mut c.spill) is .Some(open) {
+        let spill = move open
+        if (try spill.add(others)) is .Ok(_) { c.spill = .Some(move spill) }
+    }
+    c.microphone.add(microphone, mut pages)
+    c.computer.add(computer, mut pages)
+}
+
+priv fn Capture.take_levels(mut c: Capture, now: std.time.Instant) -> MeetingLevels needs { moustache.platform.SoundDevices } {
+    c.levels_at = now
+    let (microphone_rms, microphone_voice) = c.microphone.take_level()
+    let (computer_rms, computer_voice) = c.computer.take_level()
+    let switch = moustache.platform.SoundDevices.microphone_switch() ?? moustache.platform.MicrophoneSwitch.On
+    MeetingLevels { microphone_rms, computer_rms, microphone_voice, computer_voice, switch }
+}
+
+priv fn Side.add(mut s: Side, samples: [f32], mut pages: Vec<ScribeJob>) {
+    for sample in samples { s.waiting.push(sample) }
+    let at: u64 = 0
+    while at + moustache.flow.FRAME <= s.waiting.len() {
+        let frame = s.waiting[at..at + moustache.flow.FRAME].to_vec()
+        at += moustache.flow.FRAME
+        let level = moustache.flow.rms(frame)
+        s.squares += level.to_f64() * level.to_f64() * frame.len().to_f64()
+        s.samples += frame.len()
+        if level > s.voice_rms { s.voice_frames += 1 }
+        if s.segmenter.push(frame, moustache.flow.voice_of(frame)) is .Some(speech) { pages.push(.Hear { channel: s.channel, speech }) }
+    }
+    s.waiting.drop_front(at)
+}
+
+/// The level and the time with a voice since the last call.
+priv fn Side.take_level(mut s: Side) -> (f32, std.time.Duration) {
+    let rms = if s.samples == 0 { 0.0f32 } else { (s.squares / s.samples.to_f64()).sqrt().to_f32() }
+    let voice = std.time.millis(moustache.flow.frames_to_ms(s.voice_frames).to_i64())
+    s.squares = 0.0
+    s.samples = 0
+    s.voice_frames = 0
+    (rms, voice)
+}

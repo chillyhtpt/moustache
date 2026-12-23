@@ -1,0 +1,97 @@
+/// Version 2 files, made by the real migrations of version 2 and Python's SQLite. All data is invented.
+///
+/// Run the tests from the root of the repository: the migrations are read from `crates/`.
+namespace moustache.store
+
+/// How version 2 left its file.
+@derive(Copy, Eq, Show)
+priv enum V2End { Closed, KilledWithLog }
+
+/// Arguments: file, end, SQL. `os._exit` skips the checkpoint, so the last rows stay in the log.
+priv const MAKE_V2: str = """
+    import glob, os, sqlite3, sys
+    path, end, sql = sys.argv[1:]
+    steps = sorted(glob.glob('crates/core-context/migrations/*.sql'))
+    assert steps, 'run the tests from the root of the repository'
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute('PRAGMA journal_mode = WAL')
+    for step in steps:
+        db.executescript(open(step, encoding='utf-8').read())
+    db.execute(f'PRAGMA user_version = {len(steps)}')
+    db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    db.execute('PRAGMA foreign_keys = ON')
+    db.executescript(sql)
+    if end == 'KilledWithLog':
+        assert os.path.getsize(path + '-wal') > 0
+        os._exit(0)
+    db.close()
+    """
+
+/// Arguments: file. Prints what another SQLite thinks of the file.
+priv const CHECK_FILE: str = """
+    import sqlite3, sys
+    db = sqlite3.connect(sys.argv[1])
+    print(db.execute('PRAGMA integrity_check').fetchone()[0], len(db.execute('PRAGMA foreign_key_check').fetchall()))
+    for (name,) in db.execute("SELECT name FROM sqlite_master WHERE sql LIKE 'CREATE VIRTUAL%'").fetchall():
+        db.execute(f"INSERT INTO {name}({name}, rank) VALUES ('integrity-check', 1)")
+    """
+
+priv fn python(script: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    for a in ["-I", "-c", script.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd)?
+    // The text of the failure is in the assert message.
+    let failure = out.stderr.clone()
+    assert failure == ""
+    out.stdout.trim()
+}
+
+priv fn make_v2(path: str, end: V2End, sql: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = python(MAKE_V2, [path.clone(), name_of(end), sql.clone()])?
+}
+
+priv const V2_WORDS: str = """
+    INSERT INTO dictionary (term, misspelling, source, pinned, uses, created_at) VALUES
+        ('Supabase', 'super base', 'auto_learn', 0, 3, 100), ('Kubernetes', NULL, 'manual', 1, 0, 100);
+    INSERT INTO dictionary_rejected VALUES ('Netties', 100);
+    INSERT INTO learned_candidates (old_text, new_text, last_seen_at) VALUES ('plunk', 'Splunk', 100);
+    INSERT INTO snippets (trigger, expansion, created_at, updated_at) VALUES ('my address', 'Street 1', 100, 100);
+    INSERT INTO app_rules (id, match_kind, pattern, tone, cleanup_level, llm_preset_override, vocabulary_boost, auto_enter, priority, created_at, updated_at)
+    VALUES ('r1', 'bundle_or_exe', 'slack.exe', 'friendly', 'balanced', 'ollama', '["Moustache"]', 1, 10, 0, 0),
+           ('r2', 'domain', 'github.com', 'natural', 'none', NULL, '[]', 0, 20, 0, 0),
+           ('r3', 'app_name', 'Terminal', 'natural', 'balanced', 'off', '[]', 0, 30, 0, 0);
+    """
+
+priv const V2_DICTATIONS: str = """
+    INSERT INTO history (created_at, mode, app_name, bundle_or_exe, browser_domain, raw_text, final_text, language, stt_provider, llm_provider, polish_note, audio_ms, stt_ms, llm_ms, paste_ms)
+    VALUES (100, 'push_to_talk', 'Slack', 'slack.exe', NULL, 'um goedemorgen allemaal', 'Goedemorgen allemaal.', 'nl', 'parakeet-tdt-v3', 'local', NULL, 1400, 95, 300, 12),
+           (200, 'hands_free', 'Chrome', '', 'mail.example.com', '我们明天开会', '我们明天开会', 'zh', 'whisper-large-v3-turbo', NULL, 'Local AI was still loading', 900, 80, 0, 0),
+           (300, 'push_to_talk', 'Word', 'winword.exe', NULL, 'plain', 'plain', 'auto', 'parakeet-tdt-v3', NULL, NULL, 500, 40, 0, 9);
+    """
+
+priv const V2_MEETING: str = """
+    INSERT INTO speaker_profiles (id, name, embedding, samples, created_at, updated_at, is_self)
+    VALUES (5, 'Anna', X'0000803F00000000', 1, 90, 90, 0), (6, 'You', X'000000000000803F', 1, 90, 90, 1);
+    INSERT INTO speaker_samples (profile_id, embedding, duration_ms, created_at)
+    VALUES (5, X'0000803F00000000', 4000, 90), (6, X'000000000000803F', 15000, 90);
+    INSERT INTO meetings (id, created_at, ended_at, title, mode, source_app, user_notes, ai_notes, status, language)
+    VALUES (7, 250, 310, 'Weekly sync', 'online_call', 'Teams', 'ask about sorter',
+            '### Decisions' || char(10) || '- Release on Friday' || char(10) || char(10) || 'All agreed.', 'refining', 'nl');
+    INSERT INTO meeting_speakers (id, meeting_id, label, profile_id, is_self, embedding, match_confidence)
+    VALUES (11, 7, 'You', NULL, 1, NULL, 'high'), (12, 7, 'Anna', 5, 0, X'0000803F00000000', 'low');
+    INSERT INTO meeting_segments (id, meeting_id, speaker_id, start_ms, end_ms, text, raw_text, words_json, channel, hidden)
+    VALUES (21, 7, 12, 2000, 5000, 'De Splunkdata is klaar.', 'De plunkdata is klaar.', '[{"text":"De","start_ms":2000,"end_ms":2100,"logprob":-0.1}]', 'remote', 0),
+           (22, 7, 11, 0, 1500, 'Hallo.', NULL, NULL, 'mic', 0),
+           (23, 7, NULL, 6000, 6500, 'ruis', 'ruis', NULL, NULL, 1);
+    INSERT INTO meeting_corrections (meeting_id, segment_id, old_text, new_text, source, applied, created_at)
+    VALUES (7, 21, 'plunkdata', 'Splunkdata', 'llm', 1, 100);
+    INSERT INTO meetings (id, created_at, ended_at, title, mode, status, source_kind, source_file, duration_ms)
+    VALUES (8, 260, 260, 'Design review', 'in_person', 'ready', 'imported_file', 'review.m4a', 125000);
+    """
+
+priv const V2_SETTINGS: str = """
+    INSERT INTO settings VALUES ('app', '{"gestures":{"holdThresholdMs":300,"doubleTapWindowMs":420,"singleTapPolicy":"toggleNativeCapsLock"},"paste":{"restoreDelayMs":280,"restoreClipboard":false},"llm":{"preset":"local","localTier":"deep"},"hud":{"edge":"left","anchor":0.25},"selectedInputDevice":"Mic 1","languageHint":null,"triggerKey":"right_ctrl","styles":{"workChat":"formal"},"onboardingCompleted":true,"meetingLanguage":"nl","meetingSilenceStopSecs":5,"unknownField":[1,2]}', 100);
+    """
+
+priv fn v2_data() -> str { std.text.join([V2_WORDS, V2_DICTATIONS, V2_MEETING, V2_SETTINGS], "") }

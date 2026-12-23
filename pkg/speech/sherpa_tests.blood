@@ -1,0 +1,113 @@
+/// The offsets and sizes in this file come from clang 18 on x86-64 with `offsetof` and `sizeof` over
+/// `sherpa-onnx-v2.0.3-c-api.h`. The tests write a value through the Blood struct and read it back at the C offset.
+namespace moustache.speech
+
+priv extern service Memory {
+    fn from_recognizer(@ptr mut to: [u8], from: OfflineRecognizerSettings, bytes: std.ffi.CSize) -> Option<Handle> = "memcpy"
+    fn from_diarization(@ptr mut to: [u8], from: DiarizationSettings, bytes: std.ffi.CSize) -> Option<Handle> = "memcpy"
+    fn from_result(@ptr mut to: [u8], from: OfflineResultHead, bytes: std.ffi.CSize) -> Option<Handle> = "memcpy"
+    fn from_segment(@ptr mut to: [u8], from: SpeakerSegment, bytes: std.ffi.CSize) -> Option<Handle> = "memcpy"
+}
+
+priv fn i32_at(bytes: [u8], at: u64) -> i32 { std.bytes.load_i32_le(bytes, at) }
+priv fn f32_at(bytes: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, at)) }
+
+/// The number that stands for a C pointer at `at`.
+priv fn pointer_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u64_le(bytes, at) }
+
+/// The address of a static C text.
+priv fn address(text: std.ffi.CStr) -> u64 { text.as_ptr() }
+
+test "the structs have the sizes of the C header" {
+    assert std.mem.size_of<OfflineModel>() == 504
+    assert std.mem.size_of<OfflineRecognizerSettings>() == 624
+    assert std.mem.size_of<OfflineResultHead>() == 80
+    assert std.mem.size_of<VoiceprintModel>() == 24
+    assert std.mem.size_of<PyannoteModel>() == 16
+    assert std.mem.size_of<SegmentationModel>() == 32
+    assert std.mem.size_of<ClusterSettings>() == 12
+    assert std.mem.size_of<DiarizationSettings>() == 80
+    assert std.mem.size_of<SpeakerSegment>() == 16
+}
+
+test "the recognizer settings are where the C header puts them" {
+    provide { Memory } {
+        let config = ParakeetConfig { folder: "", threads: 3, decoding: .BeamWithHotwords }
+        let files = TransducerFiles { encoder: CText { raw: 1001 }, decoder: CText { raw: 1002 }, joiner: CText { raw: 1003 } }
+        let settings = OfflineRecognizerSettings {
+            hotwords_file: CText { raw: 1004 }, rule_fsts: CText { raw: 1005 }, rule_fars: CText { raw: 1006 }, blank_penalty: 0.25,
+            ..recognizer_settings(files, CText { raw: 1007 }, config)
+        }
+        let bytes: Vec<u8> = [0u8; 624].to_vec()
+        let _ = Memory.from_recognizer(mut bytes, settings, std.ffi.CSize.from_u64(624))
+        let model: u64 = 8
+        assert i32_at(bytes, 0) == 16_000
+        assert i32_at(bytes, 4) == 80
+        assert pointer_at(bytes, model) == 1001
+        assert pointer_at(bytes, model + 8) == 1002
+        assert pointer_at(bytes, model + 16) == 1003
+        assert pointer_at(bytes, model + 96) == 1007
+        assert i32_at(bytes, model + 104) == 3
+        assert i32_at(bytes, model + 108) == 0
+        assert pointer_at(bytes, model + 112) == address(c"cpu")
+        assert pointer_at(bytes, model + 120) == address(c"nemo_transducer")
+        assert pointer_at(bytes, 528) == address(c"modified_beam_search")
+        assert i32_at(bytes, 536) == 4
+        assert pointer_at(bytes, 544) == 1004
+        assert f32_at(bytes, 552) == 1.5
+        assert pointer_at(bytes, 560) == 1005
+        assert pointer_at(bytes, 568) == 1006
+        assert f32_at(bytes, 576) == 0.25
+    }
+}
+
+test "the settings of unused model families are zero" {
+    provide { Memory } {
+        let files = TransducerFiles { encoder: CText { raw: 1001 }, decoder: CText { raw: 1002 }, joiner: CText { raw: 1003 } }
+        let settings = recognizer_settings(files, CText { raw: 1007 }, ParakeetConfig { folder: "" })
+        let bytes: Vec<u8> = [0xffu8; 624].to_vec()
+        let _ = Memory.from_recognizer(mut bytes, settings, std.ffi.CSize.from_u64(624))
+        assert bytes.view_of()[8 + 24..8 + 96].all { b => b == 0 }
+        assert bytes.view_of()[8 + 144..528].all { b => b == 0 }
+        assert bytes.view_of()[584..624].all { b => b == 0 }
+    }
+}
+
+test "the diarization settings are where the C header puts them" {
+    provide { Memory } {
+        let bytes: Vec<u8> = [0u8; 80].to_vec()
+        let _ = Memory.from_diarization(mut bytes, diarization_settings(CText { raw: 1008 }, CText { raw: 1009 }, 5, .Exactly(3)), std.ffi.CSize.from_u64(80))
+        assert pointer_at(bytes, 0) == 1008
+        assert f32_at(bytes, 8) == 0.0
+        assert i32_at(bytes, 16) == 5
+        assert pointer_at(bytes, 24) == address(c"cpu")
+        assert pointer_at(bytes, 32) == 1009
+        assert i32_at(bytes, 40) == 5
+        assert pointer_at(bytes, 48) == address(c"cpu")
+        assert i32_at(bytes, 56) == 3
+        assert f32_at(bytes, 60) == 0.5
+        assert i32_at(bytes, 64) == 0
+        assert f32_at(bytes, 68) == 0.25
+        assert f32_at(bytes, 72) == 0.3
+    }
+}
+
+test "results and segments are where the C header puts them" {
+    provide { Memory } {
+        let bytes: Vec<u8> = [0u8; 80].to_vec()
+        let head = OfflineResultHead { unused_text: 1, unused_timestamps: 2, count: 7, unused_texts: [0; 6], durations: 99 }
+        let _ = Memory.from_result(mut bytes, head, std.ffi.CSize.from_u64(80))
+        assert i32_at(bytes, 16) == 7
+        assert std.bytes.load_u64_le(bytes, 72) == 99
+        let segment = SpeakerSegment { start: 1.5, end: 2.5, speaker: 4, confidence: 0.75 }
+        let _ = Memory.from_segment(mut bytes, segment, std.ffi.CSize.from_u64(16))
+        assert f32_at(bytes, 0) == 1.5
+        assert f32_at(bytes, 4) == 2.5
+        assert i32_at(bytes, 8) == 4
+        assert f32_at(bytes, 12) == 0.75
+    }
+}
+
+test "the sherpa-onnx library is version 2.0.3" {
+    provide { Sherpa } { assert Sherpa.version().to_str()? == "2.0.3" }
+}

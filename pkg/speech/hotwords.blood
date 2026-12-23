@@ -1,0 +1,89 @@
+/// Turns names and terms into the pieces of Parakeet's `tokens.txt`, for the beam search of sherpa-onnx.
+namespace moustache.speech
+
+/// Marks the start of a word in a piece (U+2581).
+priv const WORD_START: str = "\u{2581}"
+
+/// The pieces of a `tokens.txt`, without the special ones such as `<unk>`.
+pub struct Pieces { priv known: Set<str>, priv longest: u64 }
+
+/// Reads lines of the form `<piece> <number>`.
+pub fn Pieces.from_tokens(text: str) -> Pieces {
+    let known: Set<str> = Set.new()
+    let longest: u64 = 0
+    for line in text.lines() {
+        let std.text.Pair { before: piece, .. } = std.text.rsplit_once(line, " ") ?? { continue }
+        if piece.is_empty() || is_special(piece) { continue }
+        longest = std.num.max(longest, piece.char_count())
+        known.insert(piece)
+    }
+    Pieces { known, longest }
+}
+
+priv fn is_special(piece: str) -> bool { piece.len > 2 && piece.starts_with("<") && piece.ends_with(">") }
+
+/// One line for each phrase that the pieces can spell. `None` when they can spell nothing.
+pub fn Pieces.spell_all(pieces: Pieces, phrases: [str]) -> Option<str> {
+    let lines: Vec<str> = []
+    for phrase in phrases {
+        if pieces.spell(phrase) is .Some(line) { lines.push(line) }
+    }
+    if lines.is_empty() { .None } else { .Some(std.text.join(lines, "\n")) }
+}
+
+/// The pieces of one phrase with spaces between them. `None` when one word cannot be spelled.
+pub fn Pieces.spell(pieces: Pieces, phrase: str) -> Option<str> {
+    let out: Vec<str> = []
+    for word in std.text.split_whitespace(phrase) {
+        match pieces.spell_word(word) {
+            .Some(parts) => out.append_move(parts),
+            .None => return .None,
+        }
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, " ")) }
+}
+
+/// Tries the word as it is, then with a small first letter, then in small letters.
+priv fn Pieces.spell_word(pieces: Pieces, word: str) -> Option<Vec<str>> {
+    let lower = std.text.lower(word)
+    if pieces.divide("$WORD_START$word") is .Some(parts) { return .Some(parts) }
+    let first = char_edges(word)[1]
+    let small_first = "$WORD_START${std.text.lower(word[0..first])}${word[first..word.len]}"
+    if pieces.divide(small_first) is .Some(parts) { return .Some(parts) }
+    pieces.divide("$WORD_START$lower")
+}
+
+/// The byte positions between the characters, with both ends.
+priv fn char_edges(text: str) -> Vec<u64> { [i for i in 0..=text.len if text.is_char_boundary(i)] }
+
+/// The best way to spell the text from one position to the end.
+@derive(Copy)
+priv struct Step { count: u64, next: u64 }
+
+/// The shortest list of pieces that gives `text`. Of two equal lists, the one with the longest first piece wins.
+priv fn Pieces.divide(pieces: Pieces, text: str) -> Option<Vec<str>> {
+    let edges = char_edges(text)
+    let n = edges.len() - 1
+    let best: Vec<Option<Step>> = [.None for _ in 0..n]
+    best.push(.Some(Step { count: 0, next: n }))
+    for back in 0..n {
+        let from = n - 1 - back
+        let far = std.num.min(from + pieces.longest, n)
+        for shorter in 0..far - from {
+            let to = far - shorter
+            let .Some(rest) = best[to] else { continue }
+            let better = match best[from] { .Some(b) => rest.count + 1 < b.count, .None => true }
+            if better && pieces.known.contains(text[edges[from]..edges[to]]) {
+                best[from] = .Some(Step { count: rest.count + 1, next: to })
+            }
+        }
+    }
+    let out: Vec<str> = []
+    loop (at: u64 = 0) {
+        if at == n { break }
+        let .Some(step) = best[at] else { return .None }
+        out.push(text[edges[at]..edges[step.next]].clone())
+        continue(step.next)
+    }
+    .Some(out)
+}

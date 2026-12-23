@@ -1,0 +1,92 @@
+/// What can go wrong, the sentence that the user reads, and the exit status for scripts.
+namespace moustache.cli
+
+/// The exit status of a command line that is not correct. The parser gives it too.
+pub const USAGE_STATUS: u8 = 2
+
+@derive(Eq)
+pub enum Fault {
+    FileNotFound { path: str }
+    /// A sound file that Moustache recognizes and cannot read. `kind` is a name such as "MP3".
+    UnsupportedSound { kind: str }
+    DamagedSound { detail: str }
+    TooLongForMeeting
+    ModelMissing(moustache.speech.ModelId)
+    Speech(moustache.SpeechError)
+    Data(moustache.store.Error)
+    NoMeeting { id: i64 }
+    CannotWrite { path: str }
+    /// The program that reads the output stopped.
+    NoReader
+    /// The input of the server is closed or has a line that is too long.
+    BadRequest
+    NoDataFolder
+    Download(moustache.speech.InstallError)
+    BadBenchmark { detail: str }
+    /// The transcript was printed, and it is not in Moustache.
+    NotSaved(moustache.store.Error)
+}
+
+/// 1 for an error, 3 when the user must install a model.
+pub fn Fault.exit_status(f: Fault) -> u8 {
+    match f {
+        .ModelMissing(_) | .Speech(.ModelMissing) => 3,
+        _ => 1,
+    }
+}
+
+pub fn Fault.message(f: Fault) -> str {
+    match f {
+        .FileNotFound { path } => "File not found: $path",
+        .UnsupportedSound { kind } => "Moustache cannot read $kind files. Convert the file to WAV or FLAC. Then try again.",
+        .DamagedSound { detail } => "Moustache cannot read this sound file: $detail",
+        .TooLongForMeeting => "The recording is longer than 3 hours. Use --mode memo.",
+        .ModelMissing(id) => "${model_name(id)} is not installed. Run: moustache-cli models install ${install_key(id)}",
+        .Speech(e) => speech_message(e),
+        .Data(e) => data_message(e),
+        .NoMeeting { id } => "Meeting $id not found.",
+        .CannotWrite { path } => "Moustache cannot write $path",
+        .NoReader => "The output is closed.",
+        .BadRequest => "The input of the server is not correct.",
+        .NoDataFolder => "Moustache cannot find its data folder. Use --data-dir.",
+        .Download(e) => download_message(e),
+        .BadBenchmark { detail } => detail.clone(),
+        .NotSaved(e) => "The transcript is not saved. ${data_message(e)}",
+    }
+}
+
+priv fn speech_message(e: moustache.SpeechError) -> str {
+    match e {
+        .ModelMissing => "A speech model is not installed. Run: moustache-cli models",
+        .AudioTooLong { limit_ms } => "The sound is longer than ${limit_ms / 1_000} seconds.",
+        .Cancelled => "The work was cancelled.",
+        .Engine { detail } => "The speech engine failed: $detail",
+    }
+}
+
+priv fn data_message(e: moustache.store.Error) -> str {
+    match e {
+        .Busy => "Moustache is open and uses its data. Close Moustache. Then try again.",
+        .DiskFull => "The disk is full.",
+        .Disk => "Moustache cannot read or write its data folder.",
+        .Damaged => "The data file of Moustache is damaged.",
+        .NewerVersion => "A later version of Moustache made the data file. Update this program.",
+        .OlderVersion => "Start Moustache 2.4.9 one time. Then try again.",
+        .NotFound => "The entry is not there.",
+        .Empty => "A name or text is necessary.",
+        .Rejected => "The database refused the request.",
+    }
+}
+
+priv fn download_message(e: moustache.speech.InstallError) -> str {
+    match e {
+        .Cancelled => "The download was cancelled.",
+        .Network(.Offline) => "There is no connection to the server.",
+        .Network(.Refused { status }) => "The server refused the download (HTTP $status).",
+        .Network(.Interrupted) => "The download stopped. Run the command again to continue.",
+        .Network(.Failed { code }) => "The download failed (code $code).",
+        .DiskFull => "The disk is full.",
+        .Disk => "Moustache cannot write the model folder.",
+        .WrongContent => "The downloaded file is not correct. Run the command again.",
+    }
+}

@@ -1,0 +1,20 @@
+namespace moustache.text
+
+test "words are split at any Unicode space" {
+    assert count_words("  één\u{a0}twee\n drie ") == 3
+    assert count_words(" \n ") == 0
+}
+
+test "the core of a word has no punctuation around it" {
+    assert bare("(\"België!\")") == "België"
+    assert bare("zo'n") == "zo'n"
+    assert bare("...") == ""
+}
+
+test "a capital covers accents and the Dutch ij" {
+    assert capitalized("één ding") == "Één ding"
+    assert capitalized("ijsland") == "IJsland"
+    assert capitalized("Al goed") == "Al goed"
+    assert capitalized("'t is koud") == "'t is koud"
+    assert capitalized("") == ""
+}

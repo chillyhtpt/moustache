@@ -1,0 +1,57 @@
+/// The rules of the words page: terms, snippets, tone and applications.
+namespace moustache.ui
+
+fn State.update_words(mut s: State, msg: Msg, mut out: Vec<Request>) {
+    match msg {
+        .WordsPart(part) => { s.words.part = part; s.words.reel = Reel {} },
+        .EditTerm(text) => { s.words.term = text.clone() },
+        .EditMisheard(text) => { s.words.misheard = text.clone() },
+        .EditTrigger(text) => { s.words.trigger = text.clone() },
+        .EditExpansion(text) => { s.words.expansion = text.clone() },
+        .EditPattern(text) => { s.words.pattern = text.clone() },
+        .AddTerm => {
+            let text = s.words.term.trim()
+            if text.is_empty() { return }
+            let misheard = s.words.misheard.trim()
+            s.words.term = ""
+            s.words.misheard = ""
+            out.push(.SaveTerm(moustache.text.Term { text, misheard: if misheard.is_empty() { .None } else { .Some(misheard) } }))
+            out.push(.LoadWords)
+        },
+        .PinTerm(at) => if at < s.words.terms.len() {
+            s.words.terms[at].pinned = !s.words.terms[at].pinned
+            out.push(.SaveTerm(s.words.terms[at].clone()))
+        },
+        .DeleteTerm(at) => if s.words.terms.try_remove(at) is .Some(term) {
+            out.push(.DeleteTerm(term.id))
+            s.say("Deleted the term \"${term.text}\".", .Some(.Term(term.clone())), mut out)
+        },
+        .AddSnippet => {
+            let trigger = s.words.trigger.trim()
+            if trigger.is_empty() || s.words.expansion.trim_view().is_empty() { return }
+            s.words.trigger = ""
+            out.push(.SaveSnippet(moustache.text.Snippet { trigger, expansion: std.mem.take(mut s.words.expansion) }))
+            out.push(.LoadWords)
+        },
+        .DeleteSnippet(at) => if s.words.snippets.try_remove(at) is .Some(snippet) {
+            out.push(.DeleteSnippet(snippet.id))
+            s.say("Deleted the snippet \"${snippet.trigger}\".", .Some(.Snippet(snippet.clone())), mut out)
+        },
+        .AddRule(kind) => {
+            let pattern = s.words.pattern.trim().lower()
+            if pattern.is_empty() { return }
+            s.words.pattern = ""
+            out.push(.SaveRule(moustache.text.AppRule { id: "$kind:$pattern", kind, pattern }))
+            out.push(.LoadWords)
+        },
+        .ChangeRule(rule) => {
+            for r in mut s.words.rules { if r.id == rule.id { r = rule.clone() } }
+            out.push(.SaveRule(rule.clone()))
+        },
+        .DeleteRule(at) => if s.words.rules.try_remove(at) is .Some(rule) {
+            out.push(.DeleteRule(rule.id.clone()))
+            s.say("Deleted the rule for ${rule.pattern}.", .Some(.Rule(rule.clone())), mut out)
+        },
+        _ => (),
+    }
+}

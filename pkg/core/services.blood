@@ -1,0 +1,48 @@
+/// The edges of the program. Production layers live in `pkg/speech` and `pkg/platform`; tests provide
+/// in-memory layers. Each service is `shareable`, because the app calls it from its worker tasks.
+namespace moustache
+
+@derive(Eq)
+pub enum SpeechError {
+    ModelMissing
+    AudioTooLong { limit_ms: u64 }
+    Cancelled
+    Engine { detail: str }
+}
+
+/// Both engines stop early and fail with `Cancelled` when the task of the caller is cancelled.
+pub shareable service Recognizer {
+    fn transcribe(engine: Engine, samples: [f32], language: Option<str>, hints: [str]) -> Heard fails { SpeechError }
+}
+
+pub shareable service Polisher {
+    /// Rewrites `text` as `instructions` say, with an answer of at most `most_tokens`. The caller checks the
+    /// answer before it uses it.
+    fn rewrite(instructions: str, text: str, most_tokens: u64) -> str fails { SpeechError }
+}
+
+/// `Unsupported`: this computer does not run Windows.
+@derive(Copy, Eq)
+pub enum AudioError { NoDevice, AccessDenied, DeviceLost, Unsupported, Failed { code: i32 } }
+
+/// One microphone recording at a time.
+pub shareable service Microphone {
+    fn start() fails { AudioError }
+    /// Moves the samples captured since the last call to the end of `out`. Call it at least one time per second,
+    /// because Windows keeps two seconds.
+    fn drain(mut out: Vec<f32>) fails { AudioError }
+    fn stop() fails { AudioError }
+}
+
+@derive(Copy, Eq)
+pub enum DesktopError { NoTarget, ElevatedTarget, ClipboardBusy, Unsupported, Failed { code: i32 } }
+
+pub shareable service Desktop {
+    fn target() -> Target fails { DesktopError }
+    /// Pastes and restores the clipboard. `ElevatedTarget` and `NoTarget` leave the text on the clipboard. This
+    /// waits about 0.35 s, and longer when the focus or the clipboard is busy, so call it on a worker task.
+    fn paste(target: Target, text: str) fails { DesktopError }
+    /// Presses Enter in `target`. Fails with `NoTarget` when another window has the focus now.
+    fn press_enter(target: Target) fails { DesktopError }
+    fn copy(text: str) fails { DesktopError }
+}

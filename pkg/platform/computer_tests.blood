@@ -1,0 +1,11 @@
+namespace moustache.platform
+
+test "the start command survives a folder with spaces" {
+    assert startup_command("C:\\Program Files\\Moustache\\moustache.exe") == "\"C:\\Program Files\\Moustache\\moustache.exe\" --background"
+}
+
+test "a credential of version 2 keeps its name" {
+    assert credential_name("api_key_openrouter") == "api_key_openrouter.com.moustache.desktop"
+}
+
+test "a secret of version 2 is readable" { assert text_of_secret([0x61u8, 0, 0xE9, 0, 0x99]) == "aé" }

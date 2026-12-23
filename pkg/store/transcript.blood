@@ -1,0 +1,168 @@
+/// The segments of a meeting and the corrections in them.
+namespace moustache.store
+
+/// The stored form of a word time. Version 2 wrote the same JSON.
+@derive(std.Json)
+priv struct WordTime { text: str, start_ms: i64, end_ms: i64 }
+
+priv fn words_json(words: [moustache.Word]) -> Option<str> {
+    if words.is_empty() { return .None }
+    let times = [WordTime { text: w.text.clone(), start_ms: w.start_ms.to_i64(), end_ms: w.end_ms.to_i64() } for w in words]
+    .Some(std.json.encode(times))
+}
+
+priv fn read_words(json: Option<str>) -> Vec<moustache.Word> fails { Error } {
+    let .Some(stored) = json else { return [] }
+    let times = std.json.decode<Vec<WordTime>>(stored) catch { std.json.Bad { .. } => fail .Damaged }
+    [moustache.Word {
+        text: w.text.clone(), start_ms: std.num.max(w.start_ms, 0).to_u64(), end_ms: std.num.max(w.end_ms, 0).to_u64(),
+    } for w in times]
+}
+
+priv fn add_segment(mut c: Connection, meeting: EntryId, s: NewSegment) -> SegmentId needs { std.sys.Fs } fails { Error } {
+    let id = insert(mut c, """
+        INSERT INTO segments (meeting_id, speaker_id, channel, start_ms, end_ms, heard, text, words)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
+        """, [
+        int(meeting.raw), if s.speaker is .Some(speaker) { int(speaker.raw) } else { .Null },
+        if s.channel is .Some(channel) { text(name_of(channel)) } else { .Null },
+        count(s.start_ms), count(s.end_ms), text(s.text), maybe_text(words_json(s.words)),
+    ])?
+    SegmentId { raw: id }
+}
+
+priv fn load_segments(mut c: Connection, meeting: EntryId) -> Vec<Segment> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Segment> = []
+    for row in query(mut c, """
+        SELECT id, speaker_id, channel, start_ms, end_ms, heard, text, words FROM segments
+        WHERE meeting_id = ? AND hidden = 0 ORDER BY start_ms, end_ms, id
+        """, [int(meeting.raw)])? {
+        let cells = cells_of(row)
+        out.push(Segment {
+            id: SegmentId { raw: cells.int()? }
+            speaker: if cells.maybe_int()? is .Some(raw) { .Some(SpeakerId { raw }) } else { .None }
+            channel: cells.maybe_one_of(Channel.values())?
+            start_ms: cells.count()?, end_ms: cells.count()?, heard: cells.text()?, text: cells.text()?
+            words: read_words(cells.maybe_text()?)?
+        })
+    }
+    out
+}
+
+/// Hidden segments stay in the file. They are not in the transcript, the notes or a search.
+priv fn hide_segments(mut c: Connection, ids: [SegmentId]) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        for id in ids { change_one(mut c, "UPDATE segments SET hidden = 1 WHERE id = ?", [int(id.raw)])? }
+    }?
+}
+
+@derive(Eq)
+pub struct SegmentPiece { pub start_ms: u64, pub end_ms: u64, pub text: str, pub words: Vec<moustache.Word> = [] }
+
+/// Divides a segment. The first piece keeps the id. The other pieces get the same speaker and channel.
+/// Do this before the corrections, because it writes `heard` again.
+priv fn split_segment(mut c: Connection, id: SegmentId, pieces: [SegmentPiece]) -> Vec<SegmentId> needs { std.sys.Fs } fails { Error } {
+    if pieces.is_empty() { return [] }
+    in_transaction(mut c) { mut c =>
+        change_one(mut c, "UPDATE segments SET start_ms = ?2, end_ms = ?3, heard = ?4, text = ?4, words = ?5 WHERE id = ?1",
+            piece_values(id, pieces[0]))?
+        let ids = [id]
+        for i in 1..pieces.len() {
+            let next = insert(mut c, """
+                INSERT INTO segments (meeting_id, speaker_id, channel, start_ms, end_ms, heard, text, words)
+                SELECT meeting_id, speaker_id, channel, ?2, ?3, ?4, ?4, ?5 FROM segments WHERE id = ?1
+                """, piece_values(id, pieces[i]))?
+            ids.push(SegmentId { raw: next })
+        }
+        ids
+    }?
+}
+
+priv fn piece_values(id: SegmentId, p: SegmentPiece) -> Vec<bsqlite.OwnedVal> {
+    [int(id.raw), count(p.start_ms), count(p.end_ms), text(p.text), maybe_text(words_json(p.words))]
+}
+
+/// What proposed a correction.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum CorrectionSource { Terms, LanguageModel, SecondRecognition }
+
+@derive(Copy, Eq, Show)
+pub enum CorrectionState { Applied, Undone }
+
+@derive(Eq)
+pub struct Correction {
+    pub id: CorrectionId
+    pub segment: SegmentId
+    pub change: moustache.text.Respelling
+    pub source: CorrectionSource
+    pub state: CorrectionState
+}
+
+/// Changes the first complete match in the segment and records it. `.None` when the text is not there.
+priv fn correct_segment(mut c: Connection, id: SegmentId, r: moustache.text.Respelling, source: CorrectionSource) -> Option<CorrectionId> needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        if !respell_segment(mut c, id, r)? { return .None }
+        let raw = insert(mut c, "INSERT INTO corrections (segment_id, heard, written, source, applied) VALUES (?, ?, ?, ?, 1)", [
+            int(id.raw), text(r.heard), text(r.written), text(name_of(source)),
+        ])?
+        .Some(CorrectionId { raw })
+    }?
+}
+
+priv fn respell_segment(mut c: Connection, id: SegmentId, r: moustache.text.Respelling) -> bool needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut c, "SELECT text FROM segments WHERE id = ?", [int(id.raw)])?
+    if rows.is_empty() { fail .NotFound }
+    let cells = cells_of(rows[0])
+    let .Some(changed) = moustache.text.replace_phrase(cells.text()?, r) else { return false }
+    change_one(mut c, "UPDATE segments SET text = ? WHERE id = ?", [text(changed), int(id.raw)])?
+    true
+}
+
+/// Undoes or applies a correction. `false` when the text changed too much to do this.
+priv fn set_correction(mut c: Connection, id: CorrectionId, state: CorrectionState) -> bool needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        let found = read_corrections(query(mut c, "SELECT id, segment_id, heard, written, source, applied FROM corrections WHERE id = ?", [int(id.raw)])?)?
+        if found.is_empty() { fail Error.NotFound }
+        if found[0].state == state { return true }
+        let r = match state { .Applied => found[0].change.clone(), .Undone => found[0].change.reversed() }
+        if !respell_segment(mut c, found[0].segment, r)? { return false }
+        change_one(mut c, "UPDATE corrections SET applied = ? WHERE id = ?", [flag(state is .Applied), int(id.raw)])?
+        true
+    }?
+}
+
+/// The oldest correction first.
+priv fn load_corrections(mut c: Connection, meeting: EntryId) -> Vec<Correction> needs { std.sys.Fs } fails { Error } {
+    read_corrections(query(mut c, """
+        SELECT x.id, x.segment_id, x.heard, x.written, x.source, x.applied
+        FROM corrections x JOIN segments s ON s.id = x.segment_id WHERE s.meeting_id = ? ORDER BY x.id
+        """, [int(meeting.raw)])?)?
+}
+
+priv fn read_corrections(rows: [bsqlite.OutRow]) -> Vec<Correction> fails { Error } {
+    let out: Vec<Correction> = []
+    for row in rows {
+        let cells = cells_of(row)
+        out.push(Correction {
+            id: CorrectionId { raw: cells.int()? }, segment: SegmentId { raw: cells.int()? }
+            change: moustache.text.Respelling { heard: cells.text()?, written: cells.text()? }
+            source: cells.one_of(CorrectionSource.values())?, state: if cells.flag()? { .Applied } else { .Undone }
+        })
+    }
+    out
+}
+
+/// The transcript text of the last meetings outside the trash, one text for each meeting. The dictionary
+/// takes its suggestions from it.
+priv fn recent_transcripts(mut c: Connection, meetings: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for row in query(mut c, """
+        SELECT id FROM timeline WHERE kind = 'meeting' AND trashed_ms IS NULL ORDER BY at_ms DESC, id DESC LIMIT ?
+        """, [count(meetings)])? {
+        let cells = cells_of(row)
+        let segments = load_segments(mut c, EntryId { raw: cells.int()? })?
+        if segments.is_empty() { continue }
+        out.push(std.text.join([s.text.clone() for s in segments], " "))
+    }
+    out
+}

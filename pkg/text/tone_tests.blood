@@ -1,0 +1,77 @@
+namespace moustache.text
+
+priv fn target(executable: str, domain: str) -> moustache.Target {
+    moustache.Target {
+        window: 1
+        executable: executable.clone()
+        title: ""
+        domain: if domain.is_empty() { .None } else { .Some(domain.clone()) }
+    }
+}
+
+priv fn rule(id: str, kind: RuleKind, pattern: str) -> AppRule {
+    AppRule { id: id.clone(), kind, pattern: pattern.clone(), style: .Concise }
+}
+
+priv fn winner(rules: [AppRule], t: moustache.Target) -> str {
+    if resolve_rule(rules, t) is .Some(r) { r.id.clone() } else { "(none)" }
+}
+
+test "programs and web sites show the activity" {
+    assert classify(target("Slack.exe", "")) == .WorkChat
+    assert classify(target("OUTLOOK.EXE", "")) == .Email
+    assert classify(target("WINWORD.EXE", "")) == .Notes
+    assert classify(target("Code.exe", "")) == .Code
+    assert classify(target("chrome.exe", "mail.google.com")) == .Email
+    assert classify(target("msedge.exe", "www.notion.so")) == .Notes
+    assert classify(target("chrome.exe", "")) == .Other
+}
+
+test "a full path counts as its program" {
+    assert classify(target("C:\\Program Files\\Slack\\slack.exe", "")) == .WorkChat
+}
+
+test "a web site wins from a program and a program wins from a name" {
+    let t = target("chrome.exe", "mail.google.com")
+    let app = rule("app", .AppName, "Chrome")
+    let exe = rule("exe", .Executable, "CHROME.exe")
+    let site = rule("site", .Domain, "mail.google.com")
+    assert winner([app.clone(), exe.clone(), site], t) == "site"
+    assert winner([app.clone(), exe], t) == "exe"
+    assert winner([app], t) == "app"
+}
+
+test "the lowest priority number wins, then the first rule" {
+    let a = rule("a", .Executable, "code.exe")
+    let b = rule("b", .Executable, "code.exe")
+    assert winner([a.clone(), b.clone()], target("code.exe", "")) == "a"
+    assert winner([a, AppRule { priority: 5, ..b }], target("code.exe", "")) == "b"
+}
+
+test "a disabled or empty rule never wins" {
+    let off = AppRule { enabled: false, ..rule("off", .Executable, "code.exe") }
+    assert winner([off, rule("blank", .Executable, " ")], target("code.exe", "")) == "(none)"
+}
+
+test "the default styles fit the activity" {
+    let s = Styles {}
+    assert s.style_for(.Email) == .Formal
+    assert s.style_for(.WorkChat) == .Casual
+    assert s.style_for(.Other) == .Natural
+}
+
+test "a rule decides before the activity" {
+    let mail = target("outlook.exe", "")
+    let own = AppRule { instructions: "Use bullets.", ..rule("own", .Executable, "outlook.exe") }
+    let heard = AppRule { cleanup: .AsHeard, ..rule("heard", .Executable, "outlook.exe") }
+    assert rewrite_for(mail, [], Styles {}) == .Polish { style: .Formal, instructions: "" }
+    assert rewrite_for(mail, [own], Styles {}) == .Polish { style: .Concise, instructions: "Use bullets." }
+    assert rewrite_for(mail, [heard], Styles {}) == .AsHeard
+}
+
+test "tone names from version 2 give a style" {
+    assert Style.from_tone(" Professional ") == .Formal
+    assert Style.from_tone("friendly") == .Casual
+    assert Style.from_tone("terse") == .Concise
+    assert Style.from_tone("other") == .Natural
+}

@@ -1,0 +1,110 @@
+; The installer of Moustache 3 for one user. It needs no administrator rights and sends nothing.
+; It uses the pictures and the hooks of version 2, and does not change version 2 or its data.
+;
+; Put the files of the program in one folder, and give the full path of that folder:
+;   makensis -DPROGRAM=C:\path\to\files -DOUTPUT=C:\path\to\setup.exe moustache.nsi
+; The folder must have Moustache.exe, moustache-cli.exe and the libraries that native_archives in
+; pkg/speech/catalog.blood gives for Windows. The models are not in the installer. Moustache downloads them.
+; NSIS is the only language that makes this installer, so this file is not Blood.
+
+Unicode true
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "x64.nsh"
+
+!ifndef PROGRAM
+  !error "Give the folder with the files of the program: -DPROGRAM=path"
+!endif
+!ifndef OUTPUT
+  !define OUTPUT "Moustache_3.0.0_x64-setup.exe"
+!endif
+
+!define V2 "${__FILEDIR__}\..\..\..\apps\desktop\src-tauri"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Moustache 3"
+
+Name "Moustache 3"
+OutFile "${OUTPUT}"
+InstallDir "$LOCALAPPDATA\Programs\Moustache 3"
+
+; The hooks of version 2 read these. This installer never removes the data of the user.
+Var UpdateMode
+Var DeleteAppDataCheckboxState
+!include "${V2}\windows\hooks.nsh"
+
+!define MUI_ICON "${V2}\icons\icon.ico"
+!define MUI_UNICON "${V2}\icons\icon.ico"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_BITMAP "${V2}\windows\nsis-header.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${V2}\windows\nsis-sidebar.bmp"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Moustache.exe"
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "Moustache needs 64-bit Windows." /SD IDOK
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Section
+  SetShellVarContext current
+  !insertmacro NSIS_HOOK_PREINSTALL
+  SetOutPath "$INSTDIR"
+  File "${PROGRAM}\Moustache.exe"
+  File "${PROGRAM}\moustache-cli.exe"
+  File "${PROGRAM}\litert-lm.dll"
+  File "${PROGRAM}\dxcompiler.dll"
+  File "${PROGRAM}\dxil.dll"
+  File "${PROGRAM}\sherpa-onnx-c-api.dll"
+  File "${PROGRAM}\onnxruntime.dll"
+  File "${V2}\icons\tray.png"
+  File "${V2}\icons\icon.ico"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  CreateShortcut "$SMPROGRAMS\Moustache 3.lnk" "$INSTDIR\Moustache.exe" "" "$INSTDIR\icon.ico"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Moustache 3"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "3.0.0"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\icon.ico"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  !insertmacro NSIS_HOOK_POSTINSTALL
+SectionEnd
+
+Section "Uninstall"
+  SetShellVarContext current
+  StrCpy $UpdateMode 0
+  StrCpy $DeleteAppDataCheckboxState 0
+  !insertmacro NSIS_HOOK_PREUNINSTALL
+  ; Version 2 uses the same name for the start with Windows. Remove the value only when it starts this copy.
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Moustache"
+  StrLen $1 '"$INSTDIR\'
+  StrCpy $2 $0 $1
+  ${If} $2 == '"$INSTDIR\'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Moustache"
+  ${EndIf}
+  Delete "$INSTDIR\Moustache.exe"
+  Delete "$INSTDIR\moustache-cli.exe"
+  Delete "$INSTDIR\litert-lm.dll"
+  Delete "$INSTDIR\dxcompiler.dll"
+  Delete "$INSTDIR\dxil.dll"
+  Delete "$INSTDIR\sherpa-onnx-c-api.dll"
+  Delete "$INSTDIR\onnxruntime.dll"
+  Delete "$INSTDIR\tray.png"
+  Delete "$INSTDIR\icon.ico"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
+  Delete "$SMPROGRAMS\Moustache 3.lnk"
+  DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  !insertmacro NSIS_HOOK_POSTUNINSTALL
+SectionEnd

@@ -1,0 +1,198 @@
+/// What can happen, and what the app must do about it.
+namespace moustache.ui
+
+/// Input from the user, and answers from the app. The app sends the messages of the last group.
+pub enum Msg {
+    // The windows.
+    Go(Page)
+    CloseMain
+    OpenMain
+    Theme(ui.tokens.Theme)
+    Motion(ui.MotionPref)
+    Tick(Clock)
+    Screen(Screen)
+
+    // The bar.
+    BarStart
+    BarStop
+    BarCancel
+    /// Undo, Retry and "Restore audio": the bar brings back what it lost.
+    BarRecover
+    BarCopy
+    BarSettings
+    BarMeeting
+    BarDrag { dx: f32, dy: f32 }
+    BarDrop
+    BarDragCancelled
+    KeepRecording
+
+    // The timeline.
+    Search(str)
+    SearchPause(u64)
+    Shelf(moustache.store.Shelf)
+    Scroll(Travel)
+    Open(moustache.store.EntryId)
+    CloseDetail
+    Reload
+    Trash(moustache.store.EntryId)
+    Untrash(moustache.store.EntryId)
+    DeleteForever(moustache.store.EntryId)
+    Copy(str)
+    PasteAgain(moustache.store.EntryId)
+    /// Makes the words as heard the final words.
+    UseHeard
+    UndoNote
+    CloseNote
+    NoteTimeout(u64)
+    ToggleBanner
+    CloseBanner
+    AcceptBanner
+
+    // One meeting.
+    StartMeeting(moustache.store.MeetingMode)
+    StopMeeting
+    ImportRecording
+    Part(MeetingPart)
+    EditTitle(str)
+    EditLine { at: u64, text: str }
+    /// Enter in a line: the next line gets the focus, or the draft becomes a line.
+    NextLine { at: u64 }
+    EditDraft(str)
+    NotesPause(u64)
+    WriteNotes
+    ShowSource(moustache.store.SegmentId)
+    JumpToNewest
+    ScrollDetail(Travel)
+    NameSpeaker(moustache.store.SpeakerId)
+    EditSpeaker(str)
+    RememberVoice(moustache.store.Remember)
+    SaveSpeaker
+    CancelSpeaker
+    SetCorrection { id: moustache.store.CorrectionId, state: moustache.store.CorrectionState }
+
+    // The words page.
+    WordsPart(WordsPart)
+    EditTerm(str)
+    EditMisheard(str)
+    AddTerm
+    PinTerm(u64)
+    DeleteTerm(u64)
+    EditTrigger(str)
+    EditExpansion(str)
+    AddSnippet
+    DeleteSnippet(u64)
+    EditPattern(str)
+    AddRule(moustache.text.RuleKind)
+    ChangeRule(moustache.text.AppRule)
+    DeleteRule(u64)
+
+    // The settings page and setup.
+    Settings(moustache.store.Settings)
+    OpenSection(moustache.ui.Section)
+    ShowMore
+    DeleteVoice(moustache.store.VoiceId)
+    EnrollVoice
+    Do(HelpAction)
+    PrepareReport { dumps: bool }
+    SendReport
+    CloseReport
+    Download
+    SetupNext
+    SetupBack
+    EditTrial(str)
+
+    // Answers from the app.
+    BarIs(moustache.Bar)
+    CallEnds(Option<u64>)
+    TimelineLoaded { turn: u64, entries: Vec<moustache.store.Entry> }
+    /// Another part of Moustache added or changed an entry.
+    TimelineChanged
+    TimelineFailed { turn: u64, error: moustache.store.Error }
+    EntryLoaded(moustache.store.Entry)
+    MeetingLoaded { id: moustache.store.EntryId, record: moustache.store.Meeting }
+    EntryFailed { id: moustache.store.EntryId, error: moustache.store.Error }
+    /// A new segment of the meeting that records now.
+    SegmentAdded { id: moustache.store.EntryId, segment: moustache.store.Segment }
+    MeetingStarted(moustache.store.EntryId)
+    MeetingStopped
+    NotesWritten { id: moustache.store.EntryId, notes: Vec<moustache.store.AiNote> }
+    NotesFailed(moustache.store.EntryId)
+    WordsLoaded { terms: Vec<moustache.text.Term>, snippets: Vec<moustache.text.Snippet>, rules: Vec<moustache.text.AppRule> }
+    WordsFailed(moustache.store.Error)
+    SaveFailed(moustache.store.Error)
+    Microphones(Vec<str>)
+    Voices(Vec<moustache.store.Voice>)
+    DownloadIs(moustache.ui.Download)
+    MicrophoneLevel(f32)
+    KeyPressed
+    FirstWords(str)
+    ReportReady(str)
+    ReportSent(str)
+    ReportFailed
+    Banner(moustache.ui.Banner)
+    Said(str)
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum HelpAction { CopyDiagnostics, OpenDataFolder }
+
+/// Work for the app. `Wait` and `Focus` belong to the window: `State.apply` gives them to `ui.Cmds`.
+@derive(Eq)
+pub enum Request {
+    Focus(ui.Id)
+    Wait { ms: u64, then: Request.Later }
+
+    BarStart
+    BarStop
+    BarCancel
+    BarRecover
+    BarCopy
+    KeepRecording
+
+    LoadTimeline { turn: u64, query: moustache.store.TimelineQuery }
+    LoadEntry(moustache.store.EntryId)
+    Trash(moustache.store.EntryId)
+    Untrash(moustache.store.EntryId)
+    DeleteForever(moustache.store.EntryId)
+    Copy(str)
+    PasteAgain(moustache.store.EntryId)
+    SetWords { id: moustache.store.EntryId, text: str }
+
+    StartMeeting(moustache.store.MeetingMode)
+    StopMeeting
+    ImportRecording
+    SetTitle { id: moustache.store.EntryId, title: str }
+    SetUserNotes { id: moustache.store.EntryId, notes: str }
+    WriteNotes(moustache.store.EntryId)
+    UndoAiNotes(moustache.store.EntryId)
+    NameSpeaker { meeting: moustache.store.EntryId, speaker: moustache.store.SpeakerId, name: str, remember: moustache.store.Remember }
+    SetCorrection { id: moustache.store.CorrectionId, state: moustache.store.CorrectionState }
+
+    LoadWords
+    SaveTerm(moustache.text.Term)
+    DeleteTerm(i64)
+    SaveSnippet(moustache.text.Snippet)
+    DeleteSnippet(i64)
+    SaveRule(moustache.text.AppRule)
+    DeleteRule(str)
+
+    SaveSettings(moustache.store.Settings)
+    LoadMicrophones
+    LoadVoices
+    DeleteVoice(moustache.store.VoiceId)
+    EnrollVoice
+    Help(HelpAction)
+    PrepareReport { dumps: bool }
+    SendReport { dumps: bool }
+    DismissCrash
+    RecoverSavedAudio
+    InstallUpdate
+    Download
+    /// Setup shows the level of this microphone. `StopMicrophoneTest` ends it.
+    TestMicrophone
+    StopMicrophoneTest
+}
+
+/// What a wait ends with.
+@derive(Copy, Eq)
+pub enum Request.Later { Search(u64), SaveNotes(u64), CloseNote(u64) }

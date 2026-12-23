@@ -1,0 +1,93 @@
+/// Sound that has no words yet: after a crash, and after a recognition that failed.
+namespace moustache.app
+
+test "speech that failed without a model gets its words when a model is there" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(Models {})?
+        Computer.will_hear(["words of before"])
+        Computer.change(.Break(.Gemma))
+        Computer.change(.Break(.Parakeet))
+        r.dictate(1_000)
+        r.wait(12_000)
+        Computer.change(.Repair)
+        r.send(.ModelsAre(EVERY_MODEL))
+        r.press(.AcceptBanner)
+        assert dictations()?[0].heard == "words of before"
+        assert moustache.platform.find_lost_recording("/m/recovery", []) == .None
+    }
+}
+
+test "the recovery of old sound does not offer the dictation that runs now" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["words before the crash", "words of now"])
+        let first = open_rig(EVERY_MODEL)?
+        first.key(.Down)
+        Computer.speak(voice(2_000))
+        first.wait(1_000)
+        let r = open_rig(EVERY_MODEL)?
+        r.key(.Down)
+        Computer.speak(voice(2_000))
+        r.wait(1_000)
+        r.press(.AcceptBanner)
+        assert r.state.banners.is_empty()
+        r.key(.Up)
+        assert Computer.pasted() == ["words of now."]
+        assert dictations()?.len() == 2
+    }
+}
+
+test "the recovery of old sound does not offer a dictation that waits for its words" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let first = open_rig(EVERY_MODEL)?
+        first.key(.Down)
+        Computer.speak(voice(2_000))
+        first.wait(1_000)
+        let r = open_rig(EVERY_MODEL)?
+        r.slow = true
+        r.dictate(1_000)
+        r.send(.Recovered(RecoveredWords {
+            recording: moustache.platform.LostRecording { path: "/m/recovery/gone.pcm", note: moustache.platform.RecordingNote {}, samples: 16_000 },
+            engine: .Gemma, heard: moustache.Heard { text: "" }, text: "", took_ms: 1,
+        }))
+        r.press(.CloseBanner)
+        let old = moustache.platform.find_lost_recording("/m/recovery", [])
+        assert old is .Some(_)
+        let news = r.recorder.work(.FindLost)
+        assert news.len() == 1
+        assert news[0] is .LostRecording(lost) && old is .Some(newest) && lost.path != newest.path
+    }
+}
+
+test "the spare engine writes the saved sound when the first engine fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["words before the crash"])
+        let first = open_rig(EVERY_MODEL)?
+        first.key(.Down)
+        Computer.speak(voice(2_000))
+        first.wait(1_000)
+        Computer.change(.Break(.Gemma))
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.AcceptBanner)
+        assert dictations()?[0].heard == "words before the crash"
+        assert dictations()?[0].engine == .Some(.Parakeet)
+    }
+}
+
+test "saved sound stays lost until the store has its words" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["words before the crash"])
+        let first = open_rig(EVERY_MODEL)?
+        first.key(.Down)
+        Computer.speak(voice(2_000))
+        first.wait(1_000)
+        let r = open_rig(EVERY_MODEL)?
+        let .Some(recording) = r.app.lost.clone() else { assert false; return }
+        let words = RecoveredWords { recording: recording.clone(), engine: .Gemma, heard: moustache.Heard { text: "a" }, text: "a", took_ms: 1 }
+        let works = r.app.take(time_now(), .Recovered(words))
+        assert works.len() == 1
+        assert works[0] is .Data(.AddRecovered { .. })
+        let refused = r.app.take(time_now(), .RecoveryFailed(recording))
+        assert !refused.view_of().any { w => w is .Sound(_) }
+        assert moustache.platform.find_lost_recording("/m/recovery", []) is .Some(_)
+    }
+}

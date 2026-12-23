@@ -1,0 +1,123 @@
+/// Complete meetings, from the offer to the notes.
+namespace moustache.app
+
+/// Each side says one sentence, with a pause after it.
+fn talk(mut r: Rig) needs { World } {
+    Computer.speak(voice(2_000))
+    Computer.speak(quiet(3_500))
+    Computer.others_speak(quiet(3_000))
+    Computer.others_speak(voice(2_000))
+    Computer.others_speak(quiet(1_000))
+    r.wait(1_000)
+}
+
+fn meetings() -> Vec<moustache.store.EntryId> needs { moustache.store.Store } fails { moustache.store.Error } {
+    [entry.id for entry in moustache.store.Store.timeline(moustache.store.TimelineQuery {})? if entry.content is .Meeting(_)]
+}
+
+test "a meeting gets a transcript, speakers and notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["Shall we order the new motor this week?", "Yes, we order the new motor on Friday."])
+        Computer.change(.Call(.Some("Microsoft Teams")))
+        let r = open_rig(EVERY_MODEL)?
+        r.wait(100)
+        assert r.state.banners == [.CallOffer { app: "Microsoft Teams" }]
+        r.press(.AcceptBanner)
+        assert r.state.recording is .Some(_)
+        talk(mut r)
+        assert r.state.bar is .Meeting { silent: false, .. }
+        r.press(.StopMeeting)
+        assert r.state.recording == .None
+        assert r.state.bar == .Resting
+        let id = meetings()?[0]
+        let saved = moustache.store.Store.meeting(id)?
+        assert saved.summary.title == "Microsoft Teams call"
+        assert saved.summary.stage == .Ready
+        assert [s.text.clone() for s in saved.segments] == ["Shall we order the new motor this week?", "Yes, we order the new motor on Friday."]
+        assert [s.label.clone() for s in saved.speakers] == ["You", "Speaker 1"]
+        assert saved.ai_notes.len() == 2
+        assert saved.ai_notes[1].sources == [saved.segments[1].id]
+        // The sound of the call is gone when the transcript is ready.
+        assert moustache.platform.find_lost_recording("/m/recovery/meeting", []) == .None
+        assert r.state.detail is .Meeting(open) && open.record.summary.stage is .Ready
+    }
+}
+
+test "a dictation during a meeting goes to the window, and the meeting continues" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["a quick answer"])
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.StartMeeting(.OnlineCall))
+        r.dictate(1_000)
+        assert Computer.pasted() == ["a quick answer."]
+        r.wait(3_000)
+        assert r.state.bar is .Meeting { .. }
+        assert r.state.recording is .Some(_)
+    }
+}
+
+test "the recording stops when the call ends, after a notice" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.change(.Call(.Some("Zoom")))
+        Computer.change(.Signs(moustache.platform.CallSigns { sound: .Some(.UsesMicrophone), window: .Some(.Open) }))
+        let r = open_rig(EVERY_MODEL)?
+        r.wait(100)
+        r.press(.AcceptBanner)
+        r.wait(5_000)
+        assert r.state.call_end == .None
+        Computer.change(.Signs(moustache.platform.CallSigns { sound: .Some(.None), window: .Some(.Closed) }))
+        let waited: u64 = 0
+        while r.state.call_end is .None && waited < 60_000 { r.wait(500); waited += 500 }
+        assert r.state.call_end is .Some(_)
+        r.wait(16_000)
+        assert r.state.recording == .None
+        assert moustache.store.Store.meeting(meetings()?[0])?.summary.stage == .Ready
+    }
+}
+
+test "the user can keep the recording after the notice" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.StartMeeting(.OnlineCall))
+        talk(mut r)
+        let waited: u64 = 0
+        while r.state.call_end is .None && waited < 120_000 { r.wait(500); waited += 500 }
+        assert r.state.call_end is .Some(_)
+        r.press(.KeepRecording)
+        r.wait(20_000)
+        assert r.state.recording is .Some(_)
+    }
+}
+
+test "a meeting without sound shows a warning" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.StartMeeting(.OnlineCall))
+        r.wait(25_000)
+        assert r.state.bar is .Meeting { silent: true, .. }
+    }
+}
+
+test "a meeting needs a model" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(Models {})?
+        r.press(.StartMeeting(.OnlineCall))
+        assert r.said.contains("Download the models first.")
+        assert r.state.recording == .None
+        assert meetings()?.is_empty()
+    }
+}
+
+test "a crash during a meeting keeps its words" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["Shall we order the new motor this week?", "Yes, we order the new motor on Friday."])
+        let first = open_rig(EVERY_MODEL)?
+        first.press(.StartMeeting(.OnlineCall))
+        talk(mut first)
+        let _ = open_rig(EVERY_MODEL)?
+        let saved = moustache.store.Store.meeting(meetings()?[0])?
+        assert saved.summary.stage == .Ready
+        assert saved.segments.len() == 2
+        assert moustache.platform.find_lost_recording("/m/recovery/meeting", []) == .None
+    }
+}

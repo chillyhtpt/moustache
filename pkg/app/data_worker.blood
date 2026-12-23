@@ -1,0 +1,130 @@
+/// The store, from one task, so changes stay in the order of the user.
+namespace moustache.app
+
+pub enum DataJob {
+    /// Settings and words for the app itself.
+    LoadBasics
+    /// Stores the words before AI and paste can fail.
+    AddDictation { id: u64, dictation: moustache.store.NewDictation }
+    FinishDictation { id: u64, text: str, polish: moustache.Polish, delivery: moustache.Delivery, polish_ms: u64, paste_ms: u64 }
+    /// A dictation that nobody pastes: the recording of a crash.
+    AddRecovered { recording: moustache.platform.LostRecording, dictation: moustache.store.NewDictation }
+    LearnVoice { name: str, print: Vec<f32>, length_ms: u64 }
+    Unlearn { term: i64 }
+    /// Something that the windows ask from the store.
+    Ask(moustache.ui.Request)
+}
+
+/// The entries of the dictations that still run.
+pub struct Clerk { priv entries: Vec<OpenEntry> = [] }
+
+@derive(Copy)
+priv struct OpenEntry { id: u64, entry: moustache.store.EntryId }
+
+priv bundle Files = { moustache.store.Store, std.sys.Clock }
+
+pub fn Clerk.work(mut c: Clerk, move job: DataJob) -> Vec<News> needs { Files } {
+    let out: Vec<News> = []
+    if (try c.change(move job, mut out)).err() is .Some(error) { out.push(.Tell(.SaveFailed(error))) }
+    out
+}
+
+priv fn Clerk.change(mut c: Clerk, move job: DataJob, mut out: Vec<News>) needs { Files } fails { moustache.store.Error } {
+    let now = std.sys.Clock.wall()
+    match move job {
+        .LoadBasics => {
+            out.push(.SettingsAre(moustache.store.Store.settings()?))
+            load_words(mut out)?
+        },
+        .AddDictation { id, dictation } => c.entries.push(OpenEntry { id, entry: moustache.store.Store.add_dictation(dictation, now)? }),
+        .FinishDictation { id, text, polish, delivery, polish_ms, paste_ms } => {
+            // The words are not in the store when it refused them before.
+            let .Some(at) = c.entries.find_index({ e => e.id == id }) else { return }
+            let entry = c.entries[at].entry
+            let _ = c.entries.try_remove(at)
+            moustache.store.Store.finish_polish(entry, text, polish, polish_ms)?
+            moustache.store.Store.finish_delivery(entry, delivery, paste_ms)?
+            out.push(.Tell(.TimelineChanged))
+        },
+        .AddRecovered { recording, dictation } => match (try add_recovered(dictation, now)) {
+            .Ok(_) => { out.push(.RecoveredSaved(recording)); out.push(.Tell(.TimelineChanged)) },
+            .Err(error) => { out.push(.Tell(.SaveFailed(error))); out.push(.RecoveryFailed(recording)) },
+        },
+        .LearnVoice { name, print, length_ms } => {
+            let _ = moustache.store.Store.enroll_voice(name, .Me, print, length_ms, now)?
+            out.push(.Tell(.Voices(moustache.store.Store.voices()?)))
+            out.push(.Tell(.Said("Moustache knows your voice now.")))
+        },
+        .Unlearn(term) => {
+            moustache.store.Store.unlearn_term(term)?
+            load_words(mut out)?
+        },
+        .Ask(request) => answer(move request, now, mut out)?,
+    }
+}
+
+priv fn add_recovered(dictation: moustache.store.NewDictation, now: std.time.Timestamp) needs { moustache.store.Store } fails { moustache.store.Error } {
+    let entry = moustache.store.Store.add_dictation(dictation, now)?
+    moustache.store.Store.finish_polish(entry, dictation.written, .Skipped(.TurnedOff), 0)?
+}
+
+priv fn load_words(mut out: Vec<News>) needs { moustache.store.Store } fails { moustache.store.Error } {
+    let terms = moustache.store.Store.terms()?
+    let snippets = moustache.store.Store.snippets()?
+    let rules = moustache.store.Store.rules()?
+    out.push(.Tell(.WordsLoaded { terms: terms.clone(), snippets: snippets.clone(), rules: rules.clone() }))
+    out.push(.VocabularyIs(Vocabulary { terms, snippets, rules }))
+}
+
+/// Loads one entry for the right side of the timeline.
+pub fn load_entry(id: moustache.store.EntryId) -> News needs { moustache.store.Store } {
+    match move (try show_entry(id)) { .Ok(msg) => .Tell(msg), .Err(error) => .Tell(.EntryFailed { id, error }) }
+}
+
+priv fn show_entry(id: moustache.store.EntryId) -> moustache.ui.Msg needs { moustache.store.Store } fails { moustache.store.Error } {
+    let entry = moustache.store.Store.entry(id)?
+    if entry.content is .Meeting(_) { .MeetingLoaded { id, record: moustache.store.Store.meeting(id)? } } else { .EntryLoaded(entry) }
+}
+
+/// `App.take` does the requests that are not here.
+priv fn answer(move request: moustache.ui.Request, now: std.time.Timestamp, mut out: Vec<News>) needs { Files } fails { moustache.store.Error } {
+    match move request {
+        .LoadTimeline { turn, query } => out.push(.Tell(match move (try moustache.store.Store.timeline(query)) {
+            .Ok(entries) => .TimelineLoaded { turn, entries },
+            .Err(error) => .TimelineFailed { turn, error },
+        })),
+        .LoadEntry(id) => out.push(load_entry(id)),
+        .Trash(id) => moustache.store.Store.move_to_trash(id, now)?,
+        .Untrash(id) => moustache.store.Store.restore(id)?,
+        .DeleteForever(id) => moustache.store.Store.delete_forever(id)?,
+        .SetWords { id, text } => moustache.store.Store.set_written(id, text)?,
+        .PasteAgain(id) => {
+            if moustache.store.Store.entry(id)?.content is .Dictation(d) { out.push(.PasteAgain(d.written.clone())) }
+        },
+        .SetTitle { id, title } => {
+            moustache.store.Store.rename_meeting(id, title)?
+            out.push(.Tell(.TimelineChanged))
+        },
+        .SetUserNotes { id, notes } => moustache.store.Store.set_user_notes(id, notes)?,
+        .UndoAiNotes(id) => { let _ = moustache.store.Store.undo_ai_notes(id)? },
+        .NameSpeaker { meeting, speaker, name, remember } => {
+            let _ = moustache.store.Store.name_speaker(speaker, name, remember, now)?
+            out.push(load_entry(meeting))
+            out.push(.Tell(.Voices(moustache.store.Store.voices()?)))
+        },
+        .SetCorrection { id, state } => {
+            if !moustache.store.Store.set_correction(id, state)? { out.push(.Tell(.Said("The text changed after this correction. Moustache kept it."))) }
+        },
+        .LoadWords => if (try load_words(mut out)).err() is .Some(error) { out.push(.Tell(.WordsFailed(error))) },
+        .SaveTerm(term) => { let _ = moustache.store.Store.save_term(term)?; load_words(mut out)? },
+        .DeleteTerm(id) => { moustache.store.Store.delete_term(id)?; load_words(mut out)? },
+        .SaveSnippet(snippet) => { let _ = moustache.store.Store.save_snippet(snippet)?; load_words(mut out)? },
+        .DeleteSnippet(id) => { moustache.store.Store.delete_snippet(id)?; load_words(mut out)? },
+        .SaveRule(rule) => { moustache.store.Store.save_rule(rule)?; load_words(mut out)? },
+        .DeleteRule(id) => { moustache.store.Store.delete_rule(id)?; load_words(mut out)? },
+        .SaveSettings(settings) => moustache.store.Store.save_settings(settings)?,
+        .LoadVoices => out.push(.Tell(.Voices(moustache.store.Store.voices()?))),
+        .DeleteVoice(id) => moustache.store.Store.delete_voice(id)?,
+        _ => (),
+    }
+}

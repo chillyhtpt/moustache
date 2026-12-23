@@ -1,0 +1,104 @@
+/// The transcript of a session with an agent.
+namespace moustache.cli
+
+priv const SESSION: str = """
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+    {"jsonrpc":"2.0","method":"notifications/initialized"}
+
+    {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+    {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect_audio","arguments":{"path":"/call.wav"}}}
+    {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"transcribe_file","arguments":{"path":"/call.wav","title":"Review","summarize":true}}}
+    {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_meetings","arguments":{"limit":5}}}
+    {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search_transcripts","arguments":{"query":"merge"}}}
+    {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_meeting","arguments":{"id":1}}}
+    {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"get_status"}}
+    {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_meeting","arguments":{"id":999}}}
+    {"jsonrpc":"2.0","id":10,"method":"nope"}
+    {"jsonrpc":"2.0","id":"eleven","method":"ping"}
+    not json
+    """
+
+@derive(std.Json)
+priv struct Reply { id: Option<std.json.Value> = .None, result: Option<std.json.Value> = .None, error: Option<ReplyError> = .None }
+
+@derive(std.Json)
+priv struct ReplyError { code: i64, message: str }
+
+priv fn result_text(r: Reply) -> str { if r.result is .Some(v) { std.json.encode(v) } else { "" } }
+
+test "an agent reads a recording, saves it and finds it again" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Engines.Ready, Recognizer.Scripted(heard(), .None), Polisher.LastLine
+        Speakers.Scripted(two_turns()), Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+    } {
+        write_two_voices("/call.wav")?
+        std.sys.Stdio.Capture.feed_text(SESSION)
+        serve(test_home())?
+        // Each line of the output is JSON. The notification and the empty line get no reply.
+        let replies = [std.json.decode<Reply>(line)? for line in std.sys.Stdio.Capture.stdout_text()?.lines()]
+        assert replies.len() == 12
+        assert result_text(replies[0]).contains("\"protocolVersion\":\"2025-06-18\"")
+        assert result_text(replies[0]).contains("\"serverInfo\":{\"name\":\"moustache\"")
+        assert result_text(replies[2]).contains("\"sampleRate\":16000")
+        assert result_text(replies[3]).contains("Saved in Moustache as meeting 1.")
+        assert result_text(replies[3]).contains("\"meetingId\":1")
+        assert result_text(replies[4]).contains("\"structuredContent\":{\"meetings\":[{\"id\":1")
+        assert result_text(replies[5]).contains("\"title\":\"Review\"")
+        assert result_text(replies[6]).contains("Agreed, we order it.")
+        assert result_text(replies[7]).contains("\"isError\":false")
+        assert result_text(replies[8]).contains("\"isError\":true")
+        assert result_text(replies[8]).contains("Meeting 999 not found.")
+        assert replies[9].error is .Some(e) && e.code == -32601
+        assert result_text(replies[10]) == "{}"
+        assert replies[11].error is .Some(e) && e.code == -32700
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+/// One answer from a computer that has no models and no data.
+priv fn ask(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    provide {
+        Engines.Ready, Recognizer.Scripted(["x"], .None), Polisher.LastLine, Speakers.Scripted([]), Models.Fixed([]), Progress.Lines(.Quiet)
+    } { answer_line(std.bytes.of_str(line), test_home()) ?? "" }
+}
+
+test "the server has the six tools of version 2" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let reply = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        assert std.json.decode<Reply>(reply)?.error is .None
+        assert std.text.count(reply, "\"inputSchema\"") == 6
+        for tool in ["inspect_audio", "transcribe_file", "search_transcripts", "list_meetings", "get_meeting", "get_status"] {
+            assert reply.contains("\"name\":\"$tool\"")
+        }
+    }
+}
+
+test "a transcription without models is an answer of the tool" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        write_two_voices("/call.wav")?
+        let reply = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"transcribe_file\",\"arguments\":{\"path\":\"/call.wav\",\"mode\":\"memo\"}}}")
+        assert reply.contains("\"isError\":true")
+        assert reply.contains("is not installed")
+    }
+}
+
+priv fn call(params: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":$params}")
+}
+
+test "wrong calls get a reason" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        assert call("{}").contains("Invalid params: name is required")
+        assert call("{\"name\":\"inspect_audio\"}").contains("path is required")
+        assert call("{\"name\":\"get_meeting\",\"arguments\":{}}").contains("id is required")
+        assert call("{\"name\":\"nope\"}").contains("unknown tool: nope")
+        assert call("{\"name\":\"transcribe_file\",\"arguments\":{\"path\":\"/a.wav\",\"mode\":\"loud\"}}").contains("do not agree with the input schema")
+        assert ask("{\"jsonrpc\":\"2.0\",\"id\":1}").contains("-32600")
+    }
+}
+
+test "an unknown protocol version gets the newest version" {
+    assert chosen_version(.Some("1999-01-01")) == "2025-11-25"
+    assert chosen_version(.None) == "2025-11-25"
+    assert chosen_version(.Some("2024-11-05")) == "2024-11-05"
+}

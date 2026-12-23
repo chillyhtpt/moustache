@@ -1,0 +1,28 @@
+/// `moustache.platform`: the keyboard, the sound, the clipboard, the notification area and the network of
+/// Windows, written in Blood without C files. `memcpy` copies between the memory of Windows and Blood values.
+/// The rules are pure functions and run in tests on each operating system.
+Package {
+    name: "moustache.platform"
+    version: "3.0.0"
+    entry: "moustache.platform.probe.main"
+    caps: [.Fs, .Clock, .Stdio, .Env]
+    deps: [Dep { name: "moustache" }]
+    ffi: Ffi {
+        symbols: [
+            "memcpy", "@indirect", "moustache_platform_*",
+            "Global*", "lstrlenW", "Get*", "Set*", "CloseHandle", "WaitForSingleObject", "CreateThread", "Open*",
+            "QueryFullProcessImageNameW", "CreateToolhelp32Snapshot", "Process32*", "CreateMutexW", "AllowSetForegroundWindow",
+            "BringWindowToTop", "Is*", "AttachThreadInput", "FindWindow*", "SendInput", "CloseClipboard", "EmptyClipboard",
+            "UnhookWindowsHookEx", "CallNextHookEx", "Register*", "CreateWindowExW", "Destroy*", "DefWindowProcW",
+            "DispatchMessageW", "Post*", "CreateIconFromResourceEx", "LoadIconW", "CreatePopupMenu", "AppendMenuW",
+            "TrackPopupMenu", "Co*", "PropVariantClear", "Shell_NotifyIconW", "SHGetKnownFolderPath", "WTS*", "Cred*", "Reg*",
+            "WinHttp*", "BCrypt*",
+        ]
+        windows: Link { libs: ["user32", "kernel32", "ole32", "advapi32", "winhttp", "bcrypt", "shell32", "wtsapi32"] }
+    }
+    batches: [
+        Batch { name: "platform", include: ["pkg/platform/*.blood", "pkg/platform/win/*.blood"], exclude: ["pkg/platform/*_tests.blood"] }
+        Batch { name: "probe", include: ["pkg/platform/probe/*.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/platform/*_tests.blood"] }
+    ]
+}

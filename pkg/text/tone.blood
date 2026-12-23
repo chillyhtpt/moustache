@@ -1,0 +1,195 @@
+/// How the language model should write in each application.
+namespace moustache.text
+
+/// The tone of polished text.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Style { Natural, Formal, Casual, Concise }
+
+/// The style for a free tone name from version 2, such as "friendly". An unknown name is natural.
+pub fn Style.from_tone(tone: str) -> Style {
+    match tone.trim().lower() {
+        "formal" | "professional" => .Formal
+        "casual" | "friendly" => .Casual
+        "concise" | "short" | "terse" => .Concise
+        _ => .Natural
+    }
+}
+
+/// What the user does in an application.
+@derive(Copy, Eq, Show)
+pub enum Activity { WorkChat, Email, Notes, Code, Other }
+
+/// The style for each activity.
+@derive(Copy, Eq)
+pub struct Styles {
+    pub work_chat: Style = .Casual
+    pub email: Style = .Formal
+    pub notes: Style = .Natural
+    pub code: Style = .Natural
+    pub other: Style = .Natural
+}
+
+pub fn Styles.style_for(s: Styles, activity: Activity) -> Style {
+    match activity {
+        .WorkChat => s.work_chat
+        .Email => s.email
+        .Notes => s.notes
+        .Code => s.code
+        .Other => s.other
+    }
+}
+
+/// What a rule looks at. The first kind wins from the second, and the second from the third.
+@derive(Copy, Eq, Ord, Show, std.Variants)
+pub enum RuleKind {
+    /// The web site in the browser.
+    Domain
+    /// The file name of the program, with ".exe".
+    Executable
+    /// The file name of the program, without ".exe".
+    AppName
+}
+
+/// Whether the language model may change the words.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Cleanup { Polish, AsHeard }
+
+/// What happens after the paste.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum AfterPaste { Nothing, PressEnter }
+
+/// The user's own choice for one application or web site.
+@derive(Eq)
+pub struct AppRule {
+    pub id: str
+    pub kind: RuleKind
+    pub pattern: str
+    pub style: Style = .Natural
+    pub cleanup: Cleanup = .Polish
+    pub instructions: str = ""
+    /// Hint words that the recognizer gets in this application.
+    pub vocabulary: Vec<str> = []
+    pub after_paste: AfterPaste = .Nothing
+    pub enabled: bool = true
+    /// Between rules of one kind, the lowest number wins.
+    pub priority: i64 = 100
+}
+
+/// The enabled rule that wins for `target`.
+pub fn resolve_rule(rules: [AppRule], target: moustache.Target) -> Option<AppRule> {
+    let best: Option<u64> = .None
+    for i in 0..rules.len() {
+        if !rules[i].enabled || !rule_matches(rules[i], target) { continue }
+        if best is .Some(b) && !(rule_order(rules[i], rules[b]) is .Less) { continue }
+        best = .Some(i)
+    }
+    .Some(rules[best?].clone())
+}
+
+/// What the language model does with a dictation.
+@derive(Eq)
+pub enum Rewrite { AsHeard, Polish { style: Style, instructions: str } }
+
+/// A rule wins. Without a rule, the activity in `target` gives the style.
+pub fn rewrite_for(target: moustache.Target, rules: [AppRule], styles: Styles) -> Rewrite {
+    let .Some(rule) = resolve_rule(rules, target) else {
+        return .Polish { style: styles.style_for(classify(target)), instructions: "" }
+    }
+    match rule.cleanup {
+        .AsHeard => .AsHeard
+        .Polish => .Polish { style: rule.style, instructions: rule.instructions.clone() }
+    }
+}
+
+/// What the user does in `target`. The web site wins from the browser.
+pub fn classify(target: moustache.Target) -> Activity {
+    if target.domain is .Some(domain) {
+        let site = domain.trim().lower()
+        let name: view str = if site.starts_with("www.") { site[4..site.len()] } else { site }
+        if activity_in(DOMAINS, name) is .Some(a) { return a }
+    }
+    activity_in(PROGRAMS, file_name(target.executable).lower()) ?? .Other
+}
+
+priv fn rule_matches(rule: AppRule, target: moustache.Target) -> bool {
+    let pattern = rule.pattern.trim()
+    if pattern.is_empty() { return false }
+    match rule.kind {
+        .Domain => if target.domain is .Some(domain) { domain.trim().eq_fold(pattern) } else { false }
+        .Executable => file_name(target.executable).eq_fold(pattern)
+        .AppName => app_name(target.executable).eq_fold(pattern)
+    }
+}
+
+priv fn rule_order(a: AppRule, b: AppRule) -> Ordering { a.kind.cmp(b.kind).then(a.priority.cmp(b.priority)) }
+
+/// The last part of a Windows path.
+priv fn file_name(path: str) -> str {
+    let from = path.rskip_bytes(path.len()) { b => b != '\\' && b != '/' }
+    path[from..path.len()].trim()
+}
+
+priv fn app_name(path: str) -> str {
+    let name = file_name(path)
+    if name.lower().ends_with(".exe") { name[0..name.len() - 4].clone() } else { name }
+}
+
+priv fn activity_in(places: [Place], name: str) -> Option<Activity> {
+    for p in places {
+        if p.name == name { return .Some(p.activity) }
+    }
+    .None
+}
+
+priv struct Place { name: str, activity: Activity }
+
+priv const DOMAINS: [Place; 15] = [
+    Place { name: "app.slack.com", activity: .WorkChat },
+    Place { name: "teams.microsoft.com", activity: .WorkChat },
+    Place { name: "teams.live.com", activity: .WorkChat },
+    Place { name: "discord.com", activity: .WorkChat },
+    Place { name: "web.whatsapp.com", activity: .WorkChat },
+    Place { name: "web.telegram.org", activity: .WorkChat },
+    Place { name: "mail.google.com", activity: .Email },
+    Place { name: "outlook.live.com", activity: .Email },
+    Place { name: "outlook.office.com", activity: .Email },
+    Place { name: "outlook.office365.com", activity: .Email },
+    Place { name: "mail.proton.me", activity: .Email },
+    Place { name: "docs.google.com", activity: .Notes },
+    Place { name: "notion.so", activity: .Notes },
+    Place { name: "github.com", activity: .Code },
+    Place { name: "gitlab.com", activity: .Code },
+]
+
+priv const PROGRAMS: [Place; 30] = [
+    Place { name: "slack.exe", activity: .WorkChat },
+    Place { name: "teams.exe", activity: .WorkChat },
+    Place { name: "ms-teams.exe", activity: .WorkChat },
+    Place { name: "discord.exe", activity: .WorkChat },
+    Place { name: "whatsapp.exe", activity: .WorkChat },
+    Place { name: "telegram.exe", activity: .WorkChat },
+    Place { name: "signal.exe", activity: .WorkChat },
+    Place { name: "outlook.exe", activity: .Email },
+    Place { name: "olk.exe", activity: .Email },
+    Place { name: "hxoutlook.exe", activity: .Email },
+    Place { name: "thunderbird.exe", activity: .Email },
+    Place { name: "winword.exe", activity: .Notes },
+    Place { name: "notion.exe", activity: .Notes },
+    Place { name: "obsidian.exe", activity: .Notes },
+    Place { name: "onenote.exe", activity: .Notes },
+    Place { name: "evernote.exe", activity: .Notes },
+    Place { name: "notepad.exe", activity: .Notes },
+    Place { name: "code.exe", activity: .Code },
+    Place { name: "cursor.exe", activity: .Code },
+    Place { name: "windsurf.exe", activity: .Code },
+    Place { name: "devenv.exe", activity: .Code },
+    Place { name: "idea64.exe", activity: .Code },
+    Place { name: "pycharm64.exe", activity: .Code },
+    Place { name: "rider64.exe", activity: .Code },
+    Place { name: "windowsterminal.exe", activity: .Code },
+    Place { name: "wt.exe", activity: .Code },
+    Place { name: "cmd.exe", activity: .Code },
+    Place { name: "powershell.exe", activity: .Code },
+    Place { name: "pwsh.exe", activity: .Code },
+    Place { name: "conhost.exe", activity: .Code },
+]

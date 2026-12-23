@@ -1,0 +1,26 @@
+/// `moustache.app`: the desktop program. It connects the windows, the keyboard, the sound, the speech engines and the
+/// store. No C files. `main` only connects the C interfaces of `moustache.speech`, `moustache.platform` and `ui`, and
+/// Blood asks for an `ffi` part in a package that does that.
+Package {
+    name: "moustache.app"
+    version: "3.0.0"
+    entry: "moustache.app.main"
+    caps: [.Fs, .Clock, .Stdio, .Env, .Process, .Scheduler]
+    deps: [
+        Dep { name: "moustache" }
+        Dep { name: "moustache.text" }
+        Dep { name: "moustache.flow" }
+        Dep { name: "moustache.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "moustache.speech", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "moustache.platform", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "moustache.ui", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["memcpy"] }
+    batches: [
+        Batch { name: "app", include: ["pkg/app/*.blood"], exclude: ["pkg/app/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/app/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,146 @@
+/// The result as Markdown, JSON, SubRip or text.
+namespace moustache.cli
+
+/// A line of AI notes. `at_ms` is the time in the recording that it comes from.
+@derive(Eq)
+pub struct Note { pub kind: moustache.store.AiNote.Kind, pub text: str, pub at_ms: Option<u64> = .None }
+
+pub fn notes_markdown(notes: [Note]) -> str {
+    let out = ""
+    for n in notes {
+        let time = if n.at_ms is .Some(ms) { " [${clock(ms)}]" } else { "" }
+        match n.kind {
+            .Heading => out.push("${if out.is_empty() { "" } else { "\n" }}### ${n.text}\n\n"),
+            .Point => out.push("- ${n.text}$time\n"),
+            .Paragraph => out.push("${n.text}$time\n\n"),
+        }
+    }
+    out.trim()
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TranscriptLine { pub start_ms: u64, pub end_ms: u64, pub speaker: str, pub text: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Telemetry {
+    pub decode_ms: u64
+    pub diarize_ms: u64
+    pub stt_ms: u64
+    pub summarize_ms: u64
+    pub segment_count: u64
+    pub speaker_count: u64
+    pub engine_used: str
+    pub notes_loop_detected: bool
+}
+
+/// The result with the field names of version 2.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Result {
+    /// The number in Moustache, when the result is saved.
+    pub meeting_id: Option<i64>
+    pub title: str
+    pub source_file: str
+    pub duration_seconds: f64
+    pub mode: Mode
+    pub model: str
+    pub speakers: Vec<str>
+    pub lines: Vec<TranscriptLine>
+    /// Markdown.
+    pub notes: Option<str>
+    /// What is missing in this result, and why.
+    pub warnings: Vec<str>
+    pub telemetry: Telemetry
+}
+
+pub fn result_of(t: Transcription, meeting_id: Option<i64>, move warnings: Vec<str>) -> Result {
+    let notes: Option<str> = .None
+    match t.notes {
+        .NotAsked => {},
+        .Written { points, quality } => {
+            let shown = [
+                Note { kind: p.kind, text: p.text.clone(), at_ms: if p.sources.is_empty() { .None } else { .Some(t.lines[p.sources[0]].start_ms) } }
+                for p in points
+            ]
+            notes = .Some(notes_markdown(shown))
+            if quality is .Repeated { warnings.push("The AI model repeated itself. Some notes can be missing.") }
+        },
+        .Missing { reason } => warnings.push("There are no notes. $reason"),
+    }
+    let engine = engine_name(t.engine)
+    Result {
+        meeting_id, title: t.title.clone(), source_file: t.file_name.clone(), duration_seconds: t.duration_ms.to_f64() / 1_000.0, mode: t.mode,
+        model: engine.clone(), speakers: [s.label.clone() for s in t.speakers],
+        lines: [
+            TranscriptLine { start_ms: l.start_ms, end_ms: l.end_ms, speaker: t.speakers[l.speaker].label.clone(), text: l.text.clone() } for l in t.lines
+        ],
+        notes, warnings,
+        telemetry: Telemetry {
+            decode_ms: t.times.decode, diarize_ms: t.times.speakers, stt_ms: t.times.recognition, summarize_ms: t.times.notes,
+            segment_count: t.lines.len(), speaker_count: t.speakers.len(), engine_used: engine,
+            notes_loop_detected: t.notes is .Written { quality: .Repeated, .. },
+        },
+    }
+}
+
+pub fn Result.show_as(r: Result, format: Format) -> str {
+    match format { .Md => r.markdown(), .Json => pretty(r), .Srt => subtitles(r.lines), .Txt => r.plain() }
+}
+
+pub fn Result.markdown(r: Result) -> str {
+    let out = "# ${r.title}\n\nSource: ${r.source_file} (${clock((r.duration_seconds * 1_000.0).to_u64())}, ${r.model} model)\n\n"
+    if r.meeting_id is .Some(id) { out.push("Saved in Moustache as meeting $id.\n\n") }
+    if r.notes is .Some(notes) { out.push("## Notes\n\n$notes\n\n") }
+    out.push("## Transcript\n\n")
+    for l in r.lines { out.push("**${l.speaker}** [${clock(l.start_ms)}]: ${l.text}\n\n") }
+    out
+}
+
+pub fn Result.plain(r: Result) -> str {
+    let out = ""
+    for l in r.lines { out.push("[${clock(l.start_ms)}] ${l.speaker}: ${l.text}\n") }
+    out
+}
+
+/// SubRip. A line without a length gets one second.
+pub fn subtitles(lines: [TranscriptLine]) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let end = if l.end_ms > l.start_ms { l.end_ms } else { l.start_ms + 1_000 }
+        out.push("${i + 1}\n${srt_time(l.start_ms)} --> ${srt_time(end)}\n${l.speaker}: ${l.text}\n\n")
+    }
+    out
+}
+
+pub fn pretty<T: std.Json>(value: T) -> str {
+    let compact = std.json.encode(value)
+    std.json.format_pretty(compact) ?? compact
+}
+
+pub fn MeetingDocument.markdown(d: MeetingDocument) -> str {
+    let m = d.meeting
+    let file = if m.source_file is .Some(name) { " - $name" } else { "" }
+    let out = "# ${m.title}\n\nMeeting ${m.id} - ${m.source_kind}$file\n\n"
+    if !d.user_notes.trim_view().is_empty() { out.push("## My notes\n\n${d.user_notes.trim()}\n\n") }
+    if d.ai_notes is .Some(notes) { out.push("## Notes\n\n$notes\n\n") }
+    out.push("## Transcript\n\n${d.transcript}")
+    out
+}
+
+pub fn meetings_table(items: [MeetingItem]) -> str needs { std.sys.Clock } {
+    let out = ""
+    for m in items {
+        let length: Option<u64> = if m.duration_ms.is_some() { m.duration_ms }
+            else if m.ended_at is .Some(end) && end >= m.created_at { .Some((end - m.created_at).to_u64() * 1_000) }
+            else { .None }
+        let minutes = if length is .Some(ms) { "  ${std.num.max(ms / 60_000, 1)} min" } else { "" }
+        let number = "${m.id}"
+        for _ in number.len()..5 { out.push(" ") }
+        out.push("$number  ${local_minute(std.time.Timestamp { ns: m.created_at * 1_000_000_000 })}  ${m.title}$minutes\n")
+        if m.snippet is .Some(text) { out.push("       ...$text...\n") }
+    }
+    out
+}

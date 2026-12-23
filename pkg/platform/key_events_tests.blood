@@ -1,0 +1,23 @@
+namespace moustache.platform
+
+priv fn instant(ms: u64) -> std.time.Instant { std.time.Instant { ns: ms * 1_000_000 } }
+
+test "an event gets the time when the key moved" { assert event_time(instant(5_000), 1_250, 1_000) == instant(4_750) }
+
+test "the time stays correct when the counter of Windows starts again" {
+    assert event_time(instant(5_000), 50, 4_294_967_246) == instant(4_900)
+}
+
+test "an event is never in the future" { assert event_time(instant(5_000), 1_000, 1_010) == instant(5_000) }
+
+test "an event from before the clock started is at zero" { assert event_time(instant(5), 1_000, 900) == instant(0) }
+
+test "unlock and the end of sleep need a new hook" {
+    assert hook_can_be_gone(SESSION_CHANGE, 0x8)
+    assert hook_can_be_gone(POWER_CHANGE, 0x12)
+}
+
+test "lock and other messages need no new hook" {
+    assert !hook_can_be_gone(SESSION_CHANGE, 0x7)
+    assert !hook_can_be_gone(0x100, 0x8)
+}

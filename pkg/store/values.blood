@@ -1,0 +1,107 @@
+/// Values on their way into a statement, and rows on their way out.
+namespace moustache.store
+
+priv fn int(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+priv fn count(n: u64) -> bsqlite.OwnedVal { .Int(std.num.min(n, std.i64.MAX.to_u64()).to_i64()) }
+priv fn flag(on: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.bool(on) }
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn time(t: std.time.Timestamp) -> bsqlite.OwnedVal { .Int(to_ms(t)) }
+priv fn maybe_text(s: Option<str>) -> bsqlite.OwnedVal { if s is .Some(value) { text(value) } else { .Null } }
+
+/// A voiceprint as little-endian 32-bit floats, the format of version 2.
+priv fn floats(xs: [f32]) -> bsqlite.OwnedVal {
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 4)
+    for x in xs { out.push_u32_le(std.f32.to_bits(x)) }
+    bsqlite.OwnedVal.blob(out.view_of())
+}
+
+priv const NS_PER_MS: i64 = 1_000_000
+
+priv fn to_ms(t: std.time.Timestamp) -> i64 { t.ns / NS_PER_MS }
+
+/// Reads the columns of one row from left to right. A value of another type is damage.
+@derive(Copy)
+struct Cells { row: view bsqlite.OutRow, at: u64 = 0 }
+
+priv fn cells_of(row: bsqlite.OutRow) -> Cells { Cells { row } }
+
+fn Cells.next(mut c: Cells) -> view bsqlite.OwnedVal fails { Error } {
+    let .Some(value) = c.row.vals.get_view(c.at) else { fail .Damaged }
+    c.at += 1
+    value
+}
+
+fn Cells.maybe_int(mut c: Cells) -> Option<i64> fails { Error } {
+    match c.next()? {
+        .Int(n) => .Some(n)
+        .Null => .None
+        .Real(_) | .Text(_) | .Blob(_) => fail .Damaged
+    }
+}
+
+fn Cells.int(mut c: Cells) -> i64 fails { Error } {
+    let .Some(n) = c.maybe_int()? else { fail .Damaged }
+    n
+}
+
+/// A length or a number of things. Version 2 used signed fields, so a negative value reads as 0.
+fn Cells.count(mut c: Cells) -> u64 fails { Error } { std.num.max(c.int()?, 0).to_u64() }
+
+fn Cells.flag(mut c: Cells) -> bool fails { Error } { c.int()? != 0 }
+
+fn Cells.maybe_text(mut c: Cells) -> Option<str> fails { Error } {
+    match c.next()? {
+        .Text(bytes) => .Some(std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => fail .Damaged })
+        .Null => .None
+        .Int(_) | .Real(_) | .Blob(_) => fail .Damaged
+    }
+}
+
+fn Cells.text(mut c: Cells) -> str fails { Error } {
+    let .Some(s) = c.maybe_text()? else { fail .Damaged }
+    s
+}
+
+fn Cells.maybe_time(mut c: Cells) -> Option<std.time.Timestamp> fails { Error } {
+    let .Some(ms) = c.maybe_int()? else { return .None }
+    if ms > std.i64.MAX / NS_PER_MS || ms < std.i64.MIN / NS_PER_MS { fail .Damaged }
+    .Some(std.time.Timestamp { ns: ms * NS_PER_MS })
+}
+
+fn Cells.time(mut c: Cells) -> std.time.Timestamp fails { Error } {
+    let .Some(t) = c.maybe_time()? else { fail .Damaged }
+    t
+}
+
+fn Cells.floats(mut c: Cells) -> Vec<f32> fails { Error } {
+    match c.next()? {
+        .Blob(bytes) => [std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), i * 4)) for i in 0..bytes.len() / 4]
+        .Null => []
+        .Int(_) | .Real(_) | .Text(_) => fail .Damaged
+    }
+}
+
+/// An enum, stored as `name_of` gives it. `all` are its values.
+fn Cells.maybe_one_of<T: std.Show + Copy>(mut c: Cells, all: [T]) -> Option<T> fails { Error } {
+    let name = c.maybe_text()?
+    if name is .None { return .None }
+    let .Some(value) = one_of(name ?? "", all) else { fail .Damaged }
+    .Some(value)
+}
+
+fn Cells.one_of<T: std.Show + Copy>(mut c: Cells, all: [T]) -> T fails { Error } {
+    let .Some(value) = c.maybe_one_of(all)? else { fail .Damaged }
+    value
+}
+
+/// `Refining` for `Stage.Refining`. The stored name must not change with the name of the type.
+priv fn name_of<T: std.Show>(value: T) -> str {
+    let shown = "$value"
+    let dot = shown.find(".") catch { std.NotFound => return shown }
+    shown[dot + 1..shown.len()].clone()
+}
+
+priv fn one_of<T: std.Show + Copy>(name: str, all: [T]) -> Option<T> {
+    for value in all { if name_of(value) == name { return .Some(value) } }
+    .None
+}

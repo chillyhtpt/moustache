@@ -1,0 +1,154 @@
+/// Dictations. The words as heard are stored before the AI step and before the paste, so no later
+/// failure can lose them. Nothing here changes `heard`.
+namespace moustache.store
+
+/// A dictation or a meeting. An id is never used again, also after the trash is empty.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntryId { pub raw: i64 }
+
+@derive(Eq)
+pub struct NewDictation {
+    /// The file name of the program that gets the words. Do not store the window title.
+    pub app: str
+    pub domain: Option<str> = .None
+    pub started_by: moustache.Trigger
+    pub engine: moustache.Engine
+    pub language: Option<str> = .None
+    /// The words of the recognizer.
+    pub heard: str
+    /// The words after the user's terms and snippets, and before the AI step.
+    pub written: str
+    pub audio_ms: u64 = 0
+    pub recognize_ms: u64 = 0
+}
+
+@derive(Eq)
+pub struct Dictation {
+    pub app: str
+    pub domain: Option<str>
+    pub started_by: moustache.Trigger
+    /// `.None` for an engine of version 2 that version 3 does not have.
+    pub engine: Option<moustache.Engine>
+    pub language: Option<str>
+    pub heard: str
+    pub written: str
+    /// `.None` until the AI step ends.
+    pub polish: Option<moustache.Polish>
+    /// `.None` until the words reach an application or the clipboard.
+    pub delivery: Option<moustache.Delivery>
+    pub audio_ms: u64
+    pub recognize_ms: u64
+    pub polish_ms: u64
+    pub paste_ms: u64
+}
+
+priv fn add_dictation(mut c: Connection, d: NewDictation, now: std.time.Timestamp) -> EntryId needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        insert_dictation(mut c, now, Dictation {
+            app: d.app.clone(), domain: d.domain.clone(), started_by: d.started_by, engine: .Some(d.engine),
+            language: d.language.clone(), heard: d.heard.clone(), written: d.written.clone(),
+            polish: .None, delivery: .None,
+            audio_ms: d.audio_ms, recognize_ms: d.recognize_ms, polish_ms: 0, paste_ms: 0,
+        })?
+    }?
+}
+
+/// Call this in a transaction, because it writes two rows.
+priv fn insert_dictation(mut c: Connection, at: std.time.Timestamp, d: Dictation) -> EntryId needs { std.sys.Fs } fails { Error } {
+    let id = insert(mut c, "INSERT INTO timeline (kind, at_ms) VALUES ('dictation', ?)", [time(at)])?
+    let engine: Option<str> = if d.engine is .Some(e) { .Some(name_of(e)) } else { .None }
+    let delivery: Option<str> = if d.delivery is .Some(how) { .Some(name_of(how)) } else { .None }
+    let _ = insert(mut c, """
+        INSERT INTO dictations (id, app, domain, started_by, engine, language, heard, written, words,
+                                polish, delivery, audio_ms, recognize_ms, polish_ms, paste_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+        int(id), text(d.app), maybe_text(d.domain), text(name_of(d.started_by)), maybe_text(engine),
+        maybe_text(d.language), text(d.heard), text(d.written), count(spoken_words(d.written)),
+        maybe_text(polish_name(d.polish)), maybe_text(delivery),
+        count(d.audio_ms), count(d.recognize_ms), count(d.polish_ms), count(d.paste_ms),
+    ])?
+    EntryId { raw: id }
+}
+
+/// Stores the result of the AI step.
+priv fn finish_polish(mut c: Connection, id: EntryId, written: str, polish: moustache.Polish, took_ms: u64) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE dictations SET written = ?, words = ?, polish = ?, polish_ms = ? WHERE id = ?", [
+        text(written), count(spoken_words(written)), maybe_text(polish_name(.Some(polish))), count(took_ms), int(id.raw),
+    ])?
+}
+
+/// Changes the final words and nothing else.
+priv fn set_written(mut c: Connection, id: EntryId, written: str) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE dictations SET written = ?, words = ? WHERE id = ?", [text(written), count(spoken_words(written)), int(id.raw)])?
+}
+
+priv fn finish_delivery(mut c: Connection, id: EntryId, delivery: moustache.Delivery, took_ms: u64) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE dictations SET delivery = ?, paste_ms = ? WHERE id = ?", [
+        text(name_of(delivery)), count(took_ms), int(id.raw),
+    ])?
+}
+
+priv fn load_dictation(mut c: Connection, id: EntryId) -> Dictation needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut c, """
+        SELECT app, domain, started_by, engine, language, heard, written, polish, delivery,
+               audio_ms, recognize_ms, polish_ms, paste_ms
+        FROM dictations WHERE id = ?
+        """, [int(id.raw)])?
+    if rows.is_empty() { fail .NotFound }
+    let cells = cells_of(rows[0])
+    Dictation {
+        app: cells.text()?, domain: cells.maybe_text()?,
+        started_by: cells.one_of(moustache.Trigger.values())?,
+        engine: cells.maybe_one_of(moustache.Engine.values())?,
+        language: cells.maybe_text()?, heard: cells.text()?, written: cells.text()?,
+        polish: polish_of(cells.maybe_text()?)?,
+        delivery: cells.maybe_one_of(moustache.Delivery.values())?,
+        audio_ms: cells.count()?, recognize_ms: cells.count()?, polish_ms: cells.count()?, paste_ms: cells.count()?,
+    }
+}
+
+priv const APPLIED: str = "Applied"
+
+priv fn polish_name(polish: Option<moustache.Polish>) -> Option<str> {
+    match polish {
+        .None => .None
+        .Some(.Applied) => .Some(APPLIED)
+        .Some(.Skipped(why)) => .Some(name_of(why))
+    }
+}
+
+priv fn polish_of(name: Option<str>) -> Option<moustache.Polish> fails { Error } {
+    let .Some(stored) = name else { return .None }
+    if stored == APPLIED { return .Some(.Applied) }
+    let .Some(why) = one_of(stored, moustache.Unpolished.values()) else { fail .Damaged }
+    .Some(.Skipped(why))
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub words_today: u64
+    pub words_total: u64
+    pub dictations_total: u64
+    /// Compared with typing 40 words in a minute.
+    pub seconds_saved: u64
+}
+
+/// The dictations outside the trash. `day_start` is midnight at the place of the user.
+priv fn load_stats(mut c: Connection, day_start: std.time.Timestamp) -> Stats needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut c, """
+        SELECT COALESCE(SUM(CASE WHEN t.at_ms >= ? THEN d.words ELSE 0 END), 0),
+               COALESCE(SUM(d.words), 0), COUNT(*), COALESCE(SUM(d.audio_ms), 0)
+        FROM dictations d JOIN timeline t ON t.id = d.id WHERE t.trashed_ms IS NULL
+        """, [time(day_start)])?
+    if rows.is_empty() { fail .Damaged }
+    let cells = cells_of(rows[0])
+    let words_today = cells.count()?
+    let words_total = cells.count()?
+    let dictations_total = cells.count()?
+    let typing_ms = words_total * 60_000 / 40
+    let speaking_ms = cells.count()?
+    // Rounded to the nearest second.
+    let seconds_saved = if typing_ms > speaking_ms { (typing_ms - speaking_ms + 500) / 1_000 } else { 0 }
+    Stats { words_today, words_total, dictations_total, seconds_saved }
+}

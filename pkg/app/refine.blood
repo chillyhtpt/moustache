@@ -1,0 +1,88 @@
+/// Finds the speakers again after a meeting. The complete sound tells more than the pieces of the live transcript.
+namespace moustache.app
+
+/// The search holds the complete sound in memory. A longer meeting keeps its live speakers.
+priv const MOST_SAMPLES: u64 = 3 * 3_600 * moustache.SAMPLE_RATE
+/// A voiceprint needs no more speech than this.
+priv const PRINT_SAMPLES: u64 = 30 * moustache.SAMPLE_RATE
+
+pub enum RefineError { Store(moustache.store.Error), Speech(moustache.SpeechError), Disk, TooLong }
+
+pub fn refine_speakers(id: moustache.store.EntryId, mode: moustache.store.MeetingMode, recording: str)
+    needs { moustache.speech.Speakers, moustache.store.Store, std.sys.Fs } fails { RefineError } {
+    let samples: Vec<f32> = []
+    let _ = moustache.platform.read_recording(recording, 0, MOST_SAMPLES + 1, mut samples) catch { _ => fail .Disk }
+    if samples.len() > MOST_SAMPLES { fail .TooLong }
+    let raw = moustache.speech.Speakers.turns(samples, .Unknown) catch { e => fail .Speech(e) }
+    let found = [moustache.flow.VoiceTurn { start_ms: t.start_ms, end_ms: t.end_ms, cluster: t.voice } for t in raw]
+    let turns = moustache.flow.clean_turns(found)
+    join_clusters(samples, mut turns)
+    let meeting = moustache.store.Store.meeting(id) catch { e => fail .Store(e) }
+    // The user has the microphone in a call, and the file holds the other side only.
+    let user: Option<u64> = match mode { .OnlineCall => user_of(meeting.speakers), .InPerson => .None }
+    let plan = moustache.flow.plan_speakers(flow_segments(meeting), user, turns)
+    apply(id, plan) catch { e => fail .Store(e) }
+}
+
+priv fn user_of(speakers: [moustache.store.Speaker]) -> Option<u64> {
+    for s in speakers { if s.person is .Me { return .Some(s.id.raw.to_u64()) } }
+    .None
+}
+
+/// The model can give one person two clusters.
+priv fn join_clusters(samples: [f32], mut turns: Vec<moustache.flow.VoiceTurn>) needs { moustache.speech.Speakers } {
+    let same = moustache.flow.merge_similar_clusters(voices_of(samples, turns), moustache.flow.SAME_CLUSTER_LEAST)
+    moustache.flow.move_clusters(mut turns, same)
+    let small = moustache.flow.absorb_small_clusters(turns, voices_of(samples, turns), moustache.flow.LEAST_CLUSTER_MS)
+    moustache.flow.move_clusters(mut turns, small)
+}
+
+priv fn voices_of(samples: [f32], turns: [moustache.flow.VoiceTurn]) -> Vec<moustache.flow.ClusterVoice> needs { moustache.speech.Speakers } {
+    let clusters: Vec<u64> = []
+    for t in turns { if !clusters.contains(t.cluster) { clusters.push(t.cluster) } }
+    let out: Vec<moustache.flow.ClusterVoice> = []
+    for cluster in clusters {
+        let speech: Vec<f32> = []
+        let speech_ms: u64 = 0
+        for t in turns {
+            if t.cluster != cluster { continue }
+            speech_ms += t.end_ms - t.start_ms
+            if speech.len() >= PRINT_SAMPLES { continue }
+            let from = std.num.min(t.start_ms * moustache.SAMPLE_RATE / 1_000, samples.len())
+            speech.append_move(samples[from..std.num.clamp(t.end_ms * moustache.SAMPLE_RATE / 1_000, from, samples.len())].to_vec())
+        }
+        out.push(moustache.flow.ClusterVoice { cluster, speech_ms, print: moustache.speech.Speakers.voiceprint(speech) ?? .None })
+    }
+    out
+}
+
+/// Moves the segments to the voices of the plan, and counts the speakers without a name again.
+priv fn apply(id: moustache.store.EntryId, plan: moustache.flow.SpeakerPlan) needs { moustache.store.Store } fails { moustache.store.Error } {
+    let known = plan.known.clone()
+    // `renumber_speakers` replaces the 0.
+    for cluster in plan.unknown {
+        let speaker = moustache.store.Store.add_speaker(id, moustache.store.NewSpeaker { label: "Speaker 0", certainty: .Low })?
+        known.push(moustache.flow.ClusterSpeaker { cluster, speaker: speaker.raw.to_u64() })
+    }
+    let changes: Vec<moustache.store.SpeakerChange> = []
+    for s in plan.segments {
+        if known.find_index({ k => k.cluster == s.cluster }) is .Some(i) {
+            changes.push(moustache.store.SpeakerChange {
+                segment: moustache.store.SegmentId { raw: s.segment.to_i64() }, speaker: moustache.store.SpeakerId { raw: known[i].speaker.to_i64() },
+            })
+        }
+    }
+    moustache.store.Store.set_speakers(changes)?
+    moustache.store.Store.remove_silent_speakers(id)?
+    let meeting = moustache.store.Store.meeting(id)?
+    let speakers = [
+        moustache.flow.MeetingSpeaker { id: s.id.raw.to_u64(), label: s.label.clone(), identity: identity_of(s.person) } for s in meeting.speakers
+    ]
+    for new in moustache.flow.renumber_speakers(speakers, flow_segments(meeting)) {
+        moustache.store.Store.label_speaker(moustache.store.SpeakerId { raw: new.speaker.to_i64() }, new.label)?
+    }
+}
+
+priv fn identity_of(p: moustache.store.Person) -> moustache.flow.SpeakerIdentity {
+    match p { .Me => .User, .Known(voice) => .Person { profile: voice.raw.to_u64() }, .Unknown => .Unnamed }
+}

@@ -1,0 +1,21 @@
+namespace moustache.speech
+
+test "Parakeet knows its 25 European languages" {
+    for code in ["bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk"] {
+        assert parakeet_knows(.Some(code.clone()))
+    }
+    assert parakeet_knows(.Some("nl-BE"))
+    assert parakeet_knows(.Some("EN_us"))
+    assert parakeet_knows(.None)
+}
+
+test "Parakeet does not know Japanese or Chinese" {
+    assert !parakeet_knows(.Some("ja"))
+    assert !parakeet_knows(.Some("zh-CN"))
+}
+
+test "recognition uses half of the processors, from 2 to 4" {
+    assert recognition_threads(1) == 2
+    assert recognition_threads(6) == 3
+    assert recognition_threads(32) == 4
+}

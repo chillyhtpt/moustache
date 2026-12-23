@@ -1,0 +1,234 @@
+/// The meetings, dictations, words and voices of the user. Each function opens the file and closes it again,
+/// because only one program can use the file. An MCP server that keeps it open would stop the desktop app.
+namespace moustache.cli
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MeetingItem {
+    pub id: i64
+    /// Seconds from 1970, as in version 2.
+    pub created_at: i64
+    pub ended_at: Option<i64>
+    pub title: str
+    pub mode: str
+    pub status: str
+    pub source_app: Option<str>
+    /// "live" or "imported_file".
+    pub source_kind: str
+    pub source_file: Option<str>
+    pub duration_ms: Option<u64>
+    /// The text around the words of a search.
+    pub snippet: Option<str>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DictationItem {
+    pub id: i64
+    pub created_at: i64
+    pub app_name: str
+    pub final_text: str
+    pub raw_text: str
+    pub language: Option<str>
+}
+
+@derive(Eq, std.Json)
+pub struct SearchResults { pub meetings: Vec<MeetingItem> = [], pub dictations: Vec<DictationItem> = [] }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Segment { pub id: i64, pub speaker: str, pub start_ms: u64, pub end_ms: u64, pub text: str }
+
+@derive(Eq, std.Json)
+pub struct Correction { pub segment: i64, pub heard: str, pub written: str, pub source: str, pub applied: bool }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MeetingDocument {
+    pub meeting: MeetingItem
+    pub user_notes: str
+    /// Markdown.
+    pub ai_notes: Option<str>
+    pub speakers: Vec<str>
+    pub segments: Vec<Segment>
+    pub corrections: Vec<Correction>
+    /// One line for each turn of a speaker.
+    pub transcript: str
+}
+
+/// What a transcription uses from the data of the user.
+@derive(Eq)
+pub struct Profile {
+    pub terms: Vec<moustache.text.Term> = []
+    pub voices: Vec<moustache.flow.EnrolledVoice> = []
+    pub speech: moustache.store.SpeechSettings = moustache.store.SpeechSettings {}
+}
+
+priv const PAGE: u64 = 100
+
+priv fn seconds(t: std.time.Timestamp) -> i64 { t.ns / 1_000_000_000 }
+
+pub fn list_meetings(home: Home, limit: u64) -> Vec<MeetingItem> needs { std.sys.Fs } fails { Fault } {
+    search(home, "", Wanted { meetings: limit, dictations: 0 })?.meetings
+}
+
+/// An empty query finds nothing in the dictations, as in version 2.
+pub fn search_all(home: Home, query: str, limit: u64) -> SearchResults needs { std.sys.Fs } fails { Fault } {
+    let dictations = if query.trim_view().is_empty() { 0 } else { limit }
+    search(home, query, Wanted { meetings: limit, dictations })?
+}
+
+pub fn search_meetings(home: Home, query: str, limit: u64) -> Vec<MeetingItem> needs { std.sys.Fs } fails { Fault } {
+    search(home, query, Wanted { meetings: limit, dictations: 0 })?.meetings
+}
+
+@derive(Copy)
+priv struct Wanted { meetings: u64, dictations: u64 }
+
+/// The timeline has both kinds in one list, so this reads pages until there are enough of each.
+priv fn search(home: Home, query: str, wanted: Wanted) -> SearchResults needs { std.sys.Fs } fails { Fault } {
+    let out = SearchResults {}
+    let after: Option<moustache.store.Cursor> = .None
+    try {
+        provide { moustache.store.Store.Live(home.place()) } {
+            while out.meetings.len() < wanted.meetings || out.dictations.len() < wanted.dictations {
+                let page = moustache.store.Store.timeline(moustache.store.TimelineQuery { text: query.clone(), limit: PAGE, after })?
+                for entry in page {
+                    match entry.content {
+                        .Meeting(m) => if out.meetings.len() < wanted.meetings { out.meetings.push(meeting_item(entry.id, entry.at, m)) },
+                        .Dictation(d) => if out.dictations.len() < wanted.dictations { out.dictations.push(dictation_item(entry, d)) },
+                    }
+                }
+                if page.len() < PAGE { break }
+                after = .Some(page[page.len() - 1].cursor())
+            }
+        }
+    } catch { e => fail .Data(e) }
+    out
+}
+
+priv fn meeting_item(id: moustache.store.EntryId, at: std.time.Timestamp, m: moustache.store.MeetingSummary) -> MeetingItem {
+    let ended: Option<i64> = if m.ended_at is .Some(end) { .Some(seconds(end)) } else { .None }
+    let file: Option<str> = if m.origin is .File { name } { .Some(name.clone()) } else { .None }
+    MeetingItem {
+        id: id.raw, created_at: seconds(at), ended_at: ended, title: m.title.clone(),
+        mode: match m.mode { .OnlineCall => "online_call", .InPerson => "in_person" },
+        status: match m.stage { .Recording => "recording", .Refining => "refining", .Ready => "ready", .Failed => "failed" },
+        source_app: m.app.clone(), source_kind: if file.is_some() { "imported_file" } else { "live" }, source_file: file,
+        duration_ms: m.duration_ms, snippet: if m.excerpt.is_empty() { .None } else { .Some(m.excerpt.clone()) },
+    }
+}
+
+priv fn dictation_item(entry: moustache.store.Entry, d: moustache.store.Dictation) -> DictationItem {
+    DictationItem {
+        id: entry.id.raw, created_at: seconds(entry.at), app_name: d.app.clone(), final_text: d.written.clone(),
+        raw_text: d.heard.clone(), language: d.language.clone(),
+    }
+}
+
+pub fn read_meeting(home: Home, id: i64) -> MeetingDocument needs { std.sys.Fs } fails { Fault } {
+    let key = moustache.store.EntryId { raw: id }
+    let m = try {
+        provide { moustache.store.Store.Live(home.place()) } { moustache.store.Store.meeting(key)? }
+    } catch {
+        moustache.store.Error.NotFound => fail .NoMeeting { id },
+        e => fail .Data(e),
+    }
+    meeting_document(key, m)
+}
+
+priv fn meeting_document(id: moustache.store.EntryId, m: moustache.store.Meeting) -> MeetingDocument {
+    let segments = [
+        Segment { id: s.id.raw, speaker: label_of(s.speaker, m.speakers), start_ms: s.start_ms, end_ms: s.end_ms, text: s.text.clone() }
+        for s in m.segments
+    ]
+    let notes = [
+        Note { kind: n.kind, text: n.text.clone(), at_ms: time_of(n.sources, m.segments) } for n in m.ai_notes
+    ]
+    MeetingDocument {
+        meeting: meeting_item(id, m.at, m.summary), user_notes: m.user_notes.clone(),
+        ai_notes: if notes.is_empty() { .None } else { .Some(notes_markdown(notes)) },
+        speakers: [s.label.clone() for s in m.speakers], transcript: transcript_of(m), segments,
+        corrections: [
+            Correction {
+                segment: c.segment.raw, heard: c.change.heard.clone(), written: c.change.written.clone(),
+                source: match c.source { .Terms => "terms", .LanguageModel => "language_model", .SecondRecognition => "second_recognition" },
+                applied: c.state is .Applied,
+            }
+            for c in m.corrections
+        ],
+    }
+}
+
+priv fn label_of(id: Option<moustache.store.SpeakerId>, speakers: [moustache.store.Speaker]) -> str {
+    if id is .Some(wanted) {
+        for s in speakers { if s.id == wanted { return s.label.clone() } }
+    }
+    "Unknown"
+}
+
+/// The start of the first segment behind a note.
+priv fn time_of(sources: [moustache.store.SegmentId], segments: [moustache.store.Segment]) -> Option<u64> {
+    for s in segments { if sources.any({ id => id == s.id }) { return .Some(s.start_ms) } }
+    .None
+}
+
+priv fn transcript_of(m: moustache.store.Meeting) -> str {
+    let texts: Map<u64, str> = Map.new()
+    let segments: Vec<moustache.flow.MeetingSegment> = []
+    for s in m.segments {
+        let id = s.id.raw.to_u64()
+        let speaker: Option<u64> = if s.speaker is .Some(who) { .Some(who.raw.to_u64()) } else { .None }
+        texts.insert(id, s.text.trim())
+        segments.push(moustache.flow.MeetingSegment { id, speaker, start_ms: s.start_ms, end_ms: s.end_ms, text: s.text.clone() })
+    }
+    let out = ""
+    for block in moustache.flow.transcript_blocks(segments) {
+        let parts = [(texts.lookup(id) ?? "") for id in block.segments]
+        parts.retain { p => !p.is_empty() }
+        if parts.is_empty() { continue }
+        let who: Option<moustache.store.SpeakerId> = if block.speaker is .Some(raw) { .Some(moustache.store.SpeakerId { raw: raw.to_i64() }) } else { .None }
+        out.push("[${clock(block.start_ms)}] ${label_of(who, m.speakers)}: ${std.text.join(parts, " ")}\n")
+    }
+    out
+}
+
+pub fn read_profile(home: Home) -> Profile needs { std.sys.Fs } fails { moustache.store.Error } {
+    provide { moustache.store.Store.Live(home.place()) } {
+        let voices = [
+            moustache.flow.EnrolledVoice {
+                profile: v.voice.raw.to_u64(), name: v.name.clone(), owner: if v.owner is .Me { .User } else { .Other }, print: v.values.clone(),
+            }
+            for v in moustache.store.Store.voiceprints()?
+        ]
+        Profile { terms: moustache.store.Store.terms()?, voices, speech: moustache.store.Store.settings()?.speech }
+    }
+}
+
+/// Saves the transcript and its notes. The sources of the notes are positions in `lines`.
+pub fn save_transcription(home: Home, t: Transcription, now: std.time.Timestamp) -> i64 needs { std.sys.Fs } fails { moustache.store.Error } {
+    let recording = moustache.store.ImportedRecording {
+        title: t.title.clone(), file_name: t.file_name.clone(), mode: .InPerson, duration_ms: t.duration_ms,
+        language: t.language.clone(), speakers: t.speakers.clone(),
+        segments: [
+            moustache.store.RecordedSegment {
+                speaker: .Some(l.speaker),
+                segment: moustache.store.NewSegment { start_ms: l.start_ms, end_ms: l.end_ms, text: l.text.clone() },
+            }
+            for l in t.lines
+        ],
+    }
+    std.sys.Fs.make_dir_all("${home.root}/data") catch { _ => fail .Disk }
+    provide { moustache.store.Store.Live(.File(home.data_file())) } {
+        let id = moustache.store.Store.save_recording(recording, now)?
+        if t.notes is .Written { points, .. } {
+            let saved = moustache.store.Store.meeting(id)?.segments
+            let notes = [
+                moustache.store.AiNote { kind: p.kind, text: p.text.clone(), sources: [saved[at].id for at in p.sources if at < saved.len()] }
+                for p in points
+            ]
+            moustache.store.Store.replace_ai_notes(id, notes)?
+        }
+        id.raw
+    }
+}

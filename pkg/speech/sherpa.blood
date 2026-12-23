@@ -1,0 +1,165 @@
+/// The sherpa-onnx 2.0.3 C API, called directly: Parakeet recognition, voiceprints and diarization.
+///
+/// The structs follow `sherpa-onnx-v2.0.3-c-api.h` byte for byte. `sherpa_tests.blood` compares them with
+/// numbers that a C compiler gave for that header.
+namespace moustache.speech
+
+/// A `const char *` in a C struct. Zero means "use the default". `std.ffi.CStr` is larger than a C pointer
+/// in a struct, so it is only for parameters. Keep the `Arena` of the text open until the call ends.
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct CText { priv raw: u64 = 0 }
+
+pub fn CText.of(text: std.ffi.CStr) -> CText { CText { raw: text.as_ptr() } }
+
+@derive(Copy)
+@repr(C)
+pub struct TransducerFiles {
+    pub encoder: CText
+    pub decoder: CText
+    pub joiner: CText
+}
+
+/// `SherpaOnnxOfflineModelConfig`. Moustache uses only the transducer. The settings of all other model
+/// families stay zero, which is the documented "not used".
+@repr(C)
+pub struct OfflineModel {
+    pub transducer: TransducerFiles
+    /// paraformer, nemo_ctc, whisper and tdnn.
+    pub unused_before: [u64; 9]
+    pub tokens: CText
+    pub num_threads: i32
+    pub debug: i32
+    pub provider: CText
+    pub model_type: CText
+    pub modeling_unit: CText
+    pub bpe_vocab: CText
+    /// telespeech_ctc and all later families, to the end of the struct.
+    pub unused_after: [u64; 45]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct FeatureShape { pub sample_rate: i32, pub feature_dim: i32 }
+
+/// `SherpaOnnxOfflineRecognizerConfig`.
+@repr(C)
+pub struct OfflineRecognizerSettings {
+    pub feat: FeatureShape
+    pub model: OfflineModel
+    /// lm_config.
+    pub unused_lm: [u64; 2]
+    pub decoding_method: CText
+    pub max_active_paths: i32
+    pub hotwords_file: CText
+    pub hotwords_score: f32
+    pub rule_fsts: CText
+    pub rule_fars: CText
+    pub blank_penalty: f32
+    /// hr and ctc_fst_decoder_config.
+    pub unused_tail: [u64; 5]
+}
+
+/// The start of `SherpaOnnxOfflineRecognizerResult`. The JSON form of the result does not have the durations.
+@repr(C)
+priv struct OfflineResultHead {
+    priv unused_text: u64
+    priv unused_timestamps: u64
+    priv count: i32
+    priv unused_texts: [u64; 6]
+    /// `const float *`, zero when the model does not give durations.
+    priv durations: u64
+}
+
+/// `SherpaOnnxSpeakerEmbeddingExtractorConfig`.
+@derive(Copy)
+@repr(C)
+pub struct VoiceprintModel {
+    pub model: CText
+    pub num_threads: i32
+    pub debug: i32
+    pub provider: CText
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PyannoteModel { pub model: CText, pub window_shift_ratio: f32 }
+
+@derive(Copy)
+@repr(C)
+pub struct SegmentationModel {
+    pub pyannote: PyannoteModel
+    pub num_threads: i32
+    pub debug: i32
+    pub provider: CText
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClusterSettings { pub num_clusters: i32, pub threshold: f32, pub compute_confidence: i32 }
+
+/// `SherpaOnnxOfflineSpeakerDiarizationConfig`. The durations are in seconds.
+@repr(C)
+pub struct DiarizationSettings {
+    pub segmentation: SegmentationModel
+    pub embedding: VoiceprintModel
+    pub clustering: ClusterSettings
+    pub min_duration_on: f32
+    pub min_duration_off: f32
+}
+
+/// `SherpaOnnxOfflineSpeakerDiarizationSegment`, in seconds.
+@derive(Copy)
+@repr(C)
+pub struct SpeakerSegment { pub start: f32, pub end: f32, pub speaker: i32, pub confidence: f32 }
+
+/// The app provides it at its root. Only this package calls it.
+pub shareable extern service Sherpa {
+    fn version() -> std.ffi.CStr = "SherpaOnnxGetVersionStr"
+
+    fn recognizer_create(settings: OfflineRecognizerSettings) -> Option<Handle> = "SherpaOnnxCreateOfflineRecognizer"
+    fn recognizer_delete(recognizer: Handle) = "SherpaOnnxDestroyOfflineRecognizer"
+    fn stream_create(recognizer: Handle) -> Option<Handle> = "SherpaOnnxCreateOfflineStream"
+    fn stream_create_hotwords(recognizer: Handle, hotwords: std.ffi.CStr) -> Option<Handle> = "SherpaOnnxCreateOfflineStreamWithHotwords"
+    fn stream_delete(stream: Handle) = "SherpaOnnxDestroyOfflineStream"
+    fn stream_accept(stream: Handle, sample_rate: i32, @ptr samples: [f32], count: i32) = "SherpaOnnxAcceptWaveformOffline"
+    fn stream_decode(recognizer: Handle, stream: Handle) = "SherpaOnnxDecodeOfflineStream"
+    fn result_get(stream: Handle) -> Option<Handle> = "SherpaOnnxGetOfflineStreamResult"
+    fn result_delete(result: Handle) = "SherpaOnnxDestroyOfflineRecognizerResult"
+    fn result_json(stream: Handle) -> Option<std.ffi.CStr> = "SherpaOnnxGetOfflineStreamResultAsJson"
+    fn result_json_delete(json: std.ffi.CStr) = "SherpaOnnxDestroyOfflineStreamResultJson"
+
+    fn voiceprint_create(model: VoiceprintModel) -> Option<Handle> = "SherpaOnnxCreateSpeakerEmbeddingExtractor"
+    fn voiceprint_delete(extractor: Handle) = "SherpaOnnxDestroySpeakerEmbeddingExtractor"
+    fn voiceprint_dim(extractor: Handle) -> i32 = "SherpaOnnxSpeakerEmbeddingExtractorDim"
+    fn voiceprint_stream(extractor: Handle) -> Option<Handle> = "SherpaOnnxSpeakerEmbeddingExtractorCreateStream"
+    fn voiceprint_ready(extractor: Handle, stream: Handle) -> i32 = "SherpaOnnxSpeakerEmbeddingExtractorIsReady"
+    fn voiceprint_compute(extractor: Handle, stream: Handle) -> Option<Handle> = "SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding"
+    fn voiceprint_free(values: Handle) = "SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding"
+    fn online_accept(stream: Handle, sample_rate: i32, @ptr samples: [f32], count: i32) = "SherpaOnnxOnlineStreamAcceptWaveform"
+    fn online_finish(stream: Handle) = "SherpaOnnxOnlineStreamInputFinished"
+    fn online_delete(stream: Handle) = "SherpaOnnxDestroyOnlineStream"
+
+    fn diarizer_create(settings: DiarizationSettings) -> Option<Handle> = "SherpaOnnxCreateOfflineSpeakerDiarization"
+    fn diarizer_delete(diarizer: Handle) = "SherpaOnnxDestroyOfflineSpeakerDiarization"
+    fn diarizer_sample_rate(diarizer: Handle) -> i32 = "SherpaOnnxOfflineSpeakerDiarizationGetSampleRate"
+    /// Reads only `clustering`.
+    fn diarizer_configure(diarizer: Handle, settings: DiarizationSettings) = "SherpaOnnxOfflineSpeakerDiarizationSetConfig"
+    fn diarizer_process(diarizer: Handle, @ptr samples: [f32], count: i32) -> Option<Handle> = "SherpaOnnxOfflineSpeakerDiarizationProcess"
+    fn diarized_count(result: Handle) -> i32 = "SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments"
+    fn diarized_sorted(result: Handle) -> Option<Handle> = "SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime"
+    fn diarized_segments_delete(segments: Handle) = "SherpaOnnxOfflineSpeakerDiarizationDestroySegment"
+    fn diarized_delete(result: Handle) = "SherpaOnnxOfflineSpeakerDiarizationDestroyResult"
+
+    // Copies out of memory that the library owns, so no Blood code follows a C pointer.
+    fn copy_result(mut to: OfflineResultHead, from: Handle, bytes: std.ffi.CSize) -> Option<Handle> = "memcpy"
+    fn copy_floats(@ptr mut to: [f32], from: Handle, bytes: std.ffi.CSize) -> Option<Handle> = "memcpy"
+    fn copy_segments(@ptr mut to: [SpeakerSegment], from: Handle, bytes: std.ffi.CSize) -> Option<Handle> = "memcpy"
+}
+
+/// `count` numbers from an array of the library.
+priv fn floats_of(from: Handle, count: u64) -> Vec<f32> needs { Sherpa } {
+    let out: Vec<f32> = [0.0 for _ in 0..count]
+    if count > 0 { let _ = Sherpa.copy_floats(mut out, from, std.ffi.CSize.from_u64(count * std.mem.size_of<f32>())) }
+    out
+}

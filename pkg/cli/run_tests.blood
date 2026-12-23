@@ -1,0 +1,147 @@
+/// Complete commands, from the arguments to the output and the exit status.
+namespace moustache.cli
+
+/// The services of a computer with these models.
+priv fn heard() -> Vec<str> { ["The sorter needs a new merge.", "Agreed, we order it."] }
+
+test "a meeting gets speakers, notes and a number, and it is in the list" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
+        Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted(two_turns()), Engines.Ready
+        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+    } {
+        write_two_voices("/call.wav")?
+        assert run_words(["transcribe", "/call.wav", "--title", "Design review"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("# Design review")
+        assert out.contains("Saved in Moustache as meeting 1.")
+        assert out.contains("**Speaker 1** [00:00:00]: The sorter needs a new merge.")
+        assert out.contains("**Speaker 2** [00:00:02]: Agreed, we order it.")
+        assert out.contains("### Decisions")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert list_meetings(test_home(), 5)?.len() == 1
+        assert search_meetings(test_home(), "merge", 5)?[0].title == "Design review"
+        assert search_meetings(test_home(), "giraffe", 5)?.is_empty()
+        let saved = read_meeting(test_home(), 1)?
+        assert saved.meeting.source_kind == "imported_file"
+        assert saved.meeting.source_file == .Some("call.wav")
+        assert saved.speakers == ["Speaker 1", "Speaker 2"]
+        assert (saved.ai_notes ?? "").contains("[00:00:02]")
+        assert saved.markdown().contains("[00:00:02] Speaker 2: Agreed, we order it.")
+    }
+}
+
+test "a memo has one speaker and no notes, and it can stay out of Moustache" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
+        Recognizer.Scripted(["Buy milk."], .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
+        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet)
+    } {
+        write_two_voices("/memo.wav")?
+        assert run_words(["transcribe", "/memo.wav", "--mode", "memo", "--no-save", "--format", "srt", "--out", "/memo.srt"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert (std.text.from_utf8(std.sys.Fs.read("/memo.srt")?)?).starts_with("1\n00:00:00,000 --> 00:00:04,000\nSpeaker: Buy milk.")
+        assert list_meetings(test_home(), 5)?.is_empty()
+        assert !std.sys.Fs.exists(test_home().data_file())?
+    }
+}
+
+test "a missing model gives status 3 and tells the command that installs it" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
+        Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
+        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet)
+    } {
+        write_two_voices("/call.wav")?
+        assert run_words(["transcribe", "/call.wav"]) == 3
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("moustache-cli models install speakers")
+        assert run_words(["transcribe", "/call.wav", "--mode", "memo", "--model", "gemma"]) == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "a file that is not there gives status 1, and a wrong option gives status 2" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
+        Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
+        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+    } {
+        assert run_words(["inspect", "/no.wav"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: File not found: /no.wav\n"
+        assert run_words(["transcribe", "/no.wav", "--mode", "nope"]) == 2
+        assert run_words(["meetings", "show", "7"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Meeting 7 not found.")
+    }
+}
+
+test "the other engine continues when the first fails" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
+        Recognizer.Scripted(["Hello."], .Some(moustache.store.SpeechSettings {}.engine)), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
+        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+    } {
+        write_two_voices("/memo.wav")?
+        assert run_words(["transcribe", "/memo.wav", "--mode", "memo", "--no-save", "--format", "txt"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[00:00:00] Speaker: Hello.\n"
+    }
+}
+
+test "an engine that the user names has no spare engine" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
+        Recognizer.Scripted(["Hello."], .Some(.Gemma)), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
+        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+    } {
+        write_two_voices("/memo.wav")?
+        assert run_words(["transcribe", "/memo.wav", "--mode", "memo", "--no-save", "--model", "gemma"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("The speech engine failed: no memory")
+    }
+}
+
+test "status and models tell what is missing" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
+        Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
+        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet)
+    } {
+        assert run_words(["status", "--json"]) == 0
+        let status = std.json.decode<Status>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert status.meetings == 0
+        assert status.data_problem == .None
+        assert [m.installed for m in status.models] == [false, true, false, false]
+        assert run_words(["models"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("[missing]    Gemma")
+    }
+}
+
+test "an install without a connection gives status 1" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
+        Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
+        Models.Fixed([]), Progress.Lines(.Quiet)
+    } {
+        assert run_words(["models", "install", "parakeet"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("There is no connection to the server.")
+    }
+}
+
+priv fn turn(start_ms: u64, end_ms: u64, cluster: u64) -> moustache.flow.VoiceTurn { moustache.flow.VoiceTurn { start_ms, end_ms, cluster } }
+
+test "near turns of one speaker become one piece" {
+    let pieces = plan_pieces([turn(0, 4_000, 0), turn(5_000, 9_000, 0), turn(9_000, 12_000, 1), turn(20_000, 24_000, 1), turn(24_000, 46_000, 1)])
+    assert [(p.start_ms, p.end_ms) for p in pieces] == [(0, 9_000), (9_000, 12_000), (20_000, 24_000), (24_000, 46_000)]
+}
+
+test "one enrolled voice names one speaker" {
+    let anna = moustache.flow.EnrolledVoice { profile: 3, name: "Anna", owner: .Other, print: [1.0, 0.0] }
+    assert named_person(.Some([1.0, 0.0]), [anna.clone()], []) == .Some(0)
+    assert named_person(.Some([1.0, 0.0]), [anna.clone()], [3]) == .None
+    assert named_person(.Some([0.0, 1.0]), [anna.clone()], []) == .None
+    assert named_person(.None, [anna], []) == .None
+}
+
+test "the title comes from the file name" {
+    assert default_title("C:\\calls\\team call.v2.wav") == "team call.v2"
+    assert default_title("/calls/.wav") == ".wav"
+    assert default_title("") == "Imported recording"
+}

@@ -1,0 +1,204 @@
+/// Voiceprints: how similar two voices are, whose voice it is, and which speaker talks now.
+namespace moustache.flow
+
+/// A voice is an enrolled person from this similarity.
+priv const PERSON_LEAST: f32 = 0.65
+/// The best person must lead the next person by this. Otherwise the voice gets no name.
+priv const PERSON_LEAD: f32 = 0.08
+/// A voice is a speaker that this meeting already has from this similarity.
+priv const SAME_SPEAKER_LEAST: f32 = 0.6
+/// Below this similarity a voice is a new speaker.
+priv const NEW_SPEAKER_BELOW: f32 = 0.45
+/// Shorter audio does not make a new speaker: 2 seconds.
+priv const NEW_SPEAKER_SAMPLES: u64 = 32_000
+/// The microphone voice is not the user when it is below the first value for the user and from the second
+/// value for another person.
+priv const NOT_USER_BELOW: f32 = 0.25
+priv const OTHER_LEAST: f32 = 0.6
+
+/// Cosine similarity: 1 for the same direction, 0 for vectors that cannot be compared.
+pub fn voice_similarity(a: [f32], b: [f32]) -> f32 {
+    if a.len() != b.len() { return 0.0 }
+    let dot: f64 = 0.0
+    for i in 0..a.len() { dot += a[i].to_f64() * b[i].to_f64() }
+    let size = (sum_of_squares(a) * sum_of_squares(b)).sqrt()
+    if size > 0.0 { (dot / size).to_f32() } else { 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceOwner { User, Other }
+
+/// A voice from the settings or from an earlier meeting. One profile can have more than one print.
+@derive(Eq)
+pub struct EnrolledVoice { pub profile: u64, pub name: str, pub owner: VoiceOwner, pub print: Vec<f32> }
+
+@derive(Copy)
+pub struct VoiceMatch { pub profile: u64, pub similarity: f32 }
+
+/// The enrolled person with this voice, or `.None` when no person is a clear match.
+pub fn match_voice(enrolled: [EnrolledVoice], voice: [f32]) -> Option<VoiceMatch> {
+    let people: Vec<VoiceMatch> = []
+    for e in enrolled {
+        if e.print.len() != voice.len() { continue }
+        let similarity = voice_similarity(e.print, voice)
+        match people.find_index({ p => p.profile == e.profile }) {
+            .Some(i) => people[i].similarity = people[i].similarity.max(similarity)
+            .None => people.push(VoiceMatch { profile: e.profile, similarity })
+        }
+    }
+    let best: Option<VoiceMatch> = .None
+    let second = -std.f32.INFINITY
+    for person in people {
+        if best is .Some(b) && person.similarity <= b.similarity {
+            second = second.max(person.similarity)
+            continue
+        }
+        if best is .Some(b) { second = b.similarity }
+        best = .Some(person)
+    }
+    let found = best?
+    if found.similarity < PERSON_LEAST || found.similarity - second < PERSON_LEAD { .None } else { .Some(found) }
+}
+
+@derive(Copy, Eq)
+pub enum SpeakerIdentity { User, Person { profile: u64 }, Unnamed }
+
+@derive(Copy, Eq, Show)
+pub enum Certainty { Sure, Unsure }
+
+/// One speaker of a meeting.
+@derive(Eq)
+pub struct MeetingSpeaker { pub id: u64, pub label: str, pub identity: SpeakerIdentity, pub certainty: Certainty = .Sure }
+
+priv struct HeardVoice { speaker: MeetingSpeaker, print: Vec<f32>, count: u64 }
+
+/// The speakers of a live meeting. Speaker ids count from 1 in order of first speech.
+pub struct SpeakerBook {
+    priv voices: Vec<HeardVoice> = []
+    /// The index of the last speaker on the remote channel.
+    priv last_remote: Option<u64> = .None
+}
+
+pub fn SpeakerBook.new() -> SpeakerBook { SpeakerBook {} }
+
+pub fn SpeakerBook.speakers(b: SpeakerBook) -> Vec<MeetingSpeaker> { [v.speaker.clone() for v in b.voices] }
+
+/// Who talks in the microphone during a call. This is the user, unless the voice is clearly another
+/// enrolled person. `voice` is `.None` when the audio is too short for a voiceprint.
+pub fn SpeakerBook.on_microphone(mut b: SpeakerBook, voice: Option<Vec<f32>>, enrolled: [EnrolledVoice]) -> u64 {
+    if voice is .Some(print) && other_person_talks(print, enrolled) is .Some(i) { return b.person(enrolled[i], print) }
+    if b.voices.find_index({ v => v.speaker.identity == .User }) is .Some(i) { return b.voices[i].speaker.id }
+    b.add("You", .User, .Sure, [])
+}
+
+/// Who talks on the computer audio of a call. This is never the user.
+pub fn SpeakerBook.on_remote(
+    mut b: SpeakerBook,
+    voice: Option<Vec<f32>>,
+    samples: u64,
+    enrolled: [EnrolledVoice],
+) -> u64 {
+    let others: Vec<EnrolledVoice> = [e.clone() for e in enrolled if e.owner is .Other]
+    b.identify(voice, samples, others)
+}
+
+/// Who talks in a meeting that uses one microphone for all people.
+pub fn SpeakerBook.in_room(
+    mut b: SpeakerBook,
+    voice: Option<Vec<f32>>,
+    samples: u64,
+    enrolled: [EnrolledVoice],
+) -> u64 { b.identify(voice, samples, enrolled) }
+
+priv fn SpeakerBook.identify(
+    mut b: SpeakerBook,
+    voice: Option<Vec<f32>>,
+    samples: u64,
+    enrolled: [EnrolledVoice],
+) -> u64 {
+    let .Some(print) = voice else {
+        if b.last_remote is .Some(i) { return b.voices[i].speaker.id }
+        return b.add_unnamed(.Sure, [])
+    }
+    let nearest = b.nearest_voice(print)
+    if nearest is .Some((i, similarity)) && similarity >= SAME_SPEAKER_LEAST {
+        b.voices[i].learn(print)
+        b.last_remote = .Some(i)
+        return b.voices[i].speaker.id
+    }
+    if match_voice(enrolled, print) is .Some(found) {
+        if enrolled.find_index({ e => e.profile == found.profile }) is .Some(i) { return b.person(enrolled[i], print) }
+    }
+    // Short audio, or a voice near a known speaker: use that speaker. The check after the call corrects it.
+    if nearest is .Some((i, similarity)) && (samples < NEW_SPEAKER_SAMPLES || similarity >= NEW_SPEAKER_BELOW) {
+        b.last_remote = .Some(i)
+        return b.voices[i].speaker.id
+    }
+    b.add_unnamed(if enrolled.is_empty() { .Sure } else { .Unsure }, print)
+}
+
+priv fn other_person_talks(print: [f32], enrolled: [EnrolledVoice]) -> Option<u64> {
+    let user: Option<f32> = .None
+    let other: Option<(u64, f32)> = .None
+    for i in 0..enrolled.len() {
+        let similarity = voice_similarity(enrolled[i].print, print)
+        match enrolled[i].owner {
+            .User => user = .Some((user ?? similarity).max(similarity))
+            .Other => if other.is_none() || other is .Some((_, best)) && similarity > best { other = .Some((i, similarity)) }
+        }
+    }
+    let (i, similarity) = other?
+    if user? < NOT_USER_BELOW && similarity >= OTHER_LEAST { .Some(i) } else { .None }
+}
+
+priv fn SpeakerBook.nearest_voice(b: SpeakerBook, print: [f32]) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    for i in 0..b.voices.len() {
+        // The user has no print here, and a speaker without a print cannot be compared.
+        if b.voices[i].print.is_empty() { continue }
+        let similarity = voice_similarity(b.voices[i].print, print)
+        if best.is_none() || best is .Some((_, most)) && similarity > most { best = .Some((i, similarity)) }
+    }
+    best
+}
+
+/// The speaker for an enrolled person. The same person never gets two speakers.
+priv fn SpeakerBook.person(mut b: SpeakerBook, e: EnrolledVoice, print: [f32]) -> u64 {
+    let identity: SpeakerIdentity = if e.owner is .User { .User } else { .Person { profile: e.profile } }
+    if b.voices.find_index({ v => v.speaker.identity == identity }) is .Some(i) {
+        b.last_remote = .Some(i)
+        return b.voices[i].speaker.id
+    }
+    let id = b.add(e.name, identity, .Sure, print)
+    b.last_remote = .Some(b.voices.len() - 1)
+    id
+}
+
+priv fn SpeakerBook.add_unnamed(mut b: SpeakerBook, certainty: Certainty, print: [f32]) -> u64 {
+    let number: u64 = 1
+    for v in b.voices {
+        if v.speaker.identity == .Unnamed { number += 1 }
+    }
+    let id = b.add("Speaker $number", .Unnamed, certainty, print)
+    b.last_remote = .Some(b.voices.len() - 1)
+    id
+}
+
+priv fn SpeakerBook.add(mut b: SpeakerBook, label: str, identity: SpeakerIdentity, certainty: Certainty, print: [f32]) -> u64 {
+    let id = b.voices.len() + 1
+    b.voices.push(HeardVoice {
+        speaker: MeetingSpeaker { id, label: label.clone(), identity, certainty }, print: print.to_vec(), count: 1,
+    })
+    id
+}
+
+/// Moves the print a little to the new audio. All audio of the speaker has the same weight.
+priv fn HeardVoice.learn(mut v: HeardVoice, print: [f32]) {
+    let weight = v.count.to_f32()
+    for i in 0..v.print.len() { v.print[i] = (v.print[i] * weight + print[i]) / (weight + 1.0) }
+    let size = sum_of_squares(v.print).sqrt().to_f32()
+    if size > 0.0 {
+        for x in mut v.print { x = x / size }
+    }
+    v.count += 1
+}

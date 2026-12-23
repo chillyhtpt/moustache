@@ -1,0 +1,169 @@
+/// The one way to the data of the user. Pass the time as `now`, so that this package has no clock.
+namespace moustache.store
+
+pub shareable service Store {
+    /// All entries on one shelf, the newest first, one page at a time.
+    fn timeline(q: TimelineQuery) -> Vec<Entry> fails { Error }
+    fn entry(id: EntryId) -> Entry fails { Error }
+    /// Moves an entry to the trash. A second call keeps the first date.
+    fn move_to_trash(id: EntryId, now: std.time.Timestamp) fails { Error }
+    fn restore(id: EntryId) fails { Error }
+    /// Fails with `NotFound` when the entry is not in the trash.
+    fn delete_forever(id: EntryId) fails { Error }
+    /// Deletes the entries that were in the trash for `TRASH_TIME`. Returns their number.
+    fn delete_expired(now: std.time.Timestamp) -> u64 fails { Error }
+
+    /// Stores the words as heard. Call it before the AI step and before the paste.
+    fn add_dictation(d: NewDictation, now: std.time.Timestamp) -> EntryId fails { Error }
+    /// Stores the result of the AI step. The words as heard stay.
+    fn finish_polish(id: EntryId, written: str, polish: moustache.Polish, took_ms: u64) fails { Error }
+    /// Changes the final words, for example back to the words as heard. The result of the AI step stays.
+    fn set_written(id: EntryId, written: str) fails { Error }
+    fn finish_delivery(id: EntryId, delivery: moustache.Delivery, took_ms: u64) fails { Error }
+    /// `day_start` is midnight at the place of the user.
+    fn stats(day_start: std.time.Timestamp) -> Stats fails { Error }
+
+    fn start_meeting(title: str, mode: MeetingMode, app: Option<str>, now: std.time.Timestamp) -> EntryId fails { Error }
+    /// Stores the complete transcript of an audio file, or nothing.
+    fn save_recording(r: ImportedRecording, now: std.time.Timestamp) -> EntryId fails { Error }
+    fn meeting(id: EntryId) -> Meeting fails { Error }
+    /// The first stage after `Recording` sets the end and the duration.
+    fn set_stage(id: EntryId, stage: Stage, now: std.time.Timestamp) fails { Error }
+    /// Call it at the start: meetings that a crash left open become ready. Returns their number.
+    fn recover_meetings(now: std.time.Timestamp) -> u64 fails { Error }
+    fn rename_meeting(id: EntryId, title: str) fails { Error }
+    fn set_user_notes(id: EntryId, notes: str) fails { Error }
+    fn set_meeting_language(id: EntryId, language: Option<str>) fails { Error }
+    /// The AI notes before these stay for one undo.
+    fn replace_ai_notes(id: EntryId, notes: [AiNote]) fails { Error }
+    /// `false` when there are no earlier AI notes.
+    fn undo_ai_notes(id: EntryId) -> bool fails { Error }
+    /// One text for each of the last meetings, for suggestions of new terms.
+    fn recent_transcripts(meetings: u64) -> Vec<str> fails { Error }
+
+    fn add_segment(meeting: EntryId, s: NewSegment) -> SegmentId fails { Error }
+    /// Hidden segments stay in the file, but not in the transcript or in a search.
+    fn hide_segments(ids: [SegmentId]) fails { Error }
+    /// The first piece keeps the id. Do this before the corrections.
+    fn split_segment(id: SegmentId, pieces: [SegmentPiece]) -> Vec<SegmentId> fails { Error }
+    /// `None` when the text is not in the segment.
+    fn correct_segment(id: SegmentId, r: moustache.text.Respelling, source: CorrectionSource) -> Option<CorrectionId> fails { Error }
+    /// `false` when the text changed too much to do this.
+    fn set_correction(id: CorrectionId, state: CorrectionState) -> bool fails { Error }
+
+    fn add_speaker(meeting: EntryId, s: NewSpeaker) -> SpeakerId fails { Error }
+    /// Changes the label and nothing else.
+    fn label_speaker(id: SpeakerId, label: str) fails { Error }
+    /// Gives a speaker a name, and can remember the voice. Returns the voice when a sample was stored.
+    fn name_speaker(id: SpeakerId, name: str, remember: Remember, now: std.time.Timestamp) -> Option<VoiceId> fails { Error }
+    fn set_voiceprint(id: SpeakerId, voiceprint: [f32]) fails { Error }
+    /// All changes or none.
+    fn set_speakers(changes: [SpeakerChange]) fails { Error }
+    /// Gives one segment to another speaker. No voice changes.
+    fn move_segment(meeting: EntryId, segment: SegmentId, to: SpeakerChoice) -> Speaker fails { Error }
+    /// Removes the speakers without a segment. The user stays.
+    fn remove_silent_speakers(meeting: EntryId) fails { Error }
+
+    fn voices() -> Vec<Voice> fails { Error }
+    fn voice_samples(id: VoiceId) -> Vec<VoiceSample> fails { Error }
+    /// Every sample of every voice, to compare with a new speaker.
+    fn voiceprints() -> Vec<Voiceprint> fails { Error }
+    /// Adds a sample to the voice with this name, or to the one voice of the user.
+    fn enroll_voice(name: str, owner: Voice.Owner, voiceprint: [f32], duration_ms: u64, now: std.time.Timestamp) -> Voice fails { Error }
+    fn add_voice_sample(id: VoiceId, voiceprint: [f32], duration_ms: u64, now: std.time.Timestamp) -> Voice fails { Error }
+    fn rename_voice(id: VoiceId, name: str, now: std.time.Timestamp) fails { Error }
+    /// The labels in the meetings stay.
+    fn delete_voice(id: VoiceId) fails { Error }
+    /// The last sample takes the voice with it.
+    fn delete_voice_sample(id: VoiceSampleId, now: std.time.Timestamp) fails { Error }
+
+    /// Pinned terms first, then the most used terms.
+    fn terms() -> Vec<moustache.text.Term> fails { Error }
+    /// Id 0 adds the term. A term with the same misheard text changes. Returns the id.
+    fn save_term(term: moustache.text.Term) -> i64 fails { Error }
+    fn delete_term(id: i64) fails { Error }
+    /// Learns one correction immediately.
+    fn learn_term(r: moustache.text.Respelling) -> Learned fails { Error }
+    /// Removes a learned term, and never learns the same word again.
+    fn unlearn_term(id: i64) fails { Error }
+    fn count_term_uses(ids: [i64]) fails { Error }
+    fn snippets() -> Vec<moustache.text.Snippet> fails { Error }
+    /// Id 0 adds the snippet. A snippet with the same trigger changes. Returns the id.
+    fn save_snippet(s: moustache.text.Snippet) -> i64 fails { Error }
+    fn delete_snippet(id: i64) fails { Error }
+    fn rules() -> Vec<moustache.text.AppRule> fails { Error }
+    /// Replaces the rule with the same id or for the same application.
+    fn save_rule(r: moustache.text.AppRule) fails { Error }
+    fn delete_rule(id: str) fails { Error }
+
+    /// A field without a stored value has its default.
+    fn settings() -> Settings fails { Error }
+    fn save_settings(s: Settings) fails { Error }
+    /// Copies the data of version 2 one time. Never changes the file at `path`.
+    fn import_v2(path: str, now: std.time.Timestamp) -> ImportResult fails { Error }
+}
+
+/// Opens or creates the file, and closes it at the end of the `provide` block. Only one process can use a file.
+/// `.Memory` runs the same statements without a file, so a test with it tests the real queries.
+pub layer Store.Live(place: Place): Store needs { std.sys.Fs } fails { Error } {
+    let conn: std.sync.Mutex<Connection> = connect(place)?
+    defer disconnect(move conn)
+
+    fn timeline(q: TimelineQuery) -> Vec<Entry> fails { Error } { conn.with_try { mut c => load_timeline(mut c, q)? } }
+    fn entry(id: EntryId) -> Entry fails { Error } { conn.with_try { mut c => load_entry(mut c, id, [])? } }
+    fn move_to_trash(id: EntryId, now: std.time.Timestamp) fails { Error } { conn.with_try { mut c => move_to_trash(mut c, id, now)? } }
+    fn restore(id: EntryId) fails { Error } { conn.with_try { mut c => restore(mut c, id)? } }
+    fn delete_forever(id: EntryId) fails { Error } { conn.with_try { mut c => delete_forever(mut c, id)? } }
+    fn delete_expired(now: std.time.Timestamp) -> u64 fails { Error } { conn.with_try { mut c => delete_expired(mut c, now)? } }
+    fn add_dictation(d: NewDictation, now: std.time.Timestamp) -> EntryId fails { Error } { conn.with_try { mut c => add_dictation(mut c, d, now)? } }
+    fn finish_polish(id: EntryId, written: str, polish: moustache.Polish, took_ms: u64) fails { Error } { conn.with_try { mut c => finish_polish(mut c, id, written, polish, took_ms)? } }
+    fn set_written(id: EntryId, written: str) fails { Error } { conn.with_try { mut c => set_written(mut c, id, written)? } }
+    fn finish_delivery(id: EntryId, delivery: moustache.Delivery, took_ms: u64) fails { Error } { conn.with_try { mut c => finish_delivery(mut c, id, delivery, took_ms)? } }
+    fn stats(day_start: std.time.Timestamp) -> Stats fails { Error } { conn.with_try { mut c => load_stats(mut c, day_start)? } }
+    fn start_meeting(title: str, mode: MeetingMode, app: Option<str>, now: std.time.Timestamp) -> EntryId fails { Error } { conn.with_try { mut c => start_meeting(mut c, title, mode, app, now)? } }
+    fn save_recording(r: ImportedRecording, now: std.time.Timestamp) -> EntryId fails { Error } { conn.with_try { mut c => save_recording(mut c, r, now)? } }
+    fn meeting(id: EntryId) -> Meeting fails { Error } { conn.with_try { mut c => load_meeting(mut c, id)? } }
+    fn set_stage(id: EntryId, stage: Stage, now: std.time.Timestamp) fails { Error } { conn.with_try { mut c => set_stage(mut c, id, stage, now)? } }
+    fn recover_meetings(now: std.time.Timestamp) -> u64 fails { Error } { conn.with_try { mut c => recover_meetings(mut c, now)? } }
+    fn rename_meeting(id: EntryId, title: str) fails { Error } { conn.with_try { mut c => rename_meeting(mut c, id, title)? } }
+    fn set_user_notes(id: EntryId, notes: str) fails { Error } { conn.with_try { mut c => set_user_notes(mut c, id, notes)? } }
+    fn set_meeting_language(id: EntryId, language: Option<str>) fails { Error } { conn.with_try { mut c => set_meeting_language(mut c, id, language)? } }
+    fn replace_ai_notes(id: EntryId, notes: [AiNote]) fails { Error } { conn.with_try { mut c => replace_ai_notes(mut c, id, notes)? } }
+    fn undo_ai_notes(id: EntryId) -> bool fails { Error } { conn.with_try { mut c => undo_ai_notes(mut c, id)? } }
+    fn recent_transcripts(meetings: u64) -> Vec<str> fails { Error } { conn.with_try { mut c => recent_transcripts(mut c, meetings)? } }
+    fn add_segment(meeting: EntryId, s: NewSegment) -> SegmentId fails { Error } { conn.with_try { mut c => add_segment(mut c, meeting, s)? } }
+    fn hide_segments(ids: [SegmentId]) fails { Error } { conn.with_try { mut c => hide_segments(mut c, ids)? } }
+    fn split_segment(id: SegmentId, pieces: [SegmentPiece]) -> Vec<SegmentId> fails { Error } { conn.with_try { mut c => split_segment(mut c, id, pieces)? } }
+    fn correct_segment(id: SegmentId, r: moustache.text.Respelling, source: CorrectionSource) -> Option<CorrectionId> fails { Error } { conn.with_try { mut c => correct_segment(mut c, id, r, source)? } }
+    fn set_correction(id: CorrectionId, state: CorrectionState) -> bool fails { Error } { conn.with_try { mut c => set_correction(mut c, id, state)? } }
+    fn add_speaker(meeting: EntryId, s: NewSpeaker) -> SpeakerId fails { Error } { conn.with_try { mut c => add_speaker(mut c, meeting, s)? } }
+    fn label_speaker(id: SpeakerId, label: str) fails { Error } { conn.with_try { mut c => label_speaker(mut c, id, label)? } }
+    fn name_speaker(id: SpeakerId, name: str, remember: Remember, now: std.time.Timestamp) -> Option<VoiceId> fails { Error } { conn.with_try { mut c => name_speaker(mut c, id, name, remember, now)? } }
+    fn set_voiceprint(id: SpeakerId, voiceprint: [f32]) fails { Error } { conn.with_try { mut c => set_voiceprint(mut c, id, voiceprint)? } }
+    fn set_speakers(changes: [SpeakerChange]) fails { Error } { conn.with_try { mut c => set_speakers(mut c, changes)? } }
+    fn move_segment(meeting: EntryId, segment: SegmentId, to: SpeakerChoice) -> Speaker fails { Error } { conn.with_try { mut c => move_segment(mut c, meeting, segment, to)? } }
+    fn remove_silent_speakers(meeting: EntryId) fails { Error } { conn.with_try { mut c => remove_silent_speakers(mut c, meeting)? } }
+    fn voices() -> Vec<Voice> fails { Error } { conn.with_try { mut c => load_voices(mut c)? } }
+    fn voice_samples(id: VoiceId) -> Vec<VoiceSample> fails { Error } { conn.with_try { mut c => load_voice_samples(mut c, id)? } }
+    fn voiceprints() -> Vec<Voiceprint> fails { Error } { conn.with_try { mut c => load_voiceprints(mut c)? } }
+    fn enroll_voice(name: str, owner: Voice.Owner, voiceprint: [f32], duration_ms: u64, now: std.time.Timestamp) -> Voice fails { Error } { conn.with_try { mut c => enroll_voice(mut c, name, owner, voiceprint, duration_ms, now)? } }
+    fn add_voice_sample(id: VoiceId, voiceprint: [f32], duration_ms: u64, now: std.time.Timestamp) -> Voice fails { Error } { conn.with_try { mut c => add_voice_sample(mut c, id, voiceprint, duration_ms, now)? } }
+    fn rename_voice(id: VoiceId, name: str, now: std.time.Timestamp) fails { Error } { conn.with_try { mut c => rename_voice(mut c, id, name, now)? } }
+    fn delete_voice(id: VoiceId) fails { Error } { conn.with_try { mut c => delete_voice(mut c, id)? } }
+    fn delete_voice_sample(id: VoiceSampleId, now: std.time.Timestamp) fails { Error } { conn.with_try { mut c => delete_voice_sample(mut c, id, now)? } }
+    fn terms() -> Vec<moustache.text.Term> fails { Error } { conn.with_try { mut c => load_terms(mut c)? } }
+    fn save_term(term: moustache.text.Term) -> i64 fails { Error } { conn.with_try { mut c => save_term(mut c, term)? } }
+    fn delete_term(id: i64) fails { Error } { conn.with_try { mut c => delete_term(mut c, id)? } }
+    fn learn_term(r: moustache.text.Respelling) -> Learned fails { Error } { conn.with_try { mut c => learn_term(mut c, r)? } }
+    fn unlearn_term(id: i64) fails { Error } { conn.with_try { mut c => unlearn_term(mut c, id)? } }
+    fn count_term_uses(ids: [i64]) fails { Error } { conn.with_try { mut c => count_term_uses(mut c, ids)? } }
+    fn snippets() -> Vec<moustache.text.Snippet> fails { Error } { conn.with_try { mut c => load_snippets(mut c)? } }
+    fn save_snippet(s: moustache.text.Snippet) -> i64 fails { Error } { conn.with_try { mut c => save_snippet(mut c, s)? } }
+    fn delete_snippet(id: i64) fails { Error } { conn.with_try { mut c => delete_snippet(mut c, id)? } }
+    fn rules() -> Vec<moustache.text.AppRule> fails { Error } { conn.with_try { mut c => load_rules(mut c)? } }
+    fn save_rule(r: moustache.text.AppRule) fails { Error } { conn.with_try { mut c => save_rule(mut c, r)? } }
+    fn delete_rule(id: str) fails { Error } { conn.with_try { mut c => delete_rule(mut c, id)? } }
+    fn settings() -> Settings fails { Error } { conn.with_try { mut c => load_settings(mut c)? } }
+    fn save_settings(s: Settings) fails { Error } { conn.with_try { mut c => save_settings(mut c, s)? } }
+    fn import_v2(path: str, now: std.time.Timestamp) -> ImportResult fails { Error } { conn.with_try { mut c => import_v2(mut c, path, now)? } }
+}

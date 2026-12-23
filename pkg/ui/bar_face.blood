@@ -1,0 +1,117 @@
+/// What the bar says in each state, as data. The drawing and the window size both come from this.
+namespace moustache.ui
+
+/// An action that the bar shows as a button.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum BarAction { Start, Stop, Cancel, Undo, Retry, RestoreAudio, Copy, OpenSettings, OpenMeeting, KeepRecording, StopMeeting, Close }
+
+pub fn BarAction.label(a: BarAction) -> str {
+    match a {
+        .Start => "Start dictation"
+        .Stop => "Stop"
+        .Cancel => "Cancel"
+        .Undo => "Undo"
+        .Retry => "Retry"
+        .RestoreAudio => "Restore audio"
+        .Copy => "Copy"
+        .OpenSettings => "Open settings"
+        .OpenMeeting => "Open notes"
+        .KeepRecording => "Keep recording"
+        .StopMeeting => "Stop"
+        .Close => "Close"
+    }
+}
+
+pub fn BarAction.message(a: BarAction) -> Msg {
+    match a {
+        .Start => .BarStart
+        .Stop => .BarStop
+        .Cancel | .Close => .BarCancel
+        .Undo | .Retry | .RestoreAudio => .BarRecover
+        .Copy => .BarCopy
+        .OpenSettings => .BarSettings
+        .OpenMeeting => .BarMeeting
+        .KeepRecording => .KeepRecording
+        .StopMeeting => .StopMeeting
+    }
+}
+
+/// The color and the mark of a state. The text always says the same thing in words.
+@derive(Copy, Eq, Show)
+pub enum Mood { Calm, Live, Busy, Good, Trouble }
+
+@derive(Eq)
+pub enum BarFace {
+    /// The window is not visible.
+    Hidden
+    /// A small mark that starts a dictation.
+    Mark
+    /// `clock` is empty when time has no meaning here. `level` is the sound now.
+    Says { mood: Mood, text: str, clock: str, level: Option<f32>, actions: Vec<BarAction> }
+}
+
+pub fn State.bar_face(s: State) -> BarFace {
+    if s.bar is .Meeting { .. } && s.call_end is .Some(seconds) {
+        return says(.Trouble, "The call ended. Recording stops in $seconds s.", [.KeepRecording, .StopMeeting])
+    }
+    match s.bar {
+        .Hidden => .Hidden
+        .Resting => if s.settings.bar.stays || s.drag is .Some(_) { .Mark } else { .Hidden }
+        .Opening => says(.Busy, "Starting the microphone", [])
+        .Listening { trigger, level, elapsed_ms } => .Says {
+            mood: .Live, text: "Listening", clock: length(elapsed_ms), level: .Some(level)
+            // While the user holds the key, a release stops the recording.
+            actions: match trigger { .Hold => [], .HandsFree => [.Stop, .Cancel] }
+        }
+        .Working { waiting } => says(.Busy, if waiting == 0 { "Writing" } else { "Writing, $waiting more in the queue" }, [.Cancel])
+        .Done(.Pasted) => says(.Good, "Pasted", [])
+        .Done(.CopiedOnly) => says(.Good, "Copied. Press Ctrl+V to paste.", [.Copy, .Close])
+        .Cancelled => says(.Calm, "Cancelled", [.Undo, .Close])
+        .Learned { word } => says(.Good, "Learned \"${snippet(word, 32)}\"", [.Undo, .Close])
+        .Problem { message, next } => says(.Trouble, snippet(message, 120), actions_for(next))
+        .Meeting { elapsed_ms, muted, silent } => .Says {
+            mood: if silent { .Trouble } else { .Live }
+            text: if silent { "No sound arrives" } else if muted { "Recording, you are muted" } else { "Recording" }
+            clock: length(elapsed_ms), level: .None
+            actions: if silent { [.OpenMeeting, .OpenSettings, .StopMeeting] } else { [.OpenMeeting, .StopMeeting] }
+        }
+    }
+}
+
+fn says(mood: Mood, move text: str, move actions: Vec<BarAction>) -> BarFace {
+    .Says { mood, text, clock: "", level: .None, actions }
+}
+
+fn actions_for(n: moustache.NextStep) -> Vec<BarAction> {
+    match n {
+        .None => [.Close]
+        .PasteByHand => [.Copy, .Close]
+        .Retry => [.Retry, .Close]
+        .OpenSettings => [.OpenSettings, .Close]
+        .RestoreAudio => [.RestoreAudio, .Close]
+    }
+}
+
+pub const BAR_HEIGHT: f32 = 40.0
+/// The mark has a small shape and a larger area for the pointer.
+pub const MARK: Extent = Extent { w: 56.0, h: 20.0 }
+const LETTER: f32 = 7.4
+const TEXT_LINE: u64 = 46
+
+/// The size of the bar window. It follows the text, so that the window covers no more than it shows.
+pub fn State.bar_extent(s: State) -> Extent {
+    match s.bar_face() {
+        .Hidden | .Mark => MARK
+        .Says { text, clock, level, actions, .. } => {
+            let letters = std.num.min(text.len(), TEXT_LINE)
+            let w = 44.0 + letters.to_f32() * LETTER
+            if !clock.is_empty() { w += 60.0 }
+            if level.is_some() { w += 40.0 }
+            for a in actions { w += a.width() + 6.0 }
+            let lines = (text.len() + TEXT_LINE - 1) / TEXT_LINE
+            Extent { w, h: BAR_HEIGHT + std.num.max(lines, 1).to_f32() * 18.0 - 18.0 }
+        }
+    }
+}
+
+pub fn BarAction.width(a: BarAction) -> f32 { a.label().len().to_f32() * LETTER + 20.0 }

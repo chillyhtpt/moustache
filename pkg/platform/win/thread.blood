@@ -1,0 +1,60 @@
+/// Threads with a message loop, and hidden windows. The keyboard hook and the notification area need both.
+/// Such a thread is a thread of Windows, not a task of Blood.
+namespace moustache.platform
+
+priv const QUIT: u32 = 0x12
+/// `ERROR_NOT_ENOUGH_MEMORY`
+priv const NO_MEMORY: i32 = 8
+/// `ERROR_TIMEOUT`
+priv const TIMED_OUT: i32 = 1_460
+/// 5 seconds
+priv const START_NS: u64 = 5_000_000_000
+
+/// The thread of a layer.
+@derive(Copy)
+priv struct ThreadSlot { thread: Option<MessageThread> = .None }
+
+/// A thread with a message loop.
+@derive(Copy)
+priv struct MessageThread { handle: u64, id: u32 }
+
+/// Ends the thread and waits at most 2 seconds.
+priv fn stop_thread(thread: MessageThread) needs { Kernel32, User32 } {
+    if !(std.os.target() is .Windows) { return }
+    let _ = User32.post_thread_message(thread.id, QUIT, 0, 0)
+    let _ = Kernel32.wait(thread.handle, 2_000)
+    let _ = Kernel32.close_handle(thread.handle)
+}
+
+/// Starts a thread that owns `state` and that sends 0 or an error code to `ready`.
+priv fn start_thread(entry: std.ffi.CFn<fn(u64) -> u32>, state: u64, ready: std.sync.Channel<i32>) -> MessageThread needs { Kernel32, User32 } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let id: u32 = 0
+    let handle = Kernel32.create_thread(0, 0, entry, state, 0, mut id)
+    // The state then stays in memory. This happens only when Windows has no memory for a thread.
+    if handle == 0 { fail last_failure() }
+    let thread = MessageThread { handle, id }
+    let answer = match move ready.recv_timeout(START_NS) { .Ok(code) => code, .Err(_) => TIMED_OUT }
+    if answer != 0 {
+        stop_thread(thread)
+        fail .Windows { code: answer }
+    }
+    thread
+}
+
+priv fn stop_running(running: std.sync.Mutex<ThreadSlot>) needs { Native } {
+    running.with { mut r =>
+        if r.thread is .Some(thread) { stop_thread(thread) }
+        r.thread = .None
+    }
+}
+
+/// Opens a window that is never visible. 0 when Windows refuses.
+priv fn open_window(class: str, procedure: u64) -> u64 needs { Kernel32, User32, Memory } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let name = wide_memory(wide(class))
+    defer { let _ = Kernel32.free(name) }
+    let module = Kernel32.module(0)
+    let _ = User32.register_class(WindowClass { procedure, module, name })
+    User32.create_window(0, wide(class), 0, 0, 0, 0, 0, 0, 0, 0, module, 0)
+}

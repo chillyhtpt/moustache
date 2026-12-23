@@ -1,0 +1,84 @@
+/// Tests that call the native libraries. No model is needed.
+namespace moustache.speech
+
+priv fn no_gemma() -> GemmaConfig { GemmaConfig { model: "/models/gemma.litertlm", cache_dir: "/cache" } }
+
+test "the LiteRT-LM library has the C interface 1.x" {
+    provide { LiteRt } {
+        let major: i32 = 0
+        let minor: i32 = 0
+        let patch: i32 = 0
+        assert LiteRt.version(mut major, mut minor, mut patch) == STATUS_OK
+        assert major == 1
+        assert minor >= 2
+    }
+}
+
+test "Gemma without its file gives ModelMissing" {
+    provide { LiteRt, std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { Gemma.Live(no_gemma()) } {
+            assert (try Gemma.prewarm()) is .Err(.ModelMissing)
+            assert (try Gemma.answer("{}", 8)) is .Err(.ModelMissing)
+            assert Gemma.unload_if_idle() == .Unloaded
+        }
+    }
+}
+
+test "a damaged Gemma file gives an engine error and not a stop" {
+    provide { LiteRt, std.sys.SystemFs, std.sys.Clock.Live } {
+        provide { Gemma.Live(GemmaConfig { model: "/dev/null", cache_dir: "/tmp", backends: [.Cpu] }) } {
+            assert (try Gemma.prewarm()) is .Err(.Engine { .. })
+        }
+    }
+}
+
+test "an engine without a backend gives an engine error" {
+    provide { LiteRt, std.sys.SystemFs, std.sys.Clock.Live } {
+        provide { Gemma.Live(GemmaConfig { model: "/dev/null", cache_dir: "/tmp", backends: [] }) } {
+            assert (try Gemma.prewarm()) is .Err(.Engine { .. })
+        }
+    }
+}
+
+test "Parakeet without its files gives ModelMissing" {
+    provide { Sherpa, std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { Parakeet.Live(ParakeetConfig { folder: "/models/parakeet" }) } {
+            assert (try Parakeet.transcribe([0.0], .None, [])) is .Err(.ModelMissing)
+        }
+    }
+}
+
+test "an empty Parakeet file gives an engine error" {
+    provide { Sherpa, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/encoder.int8.onnx", [])?
+        provide { Parakeet.Live(ParakeetConfig { folder: "/p" }) } {
+            assert (try Parakeet.prewarm()) is .Err(.Engine { .. })
+        }
+    }
+}
+
+test "the speaker models without files give ModelMissing" {
+    provide { Sherpa, std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { Speakers.Live(SpeakersConfig { segmentation: "/s.onnx", voiceprint: "/v.onnx" }) } {
+            assert (try Speakers.turns([0.0], .Unknown)) is .Err(.ModelMissing)
+            assert (try Speakers.voiceprint([0.0])) is .Err(.ModelMissing)
+        }
+    }
+}
+
+test "no sound gives no turns and no voiceprint, also without models" {
+    provide { Sherpa, std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { Speakers.Live(SpeakersConfig { segmentation: "/s.onnx", voiceprint: "/v.onnx" }) } {
+            assert Speakers.turns([], .Unknown)?.is_empty()
+            assert Speakers.voiceprint([])? is .None
+        }
+    }
+}
+
+test "a model is idle after its limit and not before" {
+    assert !is_idle(100, 100, 50)
+    assert !is_idle(100, 149, 50)
+    assert is_idle(100, 150, 50)
+    assert !is_idle(200, 100, 50)
+}

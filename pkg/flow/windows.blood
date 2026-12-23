@@ -1,0 +1,171 @@
+/// Divides a long recording at pauses, so each part fits the engine. No sample is lost: each window starts
+/// a little before the end of the window before it, and `moustache.text.join_windows` removes the double words.
+namespace moustache.flow
+
+/// Frames on each side of a cut that both windows contain: 96 ms.
+priv const MARGIN: u64 = 3
+priv const SMOOTH_RADIUS: u64 = 4
+priv const PAUSE_RADIUS: u64 = 8
+/// A pause of this many frames (352 ms) is the end of a thought.
+priv const PAUSE_FRAMES: u64 = 11
+
+/// Window sizes of one engine, in samples.
+@derive(Copy, Eq)
+pub struct WindowLimits {
+    /// A recording of this length or shorter stays in one window.
+    pub whole: u64
+    /// No window of a longer recording exceeds this.
+    pub longest: u64
+    /// The cut is between these two places in the window.
+    pub earliest_cut: u64
+    pub latest_cut: u64
+}
+
+pub fn WindowLimits.of(engine: moustache.Engine) -> WindowLimits {
+    match engine {
+        .Parakeet => WindowLimits {
+            whole: seconds_of_audio(25), longest: seconds_of_audio(24), earliest_cut: seconds_of_audio(14),
+            latest_cut: seconds_of_audio(22),
+        },
+        // Gemma 4 refuses more than 30 seconds in one request.
+        .Gemma => WindowLimits {
+            whole: seconds_of_audio(30), longest: seconds_of_audio(30), earliest_cut: seconds_of_audio(16),
+            latest_cut: seconds_of_audio(28),
+        },
+    }
+}
+
+priv fn seconds_of_audio(n: u64) -> u64 { n * moustache.SAMPLE_RATE }
+
+/// The samples `start..end` of the recording. `cut` tells how the window ends.
+@derive(Copy, Eq)
+pub struct Window { pub start: u64, pub end: u64, pub cut: moustache.text.Seam }
+
+@derive(Copy)
+priv struct FrameLevel { rms: f32, voice: Voice }
+
+/// Finds the windows while the recording runs. It keeps levels only. The caller keeps the samples.
+pub struct Windower {
+    priv limits: WindowLimits
+    priv frames: Vec<FrameLevel> = []
+    /// The place of the first frame in `frames`.
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+pub fn Windower.new(limits: WindowLimits) -> Windower { Windower { limits } }
+
+/// Takes the next frame. Only the last frame of a recording can be shorter than `FRAME`. `voice` helps to
+/// find a pause and never removes audio.
+pub fn Windower.push(mut w: Windower, frame: [f32], voice: Voice) -> Option<Window>
+requires frame.len() <= FRAME {
+    if frame.is_empty() { return .None }
+    w.frames.push(FrameLevel { rms: rms(frame), voice })
+    w.end += frame.len()
+    if w.frames.len() <= w.limits.longest / FRAME { return .None }
+    .Some(w.split())
+}
+
+/// The last window, or `.None` when all audio is in the windows before it.
+pub fn Windower.finish(mut w: Windower) -> Option<Window> {
+    if w.frames.is_empty() { return .None }
+    w.frames.clear()
+    let window = Window { start: w.start, end: w.end, cut: .Pause }
+    w.start = w.end
+    .Some(window)
+}
+
+priv fn Windower.split(mut w: Windower) -> Window {
+    let (at, cut) = find_cut(w.frames, w.limits)
+    let window = Window { start: w.start, end: std.num.min(w.start + (at + MARGIN) * FRAME, w.end), cut }
+    let used = at - MARGIN
+    w.frames.drop_front(used)
+    w.start += used * FRAME
+    window
+}
+
+/// Divides a complete recording with the energy decision.
+pub fn plan_windows(samples: [f32], limits: WindowLimits) -> Vec<Window> {
+    if samples.is_empty() { return [] }
+    if samples.len() <= limits.whole { return [Window { start: 0, end: samples.len(), cut: .Pause }] }
+    let out: Vec<Window> = []
+    let windower = Windower.new(limits)
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + FRAME, samples.len())
+        let frame = samples[at..end]
+        if windower.push(frame, voice_of(frame)) is .Some(window) { out.push(window) }
+        at = end
+    }
+    if windower.finish() is .Some(window) { out.push(window) }
+    out
+}
+
+@derive(Copy)
+priv struct Run { from: u64, to: u64, quietest: f32 }
+
+/// The frame in the middle of the longest pause between the two limits, or the middle of the range when
+/// there is no pause.
+priv fn find_cut(frames: Vec<FrameLevel>, limits: WindowLimits) -> (u64, moustache.text.Seam) {
+    let first = limits.earliest_cut / FRAME
+    let last = std.num.min(limits.latest_cut / FRAME, frames.len() - 1)
+    let levels = [smooth_level(frames, i) for i in first..=last]
+    let quietest = levels.fold(std.f32.INFINITY) { low, level => low.min(level) }
+    let limit = (quietest * 2.0).max(0.005)
+    let silent = [i for i in 0..levels.len() if levels[i] <= limit && !has_speech_near(frames, first + i)]
+    // Without a frame that is free of speech, the quiet frames are the best places.
+    let places = if silent.is_empty() { [i for i in 0..levels.len() if levels[i] <= limit] } else { silent.clone() }
+    let at = if longest_run(places, levels) is .Some(run) { first + (run.from + run.to) / 2 } else { (first + last) / 2 }
+    let is_pause = quietest <= 0.025 && pause_length(frames, at, quietest, !silent.is_empty()) >= PAUSE_FRAMES
+    (at, if is_pause { .Pause } else { .MidThought })
+}
+
+priv fn smooth_level(frames: Vec<FrameLevel>, i: u64) -> f32 {
+    let from = i - std.num.min(i, SMOOTH_RADIUS)
+    let to = std.num.min(i + SMOOTH_RADIUS, frames.len() - 1)
+    let sum: f32 = 0.0
+    for k in from..=to { sum += frames[k].rms }
+    sum / (to - from + 1).to_f32()
+}
+
+priv fn has_speech_near(frames: Vec<FrameLevel>, i: u64) -> bool {
+    for k in i - std.num.min(i, 2)..=std.num.min(i + 2, frames.len() - 1) {
+        if frames[k].voice is .Speech { return true }
+    }
+    false
+}
+
+/// The longest run of consecutive places. The quieter run wins when two are equally long.
+priv fn longest_run(places: Vec<u64>, levels: Vec<f32>) -> Option<Run> {
+    let best: Option<Run> = .None
+    let i: u64 = 0
+    while i < places.len() {
+        let run = Run { from: places[i], to: places[i], quietest: levels[places[i]] }
+        i += 1
+        while i < places.len() && places[i] == run.to + 1 {
+            run.to = places[i]
+            run.quietest = run.quietest.min(levels[places[i]])
+            i += 1
+        }
+        let better = match best {
+            .None => true,
+            .Some(b) => run.to - run.from > b.to - b.from
+                || (run.to - run.from == b.to - b.from && run.quietest < b.quietest),
+        }
+        if better { best = .Some(run) }
+    }
+    best
+}
+
+/// The longest quiet run near the cut, in frames.
+priv fn pause_length(frames: Vec<FrameLevel>, at: u64, quietest: f32, skip_speech: bool) -> u64 {
+    let limit = (quietest * 2.0).max(0.015)
+    let longest: u64 = 0
+    let length: u64 = 0
+    for k in at - std.num.min(at, PAUSE_RADIUS)..=std.num.min(at + PAUSE_RADIUS, frames.len() - 1) {
+        let quiet = frames[k].rms <= limit && !(skip_speech && frames[k].voice is .Speech)
+        length = if quiet { length + 1 } else { 0 }
+        longest = std.num.max(longest, length)
+    }
+    longest
+}

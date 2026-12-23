@@ -1,0 +1,35 @@
+namespace moustache.store
+
+/// Second `n` of the test clock. Every test uses its own times, so no result depends on the real clock.
+priv fn at(n: i64) -> std.time.Timestamp { std.time.Timestamp { ns: n * 1_000_000_000 } }
+
+priv const DAY_S: i64 = 24 * 60 * 60
+
+priv fn spoken(heard: str) -> NewDictation {
+    NewDictation { app: "notepad.exe", started_by: .Hold, engine: .Gemma, heard: heard.clone(), written: heard.clone(), audio_ms: 1_400, recognize_ms: 95 }
+}
+
+priv fn find(text: str) -> TimelineQuery { TimelineQuery { text: text.clone() } }
+
+/// The text that the user sees for each entry in the list.
+priv fn shown(entries: [Entry]) -> Vec<str> {
+    [match e.content { .Dictation(d) => d.written.clone(), .Meeting(m) => m.title.clone() } for e in entries]
+}
+
+priv fn dictation(id: EntryId) -> Dictation needs { Store } fails { Error } {
+    match Store.entry(id)?.content { .Dictation(d) => d.clone(), .Meeting(_) => fail .NotFound }
+}
+
+priv fn summary(id: EntryId) -> MeetingSummary needs { Store } fails { Error } {
+    match Store.entry(id)?.content { .Meeting(m) => m.clone(), .Dictation(_) => fail .NotFound }
+}
+
+priv fn said(speaker: SpeakerId, start_ms: u64, end_ms: u64, text: str) -> NewSegment {
+    NewSegment { speaker: .Some(speaker), start_ms, end_ms, text: text.clone() }
+}
+
+priv fn texts(m: Meeting) -> Vec<str> { [s.text.clone() for s in m.segments] }
+
+priv fn heard_as(heard: str, written: str) -> moustache.text.Respelling {
+    moustache.text.Respelling { heard: heard.clone(), written: written.clone() }
+}

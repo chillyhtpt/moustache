@@ -1,0 +1,113 @@
+# Measures the speech engines of Moustache 3 on public Dutch recordings (FLEURS, licence CC BY 4.0).
+#
+# It gives the word error rate. The speed is that of the processor of a GitHub computer, not of a normal PC.
+# It publishes nothing. The result is in the summary of the run and in one artifact.
+name: Moustache 3 benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      clips:
+        description: "Number of recordings (at most 364)"
+        type: string
+        default: "120"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_LINUX_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+  FLEURS: https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/nl_nl
+  FLEURS_TEST_SHA256: 304a4b2f1db429bf8c586e94d0097ff3bc641f78150ae0de0b3a6f615919805a
+
+jobs:
+  measure:
+    name: ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [parakeet, gemma]
+    steps:
+      - name: Check out Moustache
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-18 lld-18 llvm-18 ffmpeg
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_LINUX_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)" >> "$GITHUB_PATH"
+
+      - name: Get the libraries and the model
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: python3 .github/scripts/v3_native.py "$ENGINE" "$RUNNER_TEMP/data/models"
+
+      - name: Make one recording of the clips
+        env:
+          CLIPS: ${{ inputs.clips }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o test.tar.gz "$FLEURS/audio/test.tar.gz"
+          echo "$FLEURS_TEST_SHA256  test.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 3 -o test.tsv "$FLEURS/test.tsv"
+          tar -xzf test.tar.gz && rm test.tar.gz
+          python3 - <<'PY'
+          import csv, os, pathlib, subprocess, wave
+          rows = list(csv.reader(open("test.tsv", encoding="utf-8"), delimiter="\t", quoting=csv.QUOTE_NONE))
+          count = max(1, min(int(os.environ["CLIPS"]), len(rows)))
+          chosen = [rows[i * len(rows) // count] for i in range(count)]
+          rate, words = 16000, []
+          with wave.open("dutch.wav", "wb") as out:
+              out.setnchannels(1); out.setsampwidth(2); out.setframerate(rate)
+              for row in chosen:
+                  clip = next(pathlib.Path("test").rglob(row[1]))
+                  out.writeframes(subprocess.run(["ffmpeg", "-v", "error", "-i", str(clip), "-ac", "1", "-ar", str(rate),
+                                                  "-f", "s16le", "-"], check=True, capture_output=True).stdout)
+                  out.writeframes(bytes(2 * rate))
+                  words.append(row[3])
+          pathlib.Path("dutch.txt").write_text("\n".join(words) + "\n", encoding="utf-8")
+          print(count, "clips")
+          PY
+
+      - name: Build the command line
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood build moustache.cli.main -o "$RUNNER_TEMP/moustache-cli"
+
+      - name: Measure
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$PWD/pkg/speech/native/linux/lib"
+          cd "$RUNNER_TEMP"
+          ./moustache-cli --data-dir "$RUNNER_TEMP/data" bench --reference dutch.txt --lang nl --engine "$ENGINE" \
+            --out result.json --transcript-out transcript.txt dutch.wav
+          { echo "## $ENGINE"; echo '```json'; cat result.json; echo; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-${{ matrix.engine }}
+          path: |
+            ${{ runner.temp }}/result.json
+            ${{ runner.temp }}/transcript.txt
+            ${{ runner.temp }}/dutch.txt
+          if-no-files-found: warn
+          retention-days: 14

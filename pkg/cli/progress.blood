@@ -1,0 +1,49 @@
+/// What a long command does now. It goes to standard error, so the result stays clean.
+namespace moustache.cli
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Reading, FindingSpeakers, Transcribing, WritingNotes }
+
+@derive(Copy, Eq)
+pub enum Loudness { Normal, Quiet }
+
+pub shareable service Progress {
+    /// `percent` is for the complete work.
+    fn report(stage: Stage, percent: f64)
+    fn say(line: str)
+}
+
+priv struct ProgressState { last: str = "", started_ns: u64 }
+
+priv fn start_progress() -> std.sync.Mutex<ProgressState> needs { std.sys.Clock } {
+    std.sync.Mutex.new(ProgressState { started_ns: std.sys.Clock.now() })
+}
+
+pub layer Progress.Lines(loudness: Loudness): Progress needs { std.sys.Stdio, std.sys.Clock } {
+    let state: std.sync.Mutex<ProgressState> = start_progress()
+
+    fn report(stage: Stage, percent: f64) {
+        if loudness is .Quiet { return }
+        state.with { mut s =>
+            let elapsed = (std.sys.Clock.now() - s.started_ns).to_f64() / 1_000_000_000.0
+            let line = progress_line(stage, percent, elapsed)
+            if line != s.last {
+                std.sys.Stdio.eprintln(line)
+                s.last = line
+            }
+        }
+    }
+    fn say(line: str) { if loudness is .Normal { std.sys.Stdio.eprintln(line) } }
+}
+
+priv fn progress_line(stage: Stage, percent: f64, elapsed_s: f64) -> str {
+    let name = match stage {
+        .Reading => "Reading the recording",
+        .FindingSpeakers => "Finding who spoke",
+        .Transcribing => "Transcribing",
+        .WritingNotes => "Writing notes",
+    }
+    let left = if percent > 2.0 { elapsed_s * (100.0 - percent) / percent } else { 0.0 }
+    let rest = if left > 1.0 { ", about ${fixed(left, 0)} s left" } else { "" }
+    "$name: ${fixed(percent, 0)}%$rest"
+}

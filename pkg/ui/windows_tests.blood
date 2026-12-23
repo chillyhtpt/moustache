@@ -1,0 +1,32 @@
+namespace moustache.ui
+
+test "Moustache declares the main window and the bar" {
+    let shell = ui.app.Shell.new<Window, Msg>()
+    declare_windows(ready([]), mut shell)
+    assert shell.len() == 2
+}
+
+test "a closed main window stays hidden until the user opens it" {
+    let s = ready([])
+    let _ = s.update(.CloseMain)
+    assert s.main_spec().kind is .Standard { visible: false, .. }
+    let _ = s.update(.OpenMain)
+    assert s.main_spec().kind is .Standard { visible: true, .. }
+}
+
+test "the windows keep their own work and give the other work to the app" {
+    let s = ready([])
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.apply(.Copy("Hello."), mut cmds) == [.Copy("Hello.")]
+    assert cmds.len() == 1
+}
+
+test "a message in the window goes away, and a newer one stays" {
+    let s = ready([])
+    let _ = s.update(.Copy("a"))
+    let _ = s.update(.Copy("b"))
+    let _ = s.update(.NoteTimeout(1))
+    assert s.note is .Some(_)
+    let _ = s.update(.NoteTimeout(2))
+    assert s.note is .None
+}

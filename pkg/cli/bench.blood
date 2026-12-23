@@ -1,0 +1,317 @@
+/// Compares the speech engines on one recording with its correct text, so the user can choose an engine on the
+/// computer that must do the work. Each set-up runs in its own process, because the peak memory is a number of the
+/// complete process.
+namespace moustache.cli
+
+@derive(Eq, std.Json)
+pub struct TermCount { pub term: str, pub reference: u64, pub result: u64 }
+
+@derive(Eq, std.Json)
+pub struct BenchModel { pub id: str, pub bytes_on_disk: u64 }
+
+/// The JSON file of one set-up. The names are those of version 2.
+@derive(Eq, std.Json)
+pub struct BenchResult {
+    pub engine: str
+    pub processor: str
+    pub dictionary: bool
+    pub audio_ms: u64
+    pub models: Vec<BenchModel>
+    pub load_ms: u64
+    pub live_stt_ms: u64
+    pub wer_vs_reference: f64
+    pub term_hits: u64
+    pub term_total: u64
+    pub term_errors: u64
+    pub terms: Vec<TermCount>
+    /// Lines that are in another language than the recording.
+    pub language_switches: Vec<str>
+    /// The memory of the process. The memory of the graphics card is not in it.
+    pub peak_memory_bytes: Option<u64>
+}
+
+pub enum Outcome { Ok(BenchResult), Skipped { note: str }, Failed { note: str } }
+
+pub struct BenchRow { pub setup: str, pub wall_ms: u64, pub outcome: Outcome }
+
+@derive(Eq)
+priv struct Setup { name: str, engine: BenchEngine, dictionary: bool }
+
+priv const SETUPS: [Setup; 4] = [
+    Setup { name: "1-parakeet", engine: .Parakeet, dictionary: false },
+    Setup { name: "2-parakeet-dict", engine: .Parakeet, dictionary: true },
+    Setup { name: "3-gemma", engine: .Gemma, dictionary: false },
+    Setup { name: "4-gemma-dict", engine: .Gemma, dictionary: true },
+]
+
+/// Removes the times and the speaker names of a transcript.
+pub fn clean_reference(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let rest = line.trim()
+        while rest.starts_with("[") && std.text.find_sub_in(rest, 0, rest.len(), "]") is .Some(end) { rest = rest[end + 1..].trim() }
+        if std.text.find_sub_in(rest, 0, rest.len(), ":") is .Some(colon) && is_label(rest[..colon]) { rest = rest[colon + 1..].trim() }
+        if !rest.is_empty() { out.push(rest) }
+    }
+    std.text.join(out, " ")
+}
+
+/// A name of at most 40 bytes and 4 words, without digits at its end as in "12:00".
+priv fn is_label(text: str) -> bool {
+    let words = words_of(text).len()
+    let last = if text.is_empty() { '0' } else { text.byte(text.len() - 1) }
+    text.len() <= 40 && words > 0 && words <= 4 && !(words == 1 && last >= '0' && last <= '9') && !text.contains(".") && !text.contains(",") && !text.contains("?")
+}
+
+/// One term on each line, or "term,misheard". A semicolon and a tab are separators too.
+pub fn read_terms(text: str) -> Vec<moustache.text.Term> {
+    let out: Vec<moustache.text.Term> = []
+    let clean = text.replace("\u{feff}", "").replace(";", ",").replace("\t", ",")
+    for line in clean.lines() {
+        if line.trim_view().starts_with("#") { continue }
+        let cells = [cell.replace("\"", "").trim() for cell in line.split(",")]
+        let term = cells[0].clone()
+        let folded = std.text.lower(term)
+        if term.is_empty() || term.len() > 60 || folded == "term" || out.any({ t => std.text.lower(t.text) == folded }) { continue }
+        let misheard: Option<str> = if cells.len() > 1 && !cells[1].is_empty() { .Some(cells[1].clone()) } else { .None }
+        out.push(moustache.text.Term { text: term, misheard })
+    }
+    out
+}
+
+/// How often each term is in the correct text and in the result. A longer word that starts with the term counts,
+/// because Dutch and German join words.
+pub fn term_counts(reference: str, result: str, terms: [str]) -> Vec<TermCount> {
+    [TermCount { term: t.clone(), reference: count_term(reference, t), result: count_term(result, t) } for t in terms]
+}
+
+priv fn count_term(text: str, term: str) -> u64 {
+    let wanted = std.text.lower(term.trim())
+    let all = std.text.lower(text)
+    if wanted.is_empty() { return 0 }
+    let count: u64 = 0
+    if wanted.contains(" ") {
+        let from: u64 = 0
+        while std.text.find_sub_in(all, from, all.len(), wanted) is .Some(at) {
+            count += 1
+            from = at + wanted.len()
+        }
+        return count
+    }
+    for word in words_of(all) { if word == wanted || (wanted.len() >= 4 && word.starts_with(wanted)) { count += 1 } }
+    count
+}
+
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        let ends = i == text.len() || is_separator(text.byte(i))
+        if !ends { continue }
+        if i > start { out.push(text[start..i].clone()) }
+        start = i + 1
+    }
+    out
+}
+
+/// Bytes of letters outside ASCII are 128 and higher. They are part of a word.
+priv fn is_separator(b: u8) -> bool { b < 128 && !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') }
+
+/// The lines that are not in the main language.
+pub fn language_switches(texts: [str], main: str) -> Vec<str> {
+    [t.clone() for t in texts if moustache.flow.suspicion(t, .None, main) is .Some(.ShortForeign) || moustache.flow.suspicion(t, .None, main) is .Some(.MixedLanguage)]
+}
+
+/// The sounds of the recording: one file, or the two sides of an online meeting from the folder of the app.
+priv fn read_tracks(path: str) -> Vec<Vec<f32>> needs { std.sys.Fs } fails { Fault } {
+    if !(std.sys.Fs.exists("$path/mic.pcm") ?? false) { return [read_sound(path)?.for_speech()] }
+    [pcm_samples(read_file("$path/mic.pcm")?), pcm_samples(read_file("$path/remote.pcm")?)]
+}
+
+/// 16-bit samples with the low byte first.
+priv fn pcm_samples(bytes: [u8]) -> Vec<f32> {
+    [
+        {
+            let raw = bytes[i * 2].to_i32() + bytes[i * 2 + 1].to_i32() * 256
+            (if raw >= 32_768 { raw - 65_536 } else { raw }).to_f32() / 32_768.0
+        }
+        for i in 0..bytes.len() / 2
+    ]
+}
+
+priv fn read_words(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let bytes = read_file(path)?
+    std.text.from_utf8(bytes) catch { _ => fail .BadBenchmark { detail: "This file is not UTF-8 text: $path" } }
+}
+
+priv struct Vocabulary { terms: Vec<moustache.text.Term>, counted: Vec<str> }
+
+priv fn read_vocabulary(o: BenchOptions) -> Vocabulary needs { std.sys.Fs } fails { Fault } {
+    let terms: Vec<moustache.text.Term> = if o.dict is .Some(path) { read_terms(read_words(path)?) } else { [] }
+    let counted = if o.terms is .Some(list) { [t.trim() for t in list.split(",") if !t.trim_view().is_empty()] } else { [t.text.clone() for t in terms] }
+    Vocabulary { terms, counted }
+}
+
+/// One set-up, in this process.
+pub fn measure_engine(o: BenchOptions, engine: moustache.Engine) -> BenchResult
+    needs { SpeechWork, Engines, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let id = model_of(engine)
+    if !Models.installed(id) { fail .ModelMissing(id) }
+    let reference = clean_reference(read_words(o.reference)?)
+    let vocabulary = read_vocabulary(o)?
+    let tracks = read_tracks(o.recording)?
+    let language = language_of(o.lang)
+    let used: Vec<moustache.text.Term> = if o.use_dict { vocabulary.terms.clone() } else { [] }
+    let ear = Ear {
+        engine, spare: .None, language: language.clone(), hints: moustache.text.rank_hotwords(used, []),
+        dictionary: moustache.text.Dictionary.new(used.clone()), remove_fillers: false,
+    }
+    let timer = std.time.Timer.start()
+    Engines.prepare(engine) catch { e => fail .Speech(e) }
+    let load_ms = timer.elapsed_ms()
+
+    timer = std.time.Timer.start()
+    let lines: Vec<Line> = []
+    let longest: u64 = 0
+    for i in 0..tracks.len() {
+        let end_ms = tracks[i].len() / SAMPLES_PER_MS
+        longest = std.num.max(longest, end_ms)
+        ear.hear_piece(tracks[i], Piece { start_ms: 0, end_ms, speaker: i }, mut lines) { done =>
+            Progress.report(.Transcribing, (i.to_f64() + done) / tracks.len().to_f64() * 100.0)
+        }?
+    }
+    let live_stt_ms = timer.elapsed_ms()
+    lines.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    let texts = [l.text.clone() for l in lines]
+    if o.transcript_out is .Some(path) { write_file(path, bench_transcript(lines))? }
+    let text = std.text.join(texts, " ")
+    let terms = term_counts(reference, text, vocabulary.counted)
+    let hits: u64 = 0
+    let total: u64 = 0
+    for t in terms {
+        hits += std.num.min(t.reference, t.result)
+        total += t.reference
+    }
+    BenchResult {
+        engine: engine_name(engine), processor: Engines.processor(engine), dictionary: o.use_dict, audio_ms: longest,
+        models: [BenchModel { id: model_key(id), bytes_on_disk: id.size() }], load_ms, live_stt_ms,
+        wer_vs_reference: rounded(moustache.flow.word_error_rate(reference, text), 4), term_hits: hits, term_total: total, term_errors: total - hits, terms,
+        language_switches: language_switches(texts, moustache.flow.main_language(language, texts)), peak_memory_bytes: std.perf.peak_rss_bytes(),
+    }
+}
+
+priv fn bench_transcript(lines: [Line]) -> str {
+    let out = ""
+    for l in lines { out.push("[${clock(l.start_ms)}] ${l.text}\n") }
+    out
+}
+
+/// All set-ups, one after the other. An engine that is not installed, or that fails, does not stop the others.
+pub fn compare(o: BenchOptions, home: Home) -> Vec<BenchRow> needs { std.sys.Fs, std.sys.Process, Progress } fails { Fault } {
+    // Find a wrong file before the long work starts.
+    if clean_reference(read_words(o.reference)?).is_empty() { fail .BadBenchmark { detail: "The reference has no words." } }
+    let vocabulary = read_vocabulary(o)?
+    if !(std.sys.Fs.exists(o.recording) ?? false) { fail .FileNotFound { path: o.recording.clone() } }
+    std.sys.Fs.make_dir_all(o.out_dir) catch { _ => fail .CannotWrite { path: o.out_dir.clone() } }
+    let program = std.sys.Process.self_path() catch { _ => fail .BadBenchmark { detail: "Moustache cannot start itself again." } }
+    let rows: Vec<BenchRow> = []
+    for setup in SETUPS {
+        if setup.dictionary && vocabulary.terms.is_empty() { continue }
+        Progress.say("Measuring ${setup.name}")
+        rows.push(run_setup(program, setup, o, home)?)
+    }
+    write_file("${o.out_dir}/summary.csv", summary_csv(rows))?
+    write_file("${o.out_dir}/summary.md", summary_markdown(o, rows))?
+    rows
+}
+
+priv fn setup_arguments(setup: Setup, o: BenchOptions, home: Home) -> Vec<str> {
+    let file = "${o.out_dir}/${setup.name}"
+    let args = [
+        "--data-dir", home.root.clone(), "bench", "--reference", o.reference.clone(), "--lang", o.lang.clone(),
+        "--engine", if setup.engine is .Gemma { "gemma" } else { "parakeet" }, "--out", "$file.json", "--transcript-out", "$file.transcript.md",
+    ]
+    if o.dict is .Some(path) { args.append_move(["--dict", path.clone()]) }
+    if o.terms is .Some(list) { args.append_move(["--terms", list.clone()]) }
+    if setup.dictionary { args.push("--use-dict") }
+    args.append_move(["--", o.recording.clone()])
+    args
+}
+
+priv fn run_setup(program: str, setup: Setup, o: BenchOptions, home: Home) -> BenchRow needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let file = "${o.out_dir}/${setup.name}"
+    // An old result must not look like a new one.
+    if std.sys.Fs.exists("$file.json") ?? false { std.sys.Fs.remove("$file.json") catch { _ => fail .CannotWrite { path: "$file.json" } } }
+    let command = std.sys.command(program)
+    command.args = setup_arguments(setup, o, home)
+    let run = std.sys.Process.run_status(command) catch {
+        e => return BenchRow { setup: setup.name.clone(), wall_ms: 0, outcome: .Failed { note: "The program does not start: ${e.kind.message()}" } },
+    }
+    write_file("$file.stderr.log", run.stderr)?
+    let outcome = match run.status {
+        .Code { code: 0 } => read_outcome("$file.json"),
+        .Code { code: 3 } => Outcome.Skipped { note: "The model is not installed." },
+        .Code { code } => Outcome.Failed { note: "Exit status $code. See ${setup.name}.stderr.log." },
+        _ => Outcome.Failed { note: "The program stopped before the end. See ${setup.name}.stderr.log." },
+    }
+    BenchRow { setup: setup.name.clone(), wall_ms: run.elapsed_ms, outcome }
+}
+
+priv fn read_outcome(path: str) -> Outcome needs { std.sys.Fs } {
+    let text = read_words(path) catch { e => return .Failed { note: "The run wrote no result. ${e.message()}" } }
+    .Ok(std.json.decode<BenchResult>(text) catch { e => return .Failed { note: "The result is not correct at byte ${e.at}." } })
+}
+
+priv const COLUMNS: str = "setup,status,models,wall_s,live_stt_s,diarize_s,postcall_s,stop_to_transcript_s,wer,term_errors,language_switches,llm_chunks_rejected,llm_loops,llm_accepted,redecoded,note,term_hits,term_total,load_s,peak_memory_mb,processor"
+priv const HEADINGS: str = "setup | status | models | wall s | live STT s | diarize s | post-call s | stop-to-transcript s | WER | term errors | language switches | LLM chunks rejected | LLM loops | LLM accepted | redecoded | note | term hits | terms in reference | load s | peak memory MB | processor"
+
+@derive(Copy)
+pub enum Look { Csv, Table }
+
+/// The cells in the order of `COLUMNS`. A cell is empty when this program does not measure it: the columns of
+/// version 2 stay, so an old and a new summary fit in one sheet.
+pub fn BenchRow.cells(r: BenchRow, look: Look) -> Vec<str> {
+    let seconds: u64 = if look is .Csv { 2 } else { 1 }
+    let wall = fixed(r.wall_ms.to_f64() / 1_000.0, 1)
+    let (status, note): (str, str) = match r.outcome {
+        .Ok(_) => ("ok", ""),
+        .Skipped { note } => ("skipped", note.clone()),
+        .Failed { note } => ("failed", note.clone()),
+    }
+    let .Ok(b) = r.outcome else {
+        return [r.setup.clone(), status, "", wall, "", "", "", "", "", "", "", "", "", "", "", note, "", "", "", "", ""]
+    }
+    let models = std.text.join(["${m.id} (${m.bytes_on_disk / 1_048_576} MB)" for m in b.models], "; ")
+    let peak = if b.peak_memory_bytes is .Some(bytes) { "${bytes / 1_048_576}" } else { "" }
+    [
+        r.setup.clone(), status, models, wall, fixed(b.live_stt_ms.to_f64() / 1_000.0, seconds), "", "", "", fixed(b.wer_vs_reference, 4),
+        "${b.term_errors}", "${b.language_switches.len()}", "", "", "", "", note, "${b.term_hits}", "${b.term_total}",
+        fixed(b.load_ms.to_f64() / 1_000.0, seconds), peak, b.processor.clone(),
+    ]
+}
+
+pub fn summary_csv(rows: [BenchRow]) -> str {
+    let out = ""
+    out.push(csv_line(COLUMNS.split(",")))
+    for r in rows { out.push(csv_line(r.cells(.Csv))) }
+    out
+}
+
+priv fn csv_line(cells: [str]) -> str {
+    let quoted = ["\"${c.replace("\"", "\"\"")}\"" for c in cells]
+    "${std.text.join(quoted, ",")}\r\n"
+}
+
+pub fn summary_markdown(o: BenchOptions, rows: [BenchRow]) -> str {
+    let out = "# Benchmark summary\n\nMeeting folder: ${o.recording}  \nReference: ${o.reference}  \nLanguage: ${o.lang}  \n\n| $HEADINGS |\n|${"---|".repeat(21)}\n"
+    for r in rows {
+        let cells = [c.replace("|", "/") for c in r.cells(.Table)]
+        for i in 0..cells.len() { if cells[i].is_empty() && i != NOTE { cells[i] = "n/a" } }
+        out.push("| ${std.text.join(cells, " | ")} |\n")
+    }
+    out.push("\nPer-run files: <setup>.json (result), <setup>.transcript.md (transcript), <setup>.stderr.log.\n")
+    out
+}
+
+/// The position of "note" in `COLUMNS`.
+priv const NOTE: u64 = 15

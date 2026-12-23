@@ -1,0 +1,16 @@
+namespace moustache.platform
+
+test "the title of a browser tells the site" {
+    assert browser_domain("chrome.exe", "Inbox (3) - Gmail - Google Chrome") == .Some("mail.google.com")
+    assert browser_domain("MSEDGE.EXE", "Plan - Google Docs") == .Some("docs.google.com")
+    assert browser_domain("firefox.exe", "moustache - GitHub") == .Some("github.com")
+}
+
+test "another program has no site" { assert browser_domain("notepad.exe", "Gmail") == .None }
+
+test "an unknown page has no site" { assert browser_domain("chrome.exe", "News") == .None }
+
+test "the program name is the last part of its path" {
+    assert file_name("C:\\Program Files\\Slack\\slack.exe") == "slack.exe"
+    assert file_name("slack.exe") == "slack.exe"
+}

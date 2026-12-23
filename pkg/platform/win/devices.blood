@@ -1,0 +1,181 @@
+/// The sound devices of Windows through COM. All calls run on the task of the caller.
+namespace moustache.platform
+
+priv const ANY_CONTEXT: u32 = 23
+priv const ACTIVE_DEVICE: u32 = 1
+/// `VT_LPWSTR`
+priv const TEXT_VALUE: u16 = 31
+
+/// Keeps COM ready for each thread of the program. Give the answer to `stop_com`.
+priv fn start_com() -> u64 needs { Ole32 } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let cookie: u64 = 0
+    check_result(Ole32.keep_running(mut cookie))?
+    cookie
+}
+
+priv fn stop_com(cookie: u64) needs { Ole32 } {
+    if !(std.os.target() is .Windows) || cookie == 0 { return }
+    let _ = Ole32.stop_running(cookie)
+}
+
+priv bundle SoundNative = { Kernel32, Ole32, Memory, Com }
+
+/// The list of devices. Release it.
+priv fn open_devices() -> u64 needs { SoundNative } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let devices: u64 = 0
+    check_result(Ole32.create(CLASS_DEVICES, 0, ANY_CONTEXT, IID_DEVICES, mut devices))?
+    devices
+}
+
+/// The device that Windows uses now. Release it.
+priv fn default_device(source: SoundSource, role: SpeakerRole) -> u64 needs { SoundNative } fails { SystemError } {
+    let devices = open_devices()?
+    defer release(devices)
+    let device: u64 = 0
+    check_result(Com.default_endpoint(method(devices, 4), devices, source_flow(source), role_code(role), mut device))?
+    device
+}
+
+/// The chosen device, or the one that Windows uses when the choice is not there. Release it.
+priv fn wanted_device(source: SoundSource, role: SpeakerRole, chosen: Option<str>) -> u64 needs { SoundNative } fails { SystemError } {
+    let .Some(id) = chosen else { return default_device(source, role)? }
+    let devices = open_devices()?
+    defer release(devices)
+    let device: u64 = 0
+    if Com.endpoint_named(method(devices, 5), devices, wide(id), mut device) >= 0 && device != 0 {
+        let state: u32 = 0
+        let _ = Com.number(method(device, 6), device, mut state)
+        if state == ACTIVE_DEVICE { return device }
+        release(device)
+    }
+    default_device(source, role)?
+}
+
+/// Empty when there is no such device.
+priv fn wanted_id(source: SoundSource, role: SpeakerRole, chosen: Option<str>) -> str needs { SoundNative } {
+    let device = match move (try wanted_device(source, role, chosen)) { .Ok(found) => found, .Err(_) => return "" }
+    defer release(device)
+    device_id(device)
+}
+
+priv fn device_id(device: u64) -> str needs { SoundNative } {
+    if !(std.os.target() is .Windows) { return "" }
+    let address: u64 = 0
+    if Com.object(method(device, 5), device, mut address) < 0 { return "" }
+    let id = text_at(address)
+    Ole32.free(address)
+    id
+}
+
+priv fn device_name(device: u64) -> str needs { SoundNative } {
+    if !(std.os.target() is .Windows) { return "" }
+    let store: u64 = 0
+    if Com.object_at(method(device, 4), device, 0, mut store) < 0 { return "" }
+    defer release(store)
+    let value = PropertyValue {}
+    if Com.property(method(store, 5), store, KEY_DEVICE_NAME, mut value) < 0 { return "" }
+    let name = if value.kind == TEXT_VALUE { text_at(value.value) } else { "" }
+    let _ = Ole32.clear(mut value)
+    name
+}
+
+/// All devices that work now. Release each one.
+priv fn active_devices(source: SoundSource) -> Vec<u64> needs { SoundNative } fails { SystemError } {
+    let devices = open_devices()?
+    defer release(devices)
+    let list: u64 = 0
+    check_result(Com.endpoints(method(devices, 3), devices, source_flow(source), ACTIVE_DEVICE, mut list))?
+    defer release(list)
+    let count: u32 = 0
+    check_result(Com.number(method(list, 3), list, mut count))?
+    let out: Vec<u64> = []
+    for i in 0..count {
+        let device: u64 = 0
+        if Com.object_at(method(list, 4), list, i, mut device) >= 0 && device != 0 { out.push(device) }
+    }
+    out
+}
+
+/// Opens an interface of a device. Release it.
+priv fn activate(device: u64, interface: Guid) -> u64 needs { Memory, Com } fails { SystemError } {
+    let out: u64 = 0
+    check_result(Com.activate(method(device, 3), device, interface, ANY_CONTEXT, 0, mut out))?
+    out
+}
+
+/// The processes that use the device now, without Moustache.
+priv fn active_processes(device: u64) -> Vec<u32> needs { SoundNative } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let manager = activate(device, IID_SESSIONS)?
+    defer release(manager)
+    let list: u64 = 0
+    check_result(Com.object(method(manager, 5), manager, mut list))?
+    defer release(list)
+    let count: u32 = 0
+    check_result(Com.number(method(list, 3), list, mut count))?
+    let out: Vec<u32> = []
+    for i in 0..count {
+        let session: u64 = 0
+        if Com.object_at(method(list, 4), list, i, mut session) < 0 { continue }
+        let process = active_process(session)
+        release(session)
+        if process != 0 && process != Kernel32.current_process() && !out.contains(process) { out.push(process) }
+    }
+    out
+}
+
+/// 0 when the session is not active.
+priv fn active_process(session: u64) -> u32 needs { Memory, Com } {
+    let state: u32 = 0
+    if Com.number(method(session, 3), session, mut state) < 0 || state != 1 { return 0 }
+    let detail: u64 = 0
+    if Com.query(method(session, 0), session, IID_SESSION, mut detail) < 0 { return 0 }
+    defer release(detail)
+    let process: u32 = 0
+    let _ = Com.number(method(detail, 14), detail, mut process)
+    process
+}
+
+priv struct ChosenDevice { id: Option<str> = .None }
+
+/// Give this layer to the layers that record, so a new choice works for the next recording.
+pub layer SoundDevices.Live(): SoundDevices needs { Native } {
+    let choice: std.sync.Mutex<ChosenDevice> = std.sync.Mutex.new(ChosenDevice {})
+
+    fn microphones() -> Vec<SoundDevice> fails { SystemError } {
+        let com = start_com()?
+        defer stop_com(com)
+        let out: Vec<SoundDevice> = []
+        for device in active_devices(.Microphone)? {
+            out.push(SoundDevice { id: device_id(device), name: device_name(device) })
+            release(device)
+        }
+        out
+    }
+    fn choose(id: Option<str>) { choice.with { mut c => c.id = id.clone() } }
+    fn chosen() -> Option<str> { choice.with { c => c.id.clone() } }
+    fn microphone_switch() -> MicrophoneSwitch fails { SystemError } {
+        let com = start_com()?
+        defer stop_com(com)
+        let volume = open_volume(choice.with { c => c.id.clone() })?
+        defer release(volume)
+        let muted: u32 = 0
+        check_result(Com.number(method(volume, 15), volume, mut muted))?
+        if muted == 0 { .On } else { .Muted }
+    }
+    fn set_microphone_switch(to: MicrophoneSwitch) fails { SystemError } {
+        let com = start_com()?
+        defer stop_com(com)
+        let volume = open_volume(choice.with { c => c.id.clone() })?
+        defer release(volume)
+        check_result(Com.set_mute(method(volume, 14), volume, if to is .Muted { 1 } else { 0 }, 0))?
+    }
+}
+
+priv fn open_volume(chosen: Option<str>) -> u64 needs { SoundNative } fails { SystemError } {
+    let device = wanted_device(.Microphone, .Standard, chosen)?
+    defer release(device)
+    activate(device, IID_VOLUME)?
+}

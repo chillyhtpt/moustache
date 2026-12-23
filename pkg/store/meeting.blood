@@ -1,0 +1,340 @@
+/// Meetings: the record of the call, its speakers and its transcript.
+namespace moustache.store
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SpeakerId { pub raw: i64 }
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SegmentId { pub raw: i64 }
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CorrectionId { pub raw: i64 }
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum MeetingMode {
+    /// The microphone of the user and the sound of the call.
+    OnlineCall
+    /// One microphone for all persons.
+    InPerson
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Stage {
+    Recording
+    /// The recording ended. The work on the transcript continues.
+    Refining
+    Ready
+    Failed
+}
+
+@derive(Eq)
+pub enum Origin {
+    Live
+    /// The user imported this file. Moustache keeps its name and not the file.
+    File { name: str }
+}
+
+@derive(Eq)
+pub struct MeetingSummary {
+    pub title: str
+    pub mode: MeetingMode
+    pub stage: Stage
+    pub origin: Origin = .Live
+    /// The program of the call.
+    pub app: Option<str> = .None
+    /// `.None` follows the settings.
+    pub language: Option<str> = .None
+    pub ended_at: Option<std.time.Timestamp> = .None
+    pub duration_ms: Option<u64> = .None
+    /// The text that the list shows. Empty during the recording, except in a search.
+    pub excerpt: str = ""
+}
+
+/// Who a speaker is.
+@derive(Copy, Eq)
+pub enum Person { Me, Known(VoiceId), Unknown }
+
+/// How well the voice of a speaker matched.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Certainty { High, Low }
+
+@derive(Eq)
+pub struct Speaker { pub id: SpeakerId, pub label: str, pub person: Person, pub certainty: Certainty }
+
+@derive(Eq)
+pub struct NewSpeaker {
+    pub label: str
+    pub person: Person = .Unknown
+    pub certainty: Certainty = .High
+    /// Empty when no voice was measured.
+    pub voiceprint: Vec<f32> = []
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Channel { Microphone, Call }
+
+@derive(Eq)
+pub struct Segment {
+    pub id: SegmentId
+    pub speaker: Option<SpeakerId>
+    pub channel: Option<Channel>
+    pub start_ms: u64
+    pub end_ms: u64
+    /// The words of the recognizer.
+    pub heard: str
+    /// `heard` with the applied corrections.
+    pub text: str
+    /// Empty when the recognizer gave no times.
+    pub words: Vec<moustache.Word>
+}
+
+@derive(Eq)
+pub struct NewSegment {
+    pub speaker: Option<SpeakerId> = .None
+    pub channel: Option<Channel> = .None
+    pub start_ms: u64
+    pub end_ms: u64
+    pub text: str
+    pub words: Vec<moustache.Word> = []
+}
+
+@derive(Eq)
+pub struct Meeting {
+    pub at: std.time.Timestamp
+    pub summary: MeetingSummary
+    /// Only the user changes these notes.
+    pub user_notes: str
+    pub ai_notes: Vec<AiNote>
+    pub speakers: Vec<Speaker>
+    /// In the order of time, without the hidden segments.
+    pub segments: Vec<Segment>
+    pub corrections: Vec<Correction>
+}
+
+/// The transcript of an audio file, ready to store in one step.
+@derive(Eq)
+pub struct ImportedRecording {
+    pub title: str
+    pub file_name: str
+    pub mode: MeetingMode
+    pub duration_ms: u64
+    pub language: Option<str> = .None
+    pub speakers: Vec<NewSpeaker>
+    pub segments: Vec<RecordedSegment>
+}
+
+/// `speaker` is an index in `ImportedRecording.speakers`. The speaker in `segment` is not used.
+@derive(Eq)
+pub struct RecordedSegment { pub speaker: Option<u64>, pub segment: NewSegment }
+
+priv fn start_meeting(mut c: Connection, title: str, mode: MeetingMode, app: Option<str>, now: std.time.Timestamp) -> EntryId needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        insert_meeting(mut c, now, MeetingSummary { title: title.clone(), mode, stage: .Recording, app: app.clone() }, "")?
+    }?
+}
+
+/// Call this in a transaction, because it writes two rows. The excerpt is not stored.
+priv fn insert_meeting(mut c: Connection, at: std.time.Timestamp, m: MeetingSummary, user_notes: str) -> EntryId needs { std.sys.Fs } fails { Error } {
+    let id = insert(mut c, "INSERT INTO timeline (kind, at_ms) VALUES ('meeting', ?)", [time(at)])?
+    let _ = insert(mut c, """
+        INSERT INTO meetings (id, title, mode, stage, app, source_file, language, ended_ms, duration_ms, user_notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+        int(id), text(m.title), text(name_of(m.mode)), text(name_of(m.stage)), maybe_text(m.app),
+        match m.origin { .Live => .Null, .File(name) => text(name) },
+        maybe_text(m.language),
+        if m.ended_at is .Some(t) { time(t) } else { .Null },
+        if m.duration_ms is .Some(ms) { count(ms) } else { .Null },
+        text(user_notes),
+    ])?
+    EntryId { raw: id }
+}
+
+priv fn save_recording(mut c: Connection, r: ImportedRecording, now: std.time.Timestamp) -> EntryId needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        let id = insert_meeting(mut c, now, MeetingSummary {
+            title: r.title.clone(), mode: r.mode, stage: .Ready, origin: .File(r.file_name.clone()),
+            language: r.language.clone(), ended_at: .Some(now), duration_ms: .Some(r.duration_ms),
+        }, "")?
+        let speakers: Vec<SpeakerId> = []
+        for s in r.speakers { speakers.push(add_speaker(mut c, id, s)?) }
+        for s in r.segments {
+            let speaker = if s.speaker is .Some(i) { speakers.get_cloned(i) } else { Option<SpeakerId>.None }
+            let _ = add_segment(mut c, id, NewSegment { speaker, ..s.segment.clone() })?
+        }
+        id
+    }?
+}
+
+priv fn load_summary(mut c: Connection, id: EntryId, words: [str]) -> MeetingSummary needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut c, """
+        SELECT title, mode, stage, source_file, app, language, ended_ms, duration_ms FROM meetings WHERE id = ?
+        """, [int(id.raw)])?
+    if rows.is_empty() { fail .NotFound }
+    let cells = cells_of(rows[0])
+    let title = cells.text()?
+    let mode = cells.one_of(MeetingMode.values())?
+    let stage = cells.one_of(Stage.values())?
+    let origin: Origin = if cells.maybe_text()? is .Some(name) { .File(name.clone()) } else { .Live }
+    let app = cells.maybe_text()?
+    let language = cells.maybe_text()?
+    let ended_at = cells.maybe_time()?
+    let duration_ms = if cells.maybe_int()? is .Some(ms) { Option<u64>.Some(std.num.max(ms, 0).to_u64()) } else { Option<u64>.None }
+    // The text of a running meeting changes all the time.
+    let excerpt = if stage is .Recording && words.is_empty() { "" } else { meeting_excerpt(mut c, id, words)? }
+    MeetingSummary { title, mode, stage, origin, app, language, ended_at, duration_ms, excerpt }
+}
+
+priv fn load_meeting(mut c: Connection, id: EntryId) -> Meeting needs { std.sys.Fs } fails { Error } {
+    let summary = load_summary(mut c, id, [])?
+    let rows = query(mut c, "SELECT t.at_ms, m.user_notes FROM meetings m JOIN timeline t ON t.id = m.id WHERE m.id = ?", [int(id.raw)])?
+    if rows.is_empty() { fail .NotFound }
+    let cells = cells_of(rows[0])
+    Meeting {
+        at: cells.time()?, summary, user_notes: cells.text()?
+        ai_notes: load_ai_notes(mut c, id)?, speakers: load_speakers(mut c, id)?
+        segments: load_segments(mut c, id)?, corrections: load_corrections(mut c, id)?
+    }
+}
+
+/// The first change to another stage than `Recording` sets the end and the duration.
+priv fn set_stage(mut c: Connection, id: EntryId, stage: Stage, now: std.time.Timestamp) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE meetings SET stage = ? WHERE id = ?", [text(name_of(stage)), int(id.raw)])?
+    if !(stage is .Recording) { end_meetings(mut c, "id = ?2", now, id.raw)? }
+}
+
+/// Meetings that a crash left open become ready. Returns their number.
+priv fn recover_meetings(mut c: Connection, now: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        end_meetings(mut c, "stage IN ('Recording', 'Refining') AND ?2 = 0", now, 0)?
+        change(mut c, "UPDATE meetings SET stage = 'Ready' WHERE stage IN ('Recording', 'Refining')", [])?.to_u64()
+    }?
+}
+
+/// `which` is a fixed condition. It can use `?2` for `value`.
+priv fn end_meetings(mut c: Connection, which: str, now: std.time.Timestamp, value: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = change(mut c, """
+        UPDATE meetings SET
+            duration_ms = COALESCE(duration_ms, MAX(0, COALESCE(ended_ms, ?1) - (SELECT at_ms FROM timeline t WHERE t.id = meetings.id))),
+            ended_ms = COALESCE(ended_ms, ?1)
+        WHERE $which
+        """, [time(now), int(value)])?
+}
+
+priv fn rename_meeting(mut c: Connection, id: EntryId, title: str) needs { std.sys.Fs } fails { Error } {
+    if title.trim_view().is_empty() { fail .Empty }
+    change_one(mut c, "UPDATE meetings SET title = ? WHERE id = ?", [text(title.trim()), int(id.raw)])?
+}
+
+priv fn set_user_notes(mut c: Connection, id: EntryId, notes: str) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE meetings SET user_notes = ? WHERE id = ?", [text(notes), int(id.raw)])?
+}
+
+priv fn set_meeting_language(mut c: Connection, id: EntryId, language: Option<str>) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE meetings SET language = ? WHERE id = ?", [maybe_text(known_language(language)), int(id.raw)])?
+}
+
+/// Version 2 used "auto" for no choice.
+priv fn known_language(language: Option<str>) -> Option<str> {
+    let code = language.clone()?
+    if code.is_empty() || code == "auto" { .None } else { .Some(code) }
+}
+
+priv fn add_speaker(mut c: Connection, meeting: EntryId, s: NewSpeaker) -> SpeakerId needs { std.sys.Fs } fails { Error } {
+    let id = insert(mut c, """
+        INSERT INTO speakers (meeting_id, label, is_me, voice_id, certainty, voiceprint) VALUES (?, ?, ?, ?, ?, ?)
+        """, [
+        int(meeting.raw), text(s.label), flag(s.person is .Me),
+        match s.person { .Known(voice) => int(voice.raw), .Me | .Unknown => .Null },
+        text(name_of(s.certainty)), if s.voiceprint.is_empty() { .Null } else { floats(s.voiceprint) },
+    ])?
+    SpeakerId { raw: id }
+}
+
+/// The user comes first.
+priv fn load_speakers(mut c: Connection, meeting: EntryId) -> Vec<Speaker> needs { std.sys.Fs } fails { Error } {
+    read_speakers(query(mut c, """
+        SELECT id, label, is_me, voice_id, certainty FROM speakers WHERE meeting_id = ? ORDER BY is_me DESC, id
+        """, [int(meeting.raw)])?)?
+}
+
+priv fn load_speaker(mut c: Connection, id: SpeakerId) -> Speaker needs { std.sys.Fs } fails { Error } {
+    let found = read_speakers(query(mut c, "SELECT id, label, is_me, voice_id, certainty FROM speakers WHERE id = ?", [int(id.raw)])?)?
+    if found.is_empty() { fail .NotFound }
+    found[0].clone()
+}
+
+priv fn read_speakers(rows: [bsqlite.OutRow]) -> Vec<Speaker> fails { Error } {
+    let out: Vec<Speaker> = []
+    for row in rows {
+        let cells = cells_of(row)
+        let id = SpeakerId { raw: cells.int()? }
+        let label = cells.text()?
+        let is_me = cells.flag()?
+        let voice = cells.maybe_int()?
+        let person: Person = if is_me { .Me } else if voice is .Some(raw) { .Known(VoiceId { raw }) } else { .Unknown }
+        out.push(Speaker { id, label, person, certainty: cells.one_of(Certainty.values())? })
+    }
+    out
+}
+
+/// Changes the label and nothing else.
+priv fn label_speaker(mut c: Connection, id: SpeakerId, label: str) needs { std.sys.Fs } fails { Error } {
+    if label.trim_view().is_empty() { fail .Empty }
+    change_one(mut c, "UPDATE speakers SET label = ? WHERE id = ?", [text(label.trim()), int(id.raw)])?
+}
+
+priv fn set_voiceprint(mut c: Connection, id: SpeakerId, voiceprint: [f32]) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE speakers SET voiceprint = ? WHERE id = ?", [floats(voiceprint), int(id.raw)])?
+}
+
+/// Removes the speakers without a segment. The user stays.
+priv fn remove_silent_speakers(mut c: Connection, meeting: EntryId) needs { std.sys.Fs } fails { Error } {
+    let _ = change(mut c, """
+        DELETE FROM speakers WHERE meeting_id = ?1 AND is_me = 0
+            AND id NOT IN (SELECT speaker_id FROM segments WHERE meeting_id = ?1 AND speaker_id IS NOT NULL)
+        """, [int(meeting.raw)])?
+}
+
+/// The person who said a segment.
+@derive(Eq)
+pub enum SpeakerChoice {
+    Existing(SpeakerId)
+    /// A speaker of this meeting with this label. Moustache makes one when there is none.
+    Named(str)
+}
+
+/// Gives one segment to another speaker. This does not change a voice profile.
+priv fn move_segment(mut c: Connection, meeting: EntryId, segment: SegmentId, to: SpeakerChoice) -> Speaker needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        let id = match to {
+            .Existing(id) => id
+            .Named(label) => speaker_named(mut c, meeting, label.trim())?
+        }
+        change_one(mut c, """
+            UPDATE segments SET speaker_id = ?1 WHERE id = ?2 AND meeting_id = ?3
+                AND EXISTS (SELECT 1 FROM speakers WHERE id = ?1 AND meeting_id = ?3)
+            """, [int(id.raw), int(segment.raw), int(meeting.raw)])?
+        load_speaker(mut c, id)?
+    }?
+}
+
+priv fn speaker_named(mut c: Connection, meeting: EntryId, label: str) -> SpeakerId needs { std.sys.Fs } fails { Error } {
+    if label.is_empty() { fail .Empty }
+    let rows = query(mut c, "SELECT id FROM speakers WHERE meeting_id = ? AND label = ? COLLATE NOCASE ORDER BY id LIMIT 1", [
+        int(meeting.raw), text(label),
+    ])?
+    if rows.is_empty() { return add_speaker(mut c, meeting, NewSpeaker { label: label.clone() })? }
+    let cells = cells_of(rows[0])
+    SpeakerId { raw: cells.int()? }
+}
+
+@derive(Copy, Eq)
+pub struct SpeakerChange { pub segment: SegmentId, pub speaker: SpeakerId }
+
+/// All changes or none.
+priv fn set_speakers(mut c: Connection, changes: [SpeakerChange]) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        for x in changes {
+            change_one(mut c, "UPDATE segments SET speaker_id = ? WHERE id = ?", [int(x.speaker.raw), int(x.segment.raw)])?
+        }
+    }?
+}

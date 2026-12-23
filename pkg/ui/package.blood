@@ -1,0 +1,19 @@
+/// `moustache.ui`: the bar, the main window and setup. Pure: `update` returns the requests that the
+/// app must do, and `draw` only reads the state. No C. `tests` holds its tests.
+Package {
+    name: "moustache.ui"
+    version: "3.0.0"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "moustache" }
+        Dep { name: "moustache.text" }
+        Dep { name: "moustache.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "ui", include: ["pkg/ui/*.blood"], exclude: ["pkg/ui/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/*_tests.blood"] }
+    ]
+}

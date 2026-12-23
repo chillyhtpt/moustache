@@ -1,0 +1,41 @@
+/// `moustache-cli`: the real layers around `run`.
+namespace moustache.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let line = match move (try parse_line(std.os.args())) { .Ok(l) => l, .Err(usage) => return cli.report(usage) }
+    let home = match move (try find_home(line.data_dir)) {
+        .Ok(h) => h,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            return e.exit_status()
+        },
+    }
+    let models = home.models()
+    // This folder is always there when Gemma can load.
+    let gemma_cache = "$models/${moustache.speech.ModelId.Gemma.folder()}"
+    let processors = processor_count()
+    // Agents read standard error too, and the server of an agent can run for days.
+    let loudness: Loudness = if line.quiet || line.command is .Mcp { .Quiet } else { .Normal }
+    provide { std.Unsafe } { provide {
+        std.sys.Clock.Live
+        moustache.speech.LiteRt
+        moustache.speech.Sherpa
+        moustache.platform.Native
+        moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(models, gemma_cache))
+        moustache.speech.Parakeet.Live(moustache.speech.ParakeetConfig.from_root(models, processors))
+        moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(models, processors))
+        moustache.Recognizer.Live
+        moustache.Polisher.Live
+        moustache.Fetch.Windows
+        moustache.Sha256.Windows
+        Models.InFolder(models)
+        Engines.Live
+        Progress.Lines(loudness)
+    } { run(line, home) } }
+}
+
+/// Windows gives the number of logical processors. More than 8 threads do not make the small models faster.
+fn processor_count() -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "4"
+    std.num.clamp(std.text.parse_u64(text) ?? 4, 1, 8)
+}

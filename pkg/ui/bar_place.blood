@@ -1,0 +1,58 @@
+/// Where the bar is. It sits on an edge of the screen, as small as its contents, so it covers little.
+namespace moustache.ui
+
+const EDGE_GAP: f32 = 10.0
+
+@derive(Copy, Eq)
+pub struct Extent { pub w: f32, pub h: f32 }
+
+/// The top left corner of a bar of this size.
+pub fn bar_origin(place: moustache.store.BarSettings, screen: Screen, size: Extent) -> (f32, f32) {
+    let along = std.num.min(place.anchor_permille, 1_000).to_f32() / 1_000.0
+    match place.edge {
+        .Bottom => (screen.x + between(along * screen.w - size.w / 2.0, screen.w - size.w), screen.y + screen.h - size.h - EDGE_GAP),
+        .Left => (screen.x + EDGE_GAP, screen.y + between(along * screen.h - size.h / 2.0, screen.h - size.h)),
+        .Right => (screen.x + screen.w - size.w - EDGE_GAP, screen.y + between(along * screen.h - size.h / 2.0, screen.h - size.h)),
+    }
+}
+
+fn between(value: f32, most: f32) -> f32 { std.num.max(0.0, std.num.min(value, most)) }
+
+/// The edge and the place that are nearest to a bar with this center.
+pub fn nearest_place(place: moustache.store.BarSettings, screen: Screen, x: f32, y: f32) -> moustache.store.BarSettings {
+    let left = x - screen.x
+    let right = screen.x + screen.w - x
+    let bottom = screen.y + screen.h - y
+    let edge: moustache.store.BarEdge =
+        if bottom <= left && bottom <= right { .Bottom } else if left <= right { .Left } else { .Right }
+    let along = match edge {
+        .Bottom => left / std.num.max(screen.w, 1.0),
+        .Left | .Right => (y - screen.y) / std.num.max(screen.h, 1.0),
+    }
+    moustache.store.BarSettings { edge, anchor_permille: (between(along, 1.0) * 1_000.0).to_u64(), ..place }
+}
+
+/// The place of the bar on the screen, with the drag.
+pub fn State.bar_position(s: State) -> (f32, f32) {
+    let at = bar_origin(s.settings.bar, s.screen, s.bar_extent())
+    let moved = s.drag ?? (0.0, 0.0)
+    (at.0 + moved.0, at.1 + moved.1)
+}
+
+/// The pointer never stands perfectly still. A shorter way than this is a click.
+const CLICK_SLACK: f32 = 4.0
+
+/// The toolkit gives a drag and no click for the bar, so the end of a drag without a move is the click.
+fn State.drop_bar(mut s: State, mut out: Vec<Request>) {
+    let way = s.drag ?? (0.0, 0.0)
+    if std.f32.abs(way.0) < CLICK_SLACK && std.f32.abs(way.1) < CLICK_SLACK {
+        s.drag = .None
+        if s.bar is .Resting { out.push(.BarStart) }
+        return
+    }
+    let at = s.bar_position()
+    let size = s.bar_extent()
+    s.drag = .None
+    s.settings.bar = nearest_place(s.settings.bar, s.screen, at.0 + size.w / 2.0, at.1 + size.h / 2.0)
+    out.push(.SaveSettings(s.settings.clone()))
+}

@@ -1,0 +1,21 @@
+/// Soft delete. An entry stays in the trash for 30 days, and one action brings it back.
+namespace moustache.store
+
+priv fn move_to_trash(mut c: Connection, id: EntryId, now: std.time.Timestamp) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE timeline SET trashed_ms = COALESCE(trashed_ms, ?) WHERE id = ?", [time(now), int(id.raw)])?
+}
+
+priv fn restore(mut c: Connection, id: EntryId) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE timeline SET trashed_ms = NULL WHERE id = ?", [int(id.raw)])?
+}
+
+/// Only an entry in the trash. The other tables follow through their foreign keys.
+priv fn delete_forever(mut c: Connection, id: EntryId) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "DELETE FROM timeline WHERE id = ? AND trashed_ms IS NOT NULL", [int(id.raw)])?
+}
+
+/// Deletes the entries that were in the trash for `TRASH_TIME`. Returns their number.
+priv fn delete_expired(mut c: Connection, now: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { Error } {
+    let limit = to_ms(now) - TRASH_TIME.ns / NS_PER_MS
+    change(mut c, "DELETE FROM timeline WHERE trashed_ms <= ?", [int(limit)])?.to_u64()
+}

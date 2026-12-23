@@ -1,0 +1,178 @@
+/// The timeline: dictations and meetings in one list, and the selected one beside it.
+namespace moustache.ui
+
+const LIST_WIDTH: f32 = 280.0
+
+fn draw_timeline(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.row("timeline", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(LIST_WIDTH), h: .Fill, gap: 8.0 }) { mut v =>
+            plain_field(mut v, p, "search", "Search dictations and meetings", s.timeline.search, |move text| .Search(move text))
+            draw_shelves(s, mut v, p)
+            draw_list(s, mut v, p)
+            v.on_input(|move e| if wheel(e) is .Some(by) { .Send(.Scroll(by)) } else { .Pass })
+        }
+        let style = v.style(ui.Style { clip_children: true, ..card(p) })
+        v.col("detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(18.0, 14.0), gap: 10.0, style }) { mut v =>
+            match s.detail {
+                .Nothing => state_text(mut v, p, "nothing", "Select an entry", "Your words and your meeting notes show here.")
+                .Opening(_) => state_text(mut v, p, "opening", "Loading", "One moment.")
+                .Failed { id, error } => {
+                    state_text(mut v, p, "failed", "Moustache cannot open this entry", advice(error))
+                    button(mut v, p, "again", "Try again", .Quiet, .Open(id))
+                }
+                .Dictation(entry) => draw_dictation(s, mut v, p, entry)
+                .Meeting(m) => draw_meeting(s, mut v, p, m)
+            }
+        }
+        v.on_input(|move e| if s.detail is .Meeting(_) && wheel(e) is .Some(by) { .Send(.ScrollDetail(by)) } else { .Pass })
+    }
+}
+
+fn draw_shelves(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let shelf = s.timeline.shelf
+    v.row("shelves", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        option(mut v, p, "all", "All", shelf is .Timeline, .Shelf(.Timeline))
+        option(mut v, p, "trash", "Trash", shelf is .Trash, .Shelf(.Trash))
+    }
+}
+
+fn draw_list(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let t = s.timeline.clone()
+    if t.loading is .Failed(error) {
+        state_text(mut v, p, "failed", "Moustache cannot read your data", advice(error))
+        button(mut v, p, "again", "Try again", .Quiet, .Reload)
+        return
+    }
+    if t.entries.is_empty() {
+        if t.loading is .Waiting { state_text(mut v, p, "loading", "Loading", "One moment.") } else { draw_empty(s, mut v, p) }
+        return
+    }
+    v.col("list", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let end = std.num.min(t.reel.first + SHOWN_ROWS, t.entries.len())
+        for i in t.reel.first..end {
+            let day = s.clock.day(t.entries[i].at)
+            if i == t.reel.first || day != s.clock.day(t.entries[i - 1].at) {
+                line(mut v, "day $i", day, p.muted, inter(12.0, ui.FACE_SEMIBOLD))
+            }
+            draw_entry(s, mut v, p, t.entries[i])
+        }
+    }
+}
+
+fn draw_empty(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if !s.timeline.search.trim_view().is_empty() {
+        state_text(mut v, p, "empty", "Nothing found", "No dictation or meeting has these words.")
+    } else if s.timeline.shelf is .Trash {
+        state_text(mut v, p, "empty", "The trash is empty", "Deleted entries stay here for 30 days.")
+    } else {
+        state_text(mut v, p, "empty", "Speak in any application", "Hold ${key_label(s.settings.keys.key)} and talk. Moustache types your words.")
+    }
+}
+
+/// The complete row is one button. A screen reader hears its name and not its parts.
+fn draw_entry(s: State, mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry) {
+    let is_open = s.detail.id() == .Some(e.id)
+    let style = v.style(named_only(ui.Style {
+        bg: paint(if is_open { p.hover } else { p.surface }), hover_bg: paint(p.hover), pressed_bg: paint(p.hover)
+        border: paint(if is_open { p.accent } else { p.line }), border_w: 1.0, radius: RADIUS
+    }))
+    v.stack_at("entry", e.id.raw.to_u64(), ui.Box { w: .Fill }) { mut v =>
+        v.button_box("open", s.entry_name(e), .Fill, .Fill, style, .Open(e.id))
+        v.describe(if is_open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.col("looks", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets.xy(10.0, 7.0) }) { mut v =>
+            v.decorative()
+            v.row("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                line(mut v, "time", s.clock.time(e.at), p.muted, inter(12.0, ui.FACE_TABULAR_MONO))
+                line(mut v, "from", source_text(e), p.muted, inter(12.0))
+            }
+            draw_entry_words(mut v, p, e)
+        }
+    }
+}
+
+fn State.entry_name(s: State, e: moustache.store.Entry) -> str {
+    let about = match e.content { .Dictation(d) => snippet(d.written, 90), .Meeting(m) => meeting_title(m) }
+    let state = match e.content { .Dictation(d) => outcome(d), .Meeting(m) => stage_text(m.stage) }
+    let name = "$about, ${source_text(e)}, ${s.clock.time(e.at)}"
+    if state is .Some(text) { "$name, $text" } else { name }
+}
+
+fn draw_entry_words(mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry) {
+    match e.content {
+        .Dictation(d) => {
+            para(mut v, "text", snippet(d.written, 90), p.text, inter(13.0))
+            if outcome(d) is .Some(text) { para(mut v, "outcome", text, p.warn, inter(12.0)) }
+        }
+        .Meeting(m) => {
+            para(mut v, "text", meeting_title(m), p.text, inter(13.0, ui.FACE_SEMIBOLD))
+            if !m.excerpt.is_empty() { para(mut v, "excerpt", snippet(m.excerpt, 90), p.muted, inter(12.0)) }
+            if stage_text(m.stage) is .Some(text) { line(mut v, "stage", text, if m.stage is .Failed { p.warn } else { p.live }, inter(12.0)) }
+        }
+    }
+}
+
+fn source_text(e: moustache.store.Entry) -> str {
+    match e.content {
+        .Dictation(d) => d.domain.clone() ?? app_label(d.app)
+        .Meeting(m) => if m.duration_ms is .Some(ms) { "Meeting, ${length(ms)}" } else { "Meeting" }
+    }
+}
+
+/// `Teams` for `Teams.exe`.
+pub fn app_label(executable: str) -> str {
+    let end = executable.len().saturating_sub(4)
+    if executable.lower().ends_with(".exe") { executable[0..end].clone() } else { executable.clone() }
+}
+
+pub fn meeting_title(m: moustache.store.MeetingSummary) -> str { if m.title.trim_view().is_empty() { "Meeting" } else { m.title.clone() } }
+
+fn stage_text(stage: moustache.store.Stage) -> Option<str> {
+    match stage {
+        .Recording => .Some("Recording")
+        .Refining => .Some("Moustache checks the transcript")
+        .Ready => .None
+        .Failed => .Some("The recording stopped with an error")
+    }
+}
+
+/// What the user must know about a dictation that did not end normally.
+pub fn outcome(d: moustache.store.Dictation) -> Option<str> {
+    if d.delivery is .Some(.CopiedOnly) { return .Some("Copied, not pasted") }
+    match d.polish {
+        .Some(.Skipped(.TooSlow)) => .Some("Not polished: the AI was too slow")
+        .Some(.Skipped(.StillLoading)) => .Some("Not polished: the AI was not ready")
+        .Some(.Skipped(.RejectedAnswer)) => .Some("Not polished: the AI changed the meaning")
+        .Some(.Skipped(.EngineFailed)) => .Some("Not polished: the AI failed")
+        .Some(.Skipped(.TurnedOff)) | .Some(.Applied) | .None => .None
+    }
+}
+
+fn draw_dictation(s: State, mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry) {
+    let .Dictation(d) = e.content else { return }
+    line(mut v, "when", "${s.clock.day(e.at)}, ${s.clock.time(e.at)}, ${source_text(e)}", p.muted, inter(12.0))
+    para(mut v, "words", d.written, p.text, inter(17.0))
+    if outcome(d) is .Some(text) { para(mut v, "outcome", text, p.warn, inter(13.0)) }
+    v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        if e.trashed_at is .Some(_) {
+            button(mut v, p, "restore", "Restore", .Primary, .Untrash(e.id))
+            button(mut v, p, "delete", "Delete forever", .Quiet, .DeleteForever(e.id))
+        } else {
+            button(mut v, p, "copy", "Copy", .Primary, .Copy(d.written.clone()))
+            button(mut v, p, "paste", "Paste again", .Quiet, .PasteAgain(e.id))
+            button(mut v, p, "trash", "Move to trash", .Bare, .Trash(e.id))
+        }
+        button(mut v, p, "close", "Close", .Bare, .CloseDetail)
+    }
+    let rule = v.style(ui.Style { bg: paint(p.line) })
+    v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule })
+    line(mut v, "heard title", "As heard", p.muted, inter(12.0, ui.FACE_SEMIBOLD))
+    if d.heard == d.written {
+        para(mut v, "heard", "The final words are the words as heard.", p.muted, inter(13.0))
+    } else {
+        para(mut v, "heard", d.heard, p.muted, inter(14.0))
+        v.row("heard actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            if e.trashed_at is .None { button(mut v, p, "use heard", "Use these words", .Quiet, .UseHeard) }
+            button(mut v, p, "copy heard", "Copy as heard", .Bare, .Copy(d.heard.clone()))
+        }
+    }
+}

@@ -1,0 +1,146 @@
+/// The complete app without tasks: the real rules, workers, windows state and store on a computer in memory. The test
+/// decides when time passes and when the engines answer.
+namespace moustache.app
+
+const EVERY_MODEL: Models = Models { gemma: true, parakeet: true, speakers: true }
+const STEP_MS: u64 = 50
+
+struct Rig {
+    app: App
+    state: moustache.ui.State
+    recorder: Recorder
+    clerk: Clerk = Clerk {}
+    listener: Listener
+    scribe: Scribe = Scribe {}
+    /// While the engines are slow, their work waits here.
+    slow: bool = false
+    waiting: Vec<SpeechJob> = []
+    said: Vec<str> = []
+    /// Work that is not done yet, in order.
+    todo: Vec<Work> = []
+    /// Work for the owner thread that has no other effect here.
+    passed_keys: u64 = 0
+    has_quit: bool = false
+}
+
+bundle World = { Computer, Recording, Speech, Meetings, Switch, std.sys.Process, std.sys.Clock.TestControl }
+
+fn test_folders() -> moustache.platform.Folders { moustache.platform.Folders { root: "/m", models: "/m/models", data: "/m/data", recovery: "/m/recovery" } }
+
+/// Starts Moustache as `main` does.
+fn open_rig(models: Models) -> Rig needs { World } fails { moustache.store.Error } {
+    moustache.store.Store.save_settings(moustache.store.Settings { setup: .Finished })?
+    let _ = open_store(test_folders())
+    let _ = try moustache.platform.name_lost_recording("/m/recovery")
+    let settings = moustache.store.Store.settings()?
+    let rig = Rig {
+        app: App.new(settings.clone(), test_folders()), state: moustache.ui.State.new(settings, VERSION),
+        recorder: Recorder.new("/m/recovery"), listener: Listener.new("/m/recovery/meeting"),
+    }
+    for request in move rig.state.start() { rig.take(.Ask(move request)) }
+    rig.todo.append_move(rig.app.start())
+    rig.take(.ModelsAre(models))
+    rig.finish_work()
+    rig
+}
+
+/// News makes work, and the work waits for the work before it.
+fn Rig.take(mut r: Rig, move news: News) needs { std.sys.Clock } { r.todo.append_move(r.app.take(time_now(), move news)) }
+fn Rig.take_all(mut r: Rig, move news: Vec<News>) needs { std.sys.Clock } { for item in move news { r.take(move item) } }
+fn Rig.finish_work(mut r: Rig) needs { World } { while r.todo.try_remove(0) is .Some(work) { r.carry(move work) } }
+
+fn Rig.send(mut r: Rig, move news: News) needs { World } {
+    r.take(move news)
+    r.finish_work()
+}
+
+/// The user does something in a window.
+fn Rig.press(mut r: Rig, move msg: moustache.ui.Msg) needs { World } {
+    r.show(move msg)
+    r.finish_work()
+}
+
+fn Rig.show(mut r: Rig, move msg: moustache.ui.Msg) needs { World } {
+    if msg is .Said(text) { r.said.push(text.clone()) }
+    for request in move r.state.update(move msg) {
+        if !(request is .Wait { .. } | .Focus(_)) { r.take(.Ask(move request)) }
+    }
+}
+
+fn Rig.carry(mut r: Rig, move work: Work) needs { World } {
+    match move work {
+        .Tell(msg) => r.show(move msg),
+        .Sound(job) => r.take_all(r.recorder.work(move job)),
+        .Speech(job) => { r.waiting.push(move job); if !r.slow { r.use_engines() } },
+        .Stop(ticket) => Switch.stop(ticket),
+        .Desk(job) => r.take_all(do_desk(move job)),
+        .Data(job) => r.take_all(r.clerk.work(move job)),
+        .Listen(job) => {
+            let news: Vec<News> = []
+            let pages: Vec<ScribeJob> = []
+            r.listener.work(move job, mut news, mut pages)
+            r.follow_listener(move news, move pages)
+        },
+        .Scribe(job) => r.take_all(r.scribe.work(move job)),
+        .PassKey => r.passed_keys += 1,
+        .Quit => r.has_quit = true,
+        .InstallModels | .SaveReport { .. } | .Keys(_) | .ToggleStart => (),
+    }
+}
+
+fn Rig.follow_listener(mut r: Rig, move news: Vec<News>, move pages: Vec<ScribeJob>) needs { World } {
+    r.take_all(move news)
+    for page in move pages { r.take_all(r.scribe.work(move page)) }
+}
+
+/// The engines do the work that waits.
+fn Rig.finish_engines(mut r: Rig) needs { World } {
+    r.use_engines()
+    r.finish_work()
+}
+
+/// Does each job as the speech worker does.
+fn Rig.use_engines(mut r: Rig) needs { World } {
+    while r.waiting.try_remove(0) is .Some(job) {
+        let ticket = job.ticket()
+        if Switch.is_stopped(ticket) { continue }
+        r.take_all(do_speech(move job))
+    }
+}
+
+/// Time passes.
+fn Rig.wait(mut r: Rig, ms: u64) needs { World } {
+    for _ in 0..ms / STEP_MS {
+        std.sys.Clock.TestControl.advance(std.time.millis(STEP_MS.to_i64()))
+        r.take_all(r.recorder.listen())
+        let news: Vec<News> = []
+        let pages: Vec<ScribeJob> = []
+        r.listener.listen(mut news, mut pages)
+        r.follow_listener(move news, move pages)
+        r.finish_work()
+        r.todo.append_move(r.app.tick(time_now()))
+        r.finish_work()
+    }
+}
+
+fn Rig.key(mut r: Rig, signal: moustache.platform.KeySignal) needs { World } { r.send(.Key(moustache.platform.KeyEvent { signal, at: time_now() })) }
+
+/// Holds the key and speaks for this time.
+fn Rig.dictate(mut r: Rig, ms: u64) needs { World } {
+    r.key(.Down)
+    let left = ms
+    while left > 0 {
+        let now = std.num.min(left, 200)
+        Computer.speak(voice(now))
+        r.wait(now)
+        left -= now
+    }
+    r.key(.Up)
+}
+
+/// The dictations in the store, the newest first.
+fn dictations() -> Vec<moustache.store.Dictation> needs { moustache.store.Store } fails { moustache.store.Error } {
+    let out: Vec<moustache.store.Dictation> = []
+    for entry in moustache.store.Store.timeline(moustache.store.TimelineQuery {})? { if entry.content is .Dictation(d) { out.push(d.clone()) } }
+    out
+}

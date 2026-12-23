@@ -1,0 +1,335 @@
+/// Makes a transcript from a sound file: who spoke, the words, and the notes.
+namespace moustache.cli
+
+/// The search for speakers holds the complete recording in memory.
+pub const MOST_MEETING_MS: u64 = 10_800_000
+/// Two turns of one speaker with a shorter pause are one piece.
+priv const JOIN_GAP_MS: u64 = 2_500
+priv const MOST_PIECE_MS: u64 = 25_000
+/// A turn of this length gives a clean voiceprint.
+priv const CLEAN_TURN_MS: u64 = 3_000
+priv const VOICEPRINT_MS: u64 = 30_000
+
+pub struct Request {
+    pub path: str
+    pub mode: Mode = .Meeting
+    pub engine: EngineChoice = .Auto
+    pub language: Option<str> = .None
+    pub title: Option<str> = .None
+    pub notes: NotesChoice = .Off
+    /// The number of speakers, when the user knows it.
+    pub speakers: Option<u64> = .None
+}
+
+/// `speaker` is an index in `Transcription.speakers`.
+@derive(Eq)
+pub struct Line { pub start_ms: u64, pub end_ms: u64, pub speaker: u64, pub text: str }
+
+/// `sources` are indexes in `Transcription.lines`.
+@derive(Eq)
+pub struct NotePoint { pub kind: moustache.store.AiNote.Kind, pub text: str, pub sources: Vec<u64> = [] }
+
+@derive(Eq)
+pub enum Notes {
+    NotAsked
+    Written { points: Vec<NotePoint>, quality: moustache.flow.NotesQuality }
+    /// The transcript is good, but there are no notes.
+    Missing { reason: str }
+}
+
+/// Milliseconds of work.
+@derive(Copy, Eq)
+pub struct Times { pub decode: u64 = 0, pub speakers: u64 = 0, pub recognition: u64 = 0, pub notes: u64 = 0 }
+
+@derive(Eq)
+pub struct Transcription {
+    pub title: str
+    pub file_name: str
+    pub duration_ms: u64
+    pub mode: Mode
+    pub engine: moustache.Engine
+    pub language: Option<str>
+    pub speakers: Vec<moustache.store.NewSpeaker>
+    /// In the order of time.
+    pub lines: Vec<Line>
+    pub notes: Notes
+    pub times: Times
+}
+
+pub bundle SpeechWork = { moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, Models, Progress }
+
+pub fn transcribe(request: Request, profile: Profile) -> Transcription
+    needs { SpeechWork, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let file = read_file(request.path)?
+    let plan = plan_engine(request.engine, profile.speech.engine, request.language)?
+    if request.mode is .Meeting {
+        for id in [moustache.speech.ModelId.Segmentation, moustache.speech.ModelId.Voiceprint] {
+            if !Models.installed(id) { fail .ModelMissing(id) }
+        }
+    }
+    let span = Span { mode: request.mode, notes: request.notes }
+    Progress.report(.Reading, 0.0)
+    let times = Times {}
+    let timer = std.time.Timer.start()
+    let samples = decode_sound(file)?.for_speech()
+    file = []
+    times.decode = timer.elapsed_ms()
+    let duration_ms = samples.len() / SAMPLES_PER_MS
+    if request.mode is .Meeting && duration_ms > MOST_MEETING_MS { fail .TooLongForMeeting }
+
+    timer = std.time.Timer.start()
+    let cast = match request.mode {
+        .Memo => Cast { speakers: [moustache.store.NewSpeaker { label: "Speaker" }], pieces: [Piece { start_ms: 0, end_ms: duration_ms, speaker: 0 }] },
+        .Meeting => find_speakers(samples, request.speakers, profile.voices, span)?,
+    }
+    times.speakers = timer.elapsed_ms()
+
+    timer = std.time.Timer.start()
+    let ear = Ear {
+        engine: plan.first, spare: plan.spare, language: request.language.clone(), hints: moustache.text.rank_hotwords(profile.terms, []),
+        dictionary: moustache.text.Dictionary.new(profile.terms.clone()), remove_fillers: profile.speech.remove_fillers,
+    }
+    let lines: Vec<Line> = []
+    for i in 0..cast.pieces.len() {
+        ear.hear_piece(samples, cast.pieces[i], mut lines) { done =>
+            Progress.report(.Transcribing, span.percent(.Transcribing, (i.to_f64() + done) / cast.pieces.len().to_f64()))
+        }?
+    }
+    times.recognition = timer.elapsed_ms()
+
+    timer = std.time.Timer.start()
+    let notes = if request.notes is .Off || lines.is_empty() { Notes.NotAsked } else { make_notes(lines, cast.speakers, span) }
+    times.notes = timer.elapsed_ms()
+    let title = (request.title ?? "").trim()
+    Transcription {
+        title: if title.is_empty() { default_title(request.path) } else { title }, file_name: file_name(request.path), duration_ms,
+        mode: request.mode, engine: ear.engine, language: request.language.clone(), speakers: cast.speakers, lines, notes, times,
+    }
+}
+
+priv const SAMPLES_PER_MS: u64 = moustache.SAMPLE_RATE / 1_000
+
+/// The share of each stage in the complete work.
+@derive(Copy)
+priv struct Span { mode: Mode, notes: NotesChoice }
+
+priv fn Span.percent(s: Span, stage: Stage, done: f64) -> f64 {
+    let end: f64 = if s.notes is .On { 92.0 } else { 100.0 }
+    let speech_start: f64 = if s.mode is .Meeting { 40.0 } else { 15.0 }
+    let (from, to): (f64, f64) = match stage {
+        .Reading => (0.0, 15.0),
+        .FindingSpeakers => (15.0, 40.0),
+        .Transcribing => (speech_start, end),
+        .WritingNotes => (end, 100.0),
+    }
+    from + (to - from) * done
+}
+
+pub fn file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { start = i + 1 } }
+    path[start..].clone()
+}
+
+/// The file name without its extension.
+pub fn default_title(path: str) -> str {
+    let name = file_name(path)
+    let end = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { end = i } }
+    let title = name[..end].trim()
+    if title.is_empty() { "Imported recording" } else { title }
+}
+
+@derive(Copy, Eq)
+pub struct Piece { start_ms: u64, end_ms: u64, speaker: u64 }
+
+priv struct Cast { speakers: Vec<moustache.store.NewSpeaker>, pieces: Vec<Piece> }
+
+priv fn part_of(samples: [f32], start_ms: u64, end_ms: u64) -> [f32] from { samples } {
+    let start = std.num.min(start_ms * SAMPLES_PER_MS, samples.len())
+    samples[start..std.num.clamp(end_ms * SAMPLES_PER_MS, start, samples.len())]
+}
+
+priv fn has_sound(samples: [f32]) -> bool { moustache.flow.peak(samples) > 0.002 || moustache.flow.rms(samples) > 0.0005 }
+
+priv fn find_speakers(samples: [f32], count: Option<u64>, enrolled: [moustache.flow.EnrolledVoice], span: Span) -> Cast
+    needs { moustache.speech.Speakers, Progress } fails { Fault } {
+    Progress.report(.FindingSpeakers, span.percent(.FindingSpeakers, 0.05))
+    let wanted: moustache.speech.SpeakerCount = if count is .Some(n) && n > 0 { .Exactly(n.to_i32()) } else { .Unknown }
+    let raw = moustache.speech.Speakers.turns(samples, wanted) catch { e => fail .Speech(e) }
+    let found = [moustache.flow.VoiceTurn { start_ms: t.start_ms, end_ms: t.end_ms, cluster: t.voice } for t in raw]
+    let turns = moustache.flow.clean_turns(found)
+    // Quiet speech must not disappear when the model finds nobody.
+    if turns.is_empty() && has_sound(samples) {
+        turns = [moustache.flow.VoiceTurn { start_ms: 0, end_ms: samples.len() / SAMPLES_PER_MS, cluster: 0 }]
+    }
+    Progress.report(.FindingSpeakers, span.percent(.FindingSpeakers, 0.7))
+    let speakers: Vec<moustache.store.NewSpeaker> = []
+    let taken: Vec<u64> = []
+    let unnamed: u64 = 0
+    let clusters: Vec<u64> = []
+    for t in turns { if !clusters.contains(t.cluster) { clusters.push(t.cluster) } }
+    for cluster in clusters {
+        // Without a voiceprint the speaker gets a number. That is no reason to stop.
+        let print = moustache.speech.Speakers.voiceprint(voice_sample(samples, turns, cluster)) ?? .None
+        let person = named_person(print, enrolled, taken)
+        if person is .Some(at) {
+            let e = enrolled[at]
+            taken.push(e.profile)
+            speakers.push(moustache.store.NewSpeaker {
+                label: e.name.clone(), voiceprint: print ?? [],
+                person: if e.owner is .User { .Me } else { .Known(moustache.store.VoiceId { raw: e.profile.to_i64() }) },
+            })
+        } else {
+            unnamed += 1
+            speakers.push(moustache.store.NewSpeaker {
+                label: "Speaker $unnamed", certainty: if enrolled.is_empty() { .High } else { .Low }, voiceprint: print ?? [],
+            })
+        }
+    }
+    let pieces = [Piece { start_ms: p.start_ms, end_ms: p.end_ms, speaker: clusters.index_of(p.speaker) ?? 0 } for p in plan_pieces(turns)]
+    Progress.report(.FindingSpeakers, span.percent(.FindingSpeakers, 1.0))
+    Cast { speakers, pieces }
+}
+
+/// The enrolled voice, as an index in `enrolled`. One person cannot be two speakers.
+priv fn named_person(print: Option<Vec<f32>>, enrolled: [moustache.flow.EnrolledVoice], taken: [u64]) -> Option<u64> {
+    let voice = print?
+    let found = moustache.flow.match_voice(enrolled, voice)?
+    if taken.any({ profile => profile == found.profile }) { return .None }
+    for i in 0..enrolled.len() { if enrolled[i].profile == found.profile { return .Some(i) } }
+    .None
+}
+
+/// Up to 30 seconds of one voice. Short turns count only when there is no long turn.
+priv fn voice_sample(samples: [f32], turns: [moustache.flow.VoiceTurn], cluster: u64) -> Vec<f32> {
+    let least = if turns.any({ t => t.cluster == cluster && t.end_ms >= t.start_ms + CLEAN_TURN_MS }) { CLEAN_TURN_MS } else { 0 }
+    let out: Vec<f32> = []
+    for t in turns {
+        if t.cluster != cluster || t.end_ms < t.start_ms + least { continue }
+        out.append_move(part_of(samples, t.start_ms, t.end_ms).to_vec())
+        if out.len() >= VOICEPRINT_MS * SAMPLES_PER_MS { break }
+    }
+    out.truncate(std.num.min(out.len(), VOICEPRINT_MS * SAMPLES_PER_MS))
+    out
+}
+
+/// Joins near turns of one speaker. `speaker` is still the cluster.
+priv fn plan_pieces(turns: [moustache.flow.VoiceTurn]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for t in turns {
+        if t.end_ms <= t.start_ms { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].speaker == t.cluster && t.start_ms <= out[last - 1].end_ms + JOIN_GAP_MS
+            && t.end_ms <= out[last - 1].start_ms + MOST_PIECE_MS {
+            out[last - 1].end_ms = std.num.max(out[last - 1].end_ms, t.end_ms)
+            continue
+        }
+        out.push(Piece { start_ms: t.start_ms, end_ms: t.end_ms, speaker: t.cluster })
+    }
+    out
+}
+
+/// The recognizer with the words of the user.
+pub struct Ear {
+    engine: moustache.Engine
+    spare: Option<moustache.Engine>
+    language: Option<str>
+    hints: Vec<str>
+    dictionary: moustache.text.Dictionary
+    remove_fillers: bool
+}
+
+/// Adds one line for each window of the piece. `report` gets the share of the piece that is ready.
+pub fn Ear.hear_piece(mut ear: Ear, samples: [f32], piece: Piece, mut lines: Vec<Line>, report: f64 -> () from { report })
+    needs { moustache.Recognizer } fails { Fault } {
+    let sound = part_of(samples, piece.start_ms, piece.end_ms)
+    let windows = moustache.flow.plan_windows(sound, moustache.flow.WindowLimits.of(ear.engine))
+    let seams = Seams {}
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let part = sound[w.start..w.end].to_vec()
+        let _ = moustache.flow.normalize_gain(mut part)
+        let text = ear.words_in(part)?
+        let start_ms = piece.start_ms + w.start / SAMPLES_PER_MS
+        let end_ms = piece.start_ms + w.end / SAMPLES_PER_MS
+        seams.add(moustache.text.Window { text, end: w.cut }, Line { start_ms, end_ms, speaker: piece.speaker, text: "" })
+        report((i + 1).to_f64() / windows.len().to_f64())
+    }
+    lines.append_move(seams.finish())
+}
+
+/// Recognizes one part. When the engine fails, the spare engine does this part and all parts after it.
+pub fn Ear.words_in(mut ear: Ear, part: [f32]) -> str needs { moustache.Recognizer } fails { Fault } {
+    let heard = match move (try moustache.Recognizer.transcribe(ear.engine, part, ear.language, ear.hints)) {
+        .Ok(h) => h,
+        .Err(e) => {
+            let .Some(spare) = ear.spare else { fail .Speech(e) }
+            if e is .Cancelled { fail .Speech(e) }
+            ear.engine = spare
+            ear.spare = .None
+            moustache.Recognizer.transcribe(spare, part, ear.language, ear.hints) catch { second => fail .Speech(second) }
+        },
+    }
+    let text = ear.dictionary.correct(heard.text)
+    if ear.remove_fillers { moustache.text.clean_fillers(text) } else { text }
+}
+
+/// Lines whose texts join as one transcript: two windows share some sound, so words can be there twice.
+priv struct Seams {
+    text: moustache.text.Transcript = moustache.text.Transcript {}
+    /// `text` of a line is empty until `finish`.
+    lines: Vec<Line> = []
+    /// Where each line starts in `text`.
+    starts: Vec<u64> = []
+}
+
+priv fn Seams.add(mut s: Seams, window: moustache.text.Window, move line: Line) {
+    let before = s.text.text.len()
+    s.text.add(window)
+    let now = s.text.text.len()
+    // A join can remove the last period of the line before. The space is then one byte earlier.
+    let start = if before == 0 { 0 } else if now >= before && s.text.text.byte(before - 1) == ' ' { before } else { before + 1 }
+    if now > start {
+        s.lines.push(line)
+        s.starts.push(start)
+    } else if !s.lines.is_empty() {
+        s.lines[s.lines.len() - 1].end_ms = line.end_ms
+    }
+}
+
+priv fn Seams.finish(move s: Seams) -> Vec<Line> {
+    let Seams { text, lines, starts } = move s
+    for i in 0..lines.len() {
+        let end = if i + 1 < lines.len() { starts[i + 1] } else { text.text.len() }
+        lines[i].text = text.text[starts[i]..end].trim()
+    }
+    lines
+}
+
+priv fn make_notes(lines: [Line], speakers: [moustache.store.NewSpeaker], span: Span) -> Notes
+    needs { moustache.Polisher, Models, Progress } {
+    if !Models.installed(.Gemma) { return .Missing { reason: Fault.ModelMissing(.Gemma).message() } }
+    Progress.report(.WritingNotes, span.percent(.WritingNotes, 0.1))
+    let sources = [
+        moustache.flow.NoteSource { id: i, speaker: speakers[lines[i].speaker].label.clone(), text: lines[i].text.clone() } for i in 0..lines.len()
+    ]
+    let notes = match move (try moustache.flow.write_notes(moustache.flow.UserNotes {}, sources)) {
+        .Ok(n) => n,
+        .Err(e) => return .Missing { reason: notes_problem(e) },
+    }
+    let points: Vec<NotePoint> = []
+    for section in notes.sections {
+        if !section.title.is_empty() { points.push(NotePoint { kind: .Heading, text: section.title.clone() }) }
+        for p in section.points { points.push(NotePoint { kind: .Point, text: p.text.clone(), sources: p.sources.clone() }) }
+    }
+    .Written { points, quality: notes.quality }
+}
+
+priv fn notes_problem(e: moustache.flow.NotesError) -> str {
+    match e {
+        .NoTranscript => "The transcript has no words.",
+        .NoUsableAnswer => "The AI model gave no notes that agree with the transcript.",
+        .Engine(reason) => Fault.Speech(reason.clone()).message(),
+    }
+}

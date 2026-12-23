@@ -1,0 +1,120 @@
+/// Gets the model files: resume, check and install. The network and the SHA-256 come from `moustache.platform`.
+namespace moustache.speech
+
+@derive(Copy, Eq, Show)
+pub enum InstallError {
+    Cancelled
+    Network(moustache.FetchError)
+    DiskFull
+    Disk
+    /// The file does not have the expected size or SHA-256. Moustache deleted it.
+    WrongContent
+}
+
+/// Bytes over all files of the model.
+@derive(Copy, Eq, Show)
+pub struct InstallProgress { pub done: u64, pub total: u64 }
+
+priv const READ_BYTES: u64 = 1_048_576
+
+/// Whether each file is there with the correct size.
+pub fn is_installed(files: [ModelFile], root: str) -> bool needs { std.sys.Fs } {
+    for file in files {
+        if size_of_file(file.path(root)) != .Some(file.size) { return false }
+    }
+    true
+}
+
+/// Gets the files that are not there yet, one after the other. A cancelled or interrupted download keeps its
+/// part, and the next call continues there. Cancel the task to stop it.
+pub fn install(files: [ModelFile], root: str, report: |InstallProgress| -> () from { report })
+    needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } fails { InstallError } {
+    let total: u64 = 0
+    for file in files { total += file.size }
+    let before: u64 = 0
+    for file in files {
+        install_file(file, root) { got => report(InstallProgress { done: before + got, total }) }?
+        before += file.size
+        report(InstallProgress { done: before, total })
+    }
+}
+
+/// Deletes the files of the model and the parts of its downloads.
+pub fn uninstall(files: [ModelFile], root: str) needs { std.sys.Fs } fails { InstallError } {
+    for file in files {
+        for path in [file.path(root), part_path(file, root)] {
+            if size_of_file(path) is .Some(_) { std.sys.Fs.remove(path) catch { e => fail disk_error(e) } }
+        }
+    }
+}
+
+priv fn part_path(file: ModelFile, root: str) -> str { "${file.path(root)}.part" }
+
+/// `None` when the file is not there.
+priv fn size_of_file(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match move (try std.sys.Fs.stat(path)) { .Ok(stat) => .Some(stat.len), .Err(_) => .None }
+}
+
+priv fn disk_error(e: std.sys.IoError) -> InstallError {
+    match e.kind { .Other { code } if code == std.os.ENOSPC => .DiskFull, _ => .Disk }
+}
+
+priv fn install_file(file: ModelFile, root: str, report: |u64| -> () from { report })
+    needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } fails { InstallError } {
+    let path = file.path(root)
+    if size_of_file(path) == .Some(file.size) && has_hash(path, file.sha256)? { return }
+    std.sys.Fs.make_dir_all("$root/${file.model.folder()}") catch { e => fail disk_error(e) }
+    let part = part_path(file, root)
+    let have = size_of_file(part) ?? 0
+    if have != file.size { fetch_part(file, part, if have < file.size { have } else { 0 }) { got => report(got) }? }
+    if !has_hash(part, file.sha256)? {
+        std.sys.Fs.remove(part) catch { e => fail disk_error(e) }
+        fail .WrongContent
+    }
+    std.sys.Fs.rename(part, path) catch { e => fail disk_error(e) }
+}
+
+/// Makes the part complete, from position `have`.
+priv fn fetch_part(file: ModelFile, part: str, have: u64, report: |u64| -> () from { report })
+    needs { moustache.Fetch, std.sys.Fs } fails { InstallError } {
+    defer moustache.Fetch.close()
+    let start = moustache.Fetch.open(file.url, have) catch { e => fail .Network(e) }
+    // A server that does not continue sends the complete file.
+    let how: std.sys.OpenHow = if start == have && have > 0 { .Append } else { .Truncate }
+    if start != 0 && start != have { fail .WrongContent }
+    let out = std.sys.Fs.open(part, how) catch { e => fail disk_error(e) }
+    defer std.sys.Fs.close_quiet(move out)
+    let got = start
+    let piece: Vec<u8> = []
+    loop {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        piece.clear()
+        let count = moustache.Fetch.read(mut piece) catch { e => fail .Network(e) }
+        if count == 0 { break }
+        got += count
+        if got > file.size { break }
+        std.sys.Fs.write_all(out, piece) catch { e => fail disk_error(e) }
+        report(got)
+    }
+    if got < file.size { fail .Network(.Interrupted) }
+    std.sys.Fs.sync(out, .Stable) catch { e => fail disk_error(e) }
+}
+
+/// Reads the complete file, so a part from an earlier run is checked too.
+priv fn has_hash(path: str, expected: str) -> bool needs { moustache.Sha256, std.sys.Fs } fails { InstallError } {
+    let file = std.sys.Fs.open(path, .Read) catch { e => fail disk_error(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file) catch { e => fail disk_error(e) }
+    let piece = std.bytes.Bytes.new()
+    let at: u64 = 0
+    moustache.Sha256.begin()
+    while at < size {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        piece.clear()
+        let count = std.sys.Fs.read_at(file, at, std.num.min(READ_BYTES, size - at), mut piece) catch { e => fail disk_error(e) }
+        if count == 0 { break }
+        moustache.Sha256.add(piece.view_of())
+        at += count
+    }
+    moustache.Sha256.finish() == expected
+}

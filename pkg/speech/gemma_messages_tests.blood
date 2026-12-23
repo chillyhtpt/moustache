@@ -1,0 +1,53 @@
+namespace moustache.speech
+
+test "a known language is named in the request" {
+    let prompt = transcription_prompt(.Some("nl-BE"), [])
+    assert prompt.starts_with("Transcribe the following speech segment in Dutch into Dutch text.\n\nFollow these")
+    assert prompt.contains("with no newlines.\n* When transcribing numbers")
+}
+
+test "an unknown language gives the original-language request" {
+    let expected = "Transcribe the following speech segment in its original language.\n\n"
+    assert transcription_prompt(.None, []).starts_with(expected)
+    assert transcription_prompt(.Some("xx"), []).starts_with(expected)
+}
+
+test "hints come last and empty hints are skipped" {
+    let prompt = transcription_prompt(.None, ["Daisugi", "  ", " Snijders "])
+    assert prompt.ends_with("when the speaker says them: Daisugi, Snijders.\n")
+    assert !transcription_prompt(.None, [" "]).contains("spellings")
+}
+
+test "at most forty hints go to the model" {
+    let hints = ["w$i." for i in 0..60]
+    let prompt = transcription_prompt(.None, hints)
+    assert prompt.contains("w39.")
+    assert !prompt.contains("w40.")
+}
+
+test "the sound comes after the text in the message" {
+    let json = speech_message("Say \"it\"", [])
+    assert json.starts_with("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Say \\\"it\\\"\"},{\"type\":\"audio\",\"blob\":\"UklGR")
+}
+
+test "a rewrite sends the instructions before the text" {
+    assert rewrite_message(" Clean it. ", "hello")
+        == "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Clean it.\\n\\nhello\"}]}"
+}
+
+test "a streamed message gives its words with their spaces" {
+    assert answer_text("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\" two\"}]}") == " two"
+    assert answer_text("{\"role\":\"assistant\"}") == ""
+    assert answer_text("plain") == "plain"
+    assert answer_text("") == ""
+}
+
+test "a transcription is one line" {
+    assert one_line(" one\n two  three ") == "one two three"
+}
+
+test "a language tag gives its first part in lower case" {
+    assert primary_language("NL_be") == "nl"
+    assert primary_language("zh-Hant-TW") == "zh"
+    assert primary_language("en") == "en"
+}

@@ -1,0 +1,50 @@
+/// The result of one Parakeet decode, and the word timings that Moustache makes from its pieces.
+namespace moustache.speech
+
+/// The JSON of sherpa-onnx. It has more keys; the reader skips them.
+@derive(Eq, std.Json)
+priv struct Decoded {
+    text: str = ""
+    lang: str = ""
+    tokens: Vec<str> = []
+    /// Start of each piece, in seconds.
+    timestamps: Vec<f64> = []
+}
+
+/// The length of a piece when the model does not give it: one frame of the encoder.
+priv const PIECE_MS: u64 = 80
+
+priv fn to_ms(seconds: f64) -> u64 { (seconds.max(0.0) * 1_000.0).round().to_u64() }
+
+/// A piece that starts with a space or with U+2581 starts a word.
+priv fn starts_word(piece: str) -> bool { piece.starts_with(" ") || piece.starts_with(WORD_START) }
+
+/// Joins the pieces to words. `durations` is empty when the model gives none.
+priv fn words_of(d: Decoded, durations: [f32]) -> Vec<moustache.Word> {
+    let out: Vec<moustache.Word> = []
+    for i in 0..std.num.min(d.tokens.len(), d.timestamps.len()) {
+        let piece = d.tokens[i]
+        let start = to_ms(d.timestamps[i])
+        let length = if i < durations.len() { to_ms(durations[i].to_f64()) } else { PIECE_MS }
+        let text = std.text.replace(piece, WORD_START, " ").trim()
+        if starts_word(piece) || out.is_empty() {
+            out.push(moustache.Word { text, start_ms: start, end_ms: start + length })
+        } else {
+            let last = out.len() - 1
+            out[last].text.push(text)
+            out[last].end_ms = start + length
+        }
+    }
+    out.retain { w => !w.text.is_empty() }
+    out
+}
+
+/// The language of the model, or else the language that the caller asked for.
+priv fn heard_of(d: Decoded, durations: [f32], asked: Option<str>) -> moustache.Heard {
+    let own = d.lang.trim()
+    moustache.Heard {
+        text: d.text.trim(),
+        language: if own.is_empty() { asked.clone() } else { .Some(own) },
+        words: words_of(d, durations),
+    }
+}

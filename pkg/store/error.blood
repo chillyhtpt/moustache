@@ -1,0 +1,34 @@
+/// What can go wrong, in terms the user can act on.
+namespace moustache.store
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The row is not there, or it is of another kind.
+    NotFound
+    /// A name or text is necessary, and it is empty.
+    Empty
+    /// Another program uses the file.
+    Busy
+    DiskFull
+    /// The file system refused to read or write.
+    Disk
+    /// The file is not a database, or its contents are not correct.
+    Damaged
+    /// A later version of Moustache wrote the file.
+    NewerVersion
+    /// Moustache 2.4.9 did not upgrade the version 2 file yet. Start it one time.
+    OlderVersion
+    /// The database engine refused a statement. This is a defect in this package.
+    Rejected
+}
+
+priv fn error_of(e: bsqlite.Error) -> Error {
+    match e {
+        .Busy => .Busy
+        .Full => .DiskFull
+        .Io | .Truncated | .BrokenPipe | .NotFound => .Disk
+        .Corrupt | .InvalidHeader => .Damaged
+        .Unsupported | .Sql { .. } | .Usage | .Ambiguous | .IntegerOverflow | .ResourceLimit |
+        .Constraint | .Mismatch | .Transaction => .Rejected
+    }
+}

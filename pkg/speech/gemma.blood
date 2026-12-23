@@ -1,0 +1,214 @@
+/// The Gemma 4 E2B engine: load, prewarm, answer, cancel and unload. `Recognizer.Live` and `Polisher.Live`
+/// share one loaded model through this service.
+namespace moustache.speech
+
+/// Where the language part of the model runs. The audio encoder always runs on the CPU.
+@derive(Copy, Eq, Show)
+pub enum Backend { Gpu, Cpu }
+
+@derive(Eq)
+pub struct GemmaConfig {
+    /// Path of `gemma-4-E2B-it.litertlm`.
+    pub model: str
+    /// Folder for the compiled GPU programs. It makes the next load faster.
+    pub cache_dir: str
+    /// Tried in this order.
+    pub backends: Vec<Backend> = [.Gpu, .Cpu]
+    /// Tokens for one request and its answer together.
+    pub context_tokens: i32 = 8_192
+    /// The model leaves the memory after this time without a request.
+    pub idle_ns: u64 = 420_000_000_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum GemmaState { Unloaded, Loaded { backend: Backend } }
+
+pub shareable service Gemma {
+    /// Loads the model, so the first answer comes faster.
+    fn prewarm() fails { moustache.SpeechError }
+    /// Answers one message (JSON). Loads the model first if necessary. Cancel the task to stop it.
+    fn answer(message: str, most_tokens: i32) -> str fails { moustache.SpeechError }
+    /// Call it from time to time. It unloads a model that was idle for `GemmaConfig.idle_ns`.
+    fn unload_if_idle() -> GemmaState
+    fn unload()
+}
+
+@derive(Copy)
+priv struct GemmaSlot { engine: Option<Handle> = .None, backend: Backend = .Cpu, used_ns: u64 = 0 }
+
+pub layer Gemma.Live(config: GemmaConfig): Gemma needs { LiteRt, std.sys.Fs, std.sys.Clock } {
+    let slot: std.sync.Mutex<GemmaSlot> = std.sync.Mutex.new(GemmaSlot {})
+    defer release_slot(slot)
+
+    fn prewarm() fails { moustache.SpeechError } {
+        slot.with_try { mut s => let _ = ready_engine(mut s, config)? }
+    }
+    fn answer(message: str, most_tokens: i32) -> str fails { moustache.SpeechError } {
+        slot.with_try { mut s =>
+            let engine = ready_engine(mut s, config)?
+            defer s.used_ns = std.sys.Clock.now()
+            run_message(engine, message, most_tokens)?
+        }
+    }
+    fn unload_if_idle() -> GemmaState {
+        slot.with { mut s =>
+            if is_idle(s.used_ns, std.sys.Clock.now(), config.idle_ns) { delete_engine(mut s) }
+            state_of(s)
+        }
+    }
+    fn unload() { slot.with { mut s => delete_engine(mut s) } }
+}
+
+priv fn is_idle(used_ns: u64, now_ns: u64, limit_ns: u64) -> bool { now_ns > used_ns && now_ns - used_ns >= limit_ns }
+
+priv fn state_of(slot: GemmaSlot) -> GemmaState {
+    if slot.engine is .None { .Unloaded } else { .Loaded { backend: slot.backend } }
+}
+
+priv fn release_slot(slot: std.sync.Mutex<GemmaSlot>) needs { LiteRt } { slot.with { mut s => delete_engine(mut s) } }
+
+priv fn delete_engine(mut slot: GemmaSlot) needs { LiteRt } {
+    let .Some(engine) = slot.engine else { return }
+    LiteRt.engine_delete(engine)
+    slot.engine = .None
+}
+
+priv fn ready_engine(mut slot: GemmaSlot, config: GemmaConfig) -> Handle
+    needs { LiteRt, std.sys.Fs, std.sys.Clock } fails { moustache.SpeechError } {
+    slot.used_ns = std.sys.Clock.now()
+    if slot.engine is .Some(engine) { return engine }
+    require_model(config.model)?
+    let engine = load_engine(mut slot, config)?
+    slot.used_ns = std.sys.Clock.now()
+    engine
+}
+
+/// `ModelMissing` when the file is not there.
+priv fn require_model(path: str) needs { std.sys.Fs } fails { moustache.SpeechError } {
+    let there = std.sys.Fs.exists(path) ?? false
+    if !there { fail .ModelMissing }
+}
+
+/// Tries each backend. The error is the error of the last one.
+priv fn load_engine(mut slot: GemmaSlot, config: GemmaConfig) -> Handle needs { LiteRt } fails { moustache.SpeechError } {
+    let _ = LiteRt.log_level(LOG_SILENT)
+    let detail = "no backend is configured"
+    for backend in config.backends {
+        match move (try open_engine(config, backend)) {
+            .Ok(engine) => {
+                slot.engine = .Some(engine)
+                slot.backend = backend
+                return engine
+            },
+            .Err(LiteRtError { detail: why, .. }) => detail = why,
+        }
+    }
+    fail .Engine { detail }
+}
+
+/// A call that did not give status 0. `detail` is the text of the library, without user data.
+@derive(Eq)
+priv struct LiteRtError { status: i32, detail: str }
+
+priv fn checked(status: i32) needs { LiteRt } fails { LiteRtError } {
+    if status == STATUS_OK { return }
+    let why = text_of(LiteRt.last_error())
+    fail LiteRtError { status, detail: if why.is_empty() { "LiteRT-LM status $status" } else { why } }
+}
+
+/// The object that `make` creates.
+@inline
+priv fn created(make: |mut Option<Handle>| -> i32 from { make }) -> Handle needs { LiteRt } fails { LiteRtError } {
+    let out: Option<Handle> = .None
+    checked(make(mut out))?
+    out ?? { fail LiteRtError { status: STATUS_INTERNAL, detail: "LiteRT-LM gave no object" } }
+}
+
+/// A path or a message with a zero byte cannot go to a C function.
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { LiteRtError } {
+    std.ffi.CStr.from_str(text) catch { _ => fail LiteRtError { status: STATUS_BAD_ARGUMENT, detail: "the text contains a zero byte" } }
+}
+
+priv fn open_engine(config: GemmaConfig, backend: Backend) -> Handle needs { LiteRt } fails { LiteRtError } {
+    provide { std.mem.Arena } {
+        let main = match backend { .Gpu => c"gpu", .Cpu => c"cpu" }
+        let settings = created { mut out => LiteRt.settings_create(c_text(config.model)?, main, .None, .Some(c"cpu"), mut out) }?
+        defer LiteRt.settings_delete(settings)
+        checked(LiteRt.settings_max_tokens(settings, config.context_tokens))?
+        checked(LiteRt.settings_cache_dir(settings, c_text(config.cache_dir)?))?
+        let engine = created { mut out => LiteRt.engine_create(settings, mut out) }?
+        engine
+    }
+}
+
+/// Opens a conversation with its own limits, without reasoning text, and with the most probable words.
+priv fn open_conversation(engine: Handle, most_tokens: i32) -> Handle needs { LiteRt } fails { LiteRtError } {
+    let sampler = created { mut out => LiteRt.sampler_create(SAMPLER_GREEDY, mut out) }?
+    defer LiteRt.sampler_delete(sampler)
+    let session = created { mut out => LiteRt.session_create(mut out) }?
+    defer LiteRt.session_delete(session)
+    checked(LiteRt.session_max_output(session, most_tokens))?
+    checked(LiteRt.session_sampler(session, sampler))?
+    let thinking = created { mut out => LiteRt.thinking_create(mut out) }?
+    defer LiteRt.thinking_delete(thinking)
+    checked(LiteRt.thinking_enable(thinking, false))?
+    let config = created { mut out => LiteRt.config_create(mut out) }?
+    defer LiteRt.config_delete(config)
+    checked(LiteRt.config_session(config, session))?
+    checked(LiteRt.config_thinking(config, thinking))?
+    let conversation = created { mut out => LiteRt.conversation_create(engine, config, mut out) }?
+    conversation
+}
+
+priv fn run_message(engine: Handle, message: str, most_tokens: i32) -> str
+    needs { LiteRt } fails { moustache.SpeechError } {
+    try {
+        let conversation = open_conversation(engine, most_tokens)?
+        defer LiteRt.conversation_delete(conversation)
+        stream_answer(conversation, message)?
+    } catch {
+        LiteRtError { status, detail } => if status == STATUS_CANCELLED { fail .Cancelled } else { fail .Engine { detail } }
+    }
+}
+
+/// How long a cancel can wait while the model gives no text.
+priv const CANCEL_CHECK_NS: u64 = 20_000_000
+
+/// Sends the message and joins the streamed pieces. When the task of the caller is cancelled, the same
+/// thread tells the library to stop, so two calls never overlap. It looks at the task itself, because
+/// `Channel.recv` in Blood 0.0.19 does not always wake for a cancelled task.
+priv fn stream_answer(conversation: Handle, message: str) -> str needs { LiteRt } fails { LiteRtError } {
+    let pieces = std.sync.Channel.unbounded<Piece>()
+    defer std.sync.Channel.release(move pieces)
+    let inbox = match move std.hot.try_box_new_shared(pieces.sink()) {
+        .Ok(handle) => handle,
+        .Err(sink) => {
+            std.sync.Sink.release(move sink)
+            fail LiteRtError { status: STATUS_INTERNAL, detail: "too many requests at the same time" }
+        },
+    }
+    defer close_inbox(inbox)
+    provide { std.mem.Arena } {
+        checked(LiteRt.conversation_send(conversation, c_text(message)?, .None, .None, LiteRt.on_chunk_entry(), inbox))?
+    }
+    // The library uses the inbox until the stream ends.
+    defer { let _ = LiteRt.conversation_wait(conversation) }
+    let answer = ""
+    loop {
+        if std.tasks.scope_cancelled() {
+            let _ = LiteRt.conversation_cancel(conversation)
+            fail LiteRtError { status: STATUS_CANCELLED, detail: "" }
+        }
+        match move pieces.recv_timeout(CANCEL_CHECK_NS) {
+            .Ok(.Text(json)) => answer.push(answer_text(json)),
+            .Ok(.Done) => return answer,
+            .Ok(.Stopped { status, detail }) => fail LiteRtError { status, detail },
+            .Err(_) => (),
+        }
+    }
+}
+
+/// The library does not call back any more, so nobody else holds the handle.
+priv fn close_inbox(inbox: u64) {
+    if move std.hot.try_box_into_inner<std.sync.Sink<Piece>>(inbox) is .Some(sink) { std.sync.Sink.release(move sink) }
+}

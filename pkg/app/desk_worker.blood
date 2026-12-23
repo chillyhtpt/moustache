@@ -1,0 +1,45 @@
+/// The clipboard and the windows of other applications.
+namespace moustache.app
+
+pub enum DeskJob {
+    Paste { id: u64, target: moustache.Target, text: str, into: moustache.store.PasteInto, after: moustache.text.AfterPaste }
+    Copy { id: u64, text: str }
+    /// Pastes the words of an entry. Without a target they go to the clipboard only.
+    PasteAgain { target: Option<moustache.Target>, text: str }
+    CopyText(str)
+    ShowFolder(str)
+}
+
+pub fn do_desk(move job: DeskJob) -> Vec<News> needs { moustache.Desktop, std.sys.Process } {
+    match move job {
+        .Paste { id, target, text, into, after } => match (try paste(target, text, into, after)) {
+            .Ok(_) => [.Session(.Pasted { id })],
+            .Err(error) => [.Session(.PasteFailed { id, error })],
+        },
+        .Copy { id, text } => match (try moustache.Desktop.copy(text)) {
+            .Ok(_) => [.Session(.Copied { id })],
+            .Err(_) => [.Session(.CopyFailed { id })],
+        },
+        .PasteAgain { target, text } => {
+            if target is .Some(t) && (try moustache.Desktop.paste(t, text)) is .Ok(_) { return [.Tell(.Said("Pasted."))] }
+            if (try moustache.Desktop.copy(text)) is .Ok(_) { [.Tell(.Said("Copied. Press Ctrl+V to paste."))] } else { [clipboard_is_busy()] }
+        },
+        .CopyText(text) => if (try moustache.Desktop.copy(text)) is .Ok(_) { [] } else { [clipboard_is_busy()] },
+        .ShowFolder(path) => {
+            let command = std.sys.command("explorer.exe")
+            command.args.push(path.clone())
+            // Explorer gives status 1 also when the folder opens.
+            if (try std.sys.Process.run_status(command)) is .Ok(_) { [] } else { [.Tell(.Said("The folder did not open. It is $path"))] }
+        },
+    }
+}
+
+priv fn clipboard_is_busy() -> News { .Tell(.Said("The clipboard is busy. Try again.")) }
+
+priv fn paste(target: moustache.Target, text: str, into: moustache.store.PasteInto, after: moustache.text.AfterPaste)
+    needs { moustache.Desktop } fails { moustache.DesktopError } {
+    let place = match into { .FirstWindow => target.clone(), .CurrentWindow => moustache.Desktop.target()? }
+    moustache.Desktop.paste(place, text)?
+    // The words are there, so a lost focus now is not a failed paste.
+    if after is .PressEnter { let _ = try moustache.Desktop.press_enter(place) }
+}

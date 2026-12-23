@@ -1,0 +1,29 @@
+namespace moustache.text
+
+priv fn is_sorted(table: [str]) -> bool {
+    for i in 1..table.len() {
+        if !(table[i - 1].cmp(table[i]) is .Less) { return false }
+    }
+    true
+}
+
+test "every word table is in byte order without repeats" {
+    assert is_sorted(COMMON_ENGLISH)
+    assert is_sorted(COMMON_DUTCH)
+    assert is_sorted(CONTINUATION_ENGLISH)
+    assert is_sorted(CONTINUATION_DUTCH)
+    assert is_sorted(CONNECTOR_ENGLISH)
+    assert is_sorted(CONNECTOR_DUTCH)
+    assert is_sorted(STOPWORDS)
+    assert is_sorted(FILLERS)
+}
+
+test "common words are found in English and Dutch in any case" {
+    assert is_common_word("the")
+    assert is_common_word(" Berry ")
+    assert is_common_word("lijn")
+    assert is_common_word("ÉÉN")
+    assert is_common_word("Patiënt")
+    assert !is_common_word("Supabase")
+    assert !is_common_word("")
+}

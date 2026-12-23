@@ -1,0 +1,271 @@
+/// Recording through WASAPI. There is no thread: the caller asks for the sound, and Windows keeps the last two
+/// seconds. A line gives 16 kHz mono sound. In a meeting it has no gaps, also when the device changes.
+namespace moustache.platform
+
+/// Two seconds in units of 100 ns.
+priv const BUFFER_TIME: i64 = 20_000_000
+/// `AUDCLNT_BUFFERFLAGS_SILENT`: the data has no meaning.
+priv const SILENT_PACKET: u32 = 2
+
+/// An open device.
+@derive(Eq)
+priv struct SoundStream { client: u64, capture: u64, device: str }
+
+priv struct SoundLine {
+    source: SoundSource
+    gaps: Gaps
+    role: SpeakerRole
+    chosen: Option<str>
+    stream: Option<SoundStream>
+    downsampler: Downsampler
+    clock: SilenceClock
+    watch: SilenceWatch
+    started_ns: u64
+    checked_ns: u64
+    /// The time of the last packet, or of the last error.
+    heard_ns: u64
+}
+
+priv fn open_stream(source: SoundSource, role: SpeakerRole, chosen: Option<str>) -> SoundStream needs { SoundNative } fails { SystemError } {
+    let device = wanted_device(source, role, chosen)?
+    defer release(device)
+    let client = activate(device, IID_CLIENT)?
+    let capture = start_client(client, source_flags(source)) catch { e => {
+        release(client)
+        fail e
+    } }
+    SoundStream { client, capture, device: device_id(device) }
+}
+
+priv fn start_client(client: u64, flags: u32) -> u64 needs { Memory, Com } fails { SystemError } {
+    check_result(Com.initialize(method(client, 3), client, 0, flags, BUFFER_TIME, 0, WaveFormat {}, 0))?
+    let capture: u64 = 0
+    check_result(Com.query(method(client, 14), client, IID_CAPTURE, mut capture))?
+    let started = Com.plain(method(client, 10), client)
+    if started < 0 { release(capture) }
+    check_result(started)?
+    capture
+}
+
+priv fn close_stream(stream: SoundStream) needs { Memory, Com } {
+    let _ = Com.plain(method(stream.client, 11), stream.client)
+    release(stream.capture)
+    release(stream.client)
+}
+
+/// Moves all waiting packets to `out`. The answer is the number of frames of the device.
+priv fn read_stream(stream: SoundStream, mut downsampler: Downsampler, mut out: Vec<f32>) -> u64 needs { Memory, Com } fails { SystemError } {
+    let total: u64 = 0
+    loop {
+        let waiting: u32 = 0
+        check_result(Com.number(method(stream.capture, 5), stream.capture, mut waiting))?
+        if waiting == 0 { return total }
+        let data: u64 = 0
+        let frames: u32 = 0
+        let flags: u32 = 0
+        check_result(Com.get_buffer(method(stream.capture, 3), stream.capture, mut data, mut frames, mut flags, 0, 0))?
+        let count = frames.to_u64()
+        if flags & SILENT_PACKET != 0 || data == 0 {
+            downsampler.add_silence(count, mut out)
+        } else {
+            let packet = Vec.filled<u8>(count * DEVICE_FRAME_BYTES, 0)
+            let _ = Memory.read_bytes(mut packet, data, count * DEVICE_FRAME_BYTES)
+            downsampler.add(packet, mut out)
+        }
+        total += count
+        check_result(Com.release_buffer(method(stream.capture, 4), stream.capture, frames))?
+        if count == 0 { return total }
+    }
+}
+
+/// Opens the device. The speakers for calls come first, then the standard speakers.
+priv fn open_line(source: SoundSource, gaps: Gaps, chosen: Option<str>) -> SoundLine needs { SoundNative, std.sys.Clock } fails { SystemError } {
+    let role: SpeakerRole = if source is .Speakers { .Calls } else { .Standard }
+    let stream = open_stream(source, role, chosen) catch { e => {
+        if source is .Microphone { fail e }
+        role = .Standard
+        open_stream(source, role, chosen)?
+    } }
+    let now = std.sys.Clock.now()
+    SoundLine {
+        source, gaps, role, chosen: chosen.clone(), stream: .Some(stream), downsampler: Downsampler.new(),
+        clock: SilenceClock.new(DEVICE_RATE), watch: SilenceWatch {}, started_ns: now, checked_ns: now, heard_ns: now,
+    }
+}
+
+priv fn close_line(mut line: SoundLine) needs { Memory, Com } {
+    if line.stream is .Some(stream) { close_stream(stream) }
+    line.stream = .None
+}
+
+/// Adds the sound since the last call. The answer is the error that closed the device, if any.
+priv fn read_line(mut line: SoundLine, mut out: Vec<f32>) -> Option<SystemError> needs { SoundNative, std.sys.Clock } {
+    let before = out.len()
+    let failure: Option<SystemError> = .None
+    let frames: u64 = 0
+    if line.stream is .Some(stream) {
+        match move (try read_stream(stream, mut line.downsampler, mut out)) {
+            .Ok(count) => { frames = count },
+            .Err(e) => { failure = .Some(e) },
+        }
+    }
+    if failure is .Some(_) { close_line(mut line) }
+    let now = std.sys.Clock.now()
+    if frames > 0 || failure is .Some(_) { line.heard_ns = now }
+    let missing = line.clock.fill(line.gaps, frames, std.time.nanos(now - line.started_ns))
+    line.downsampler.add_silence(missing, mut out)
+    let verdict = line.watch.add(out[before..out.len()])
+    if line.source is .Speakers { follow_the_call(mut line, verdict) }
+    if now - line.checked_ns >= DEVICE_CHECK_NS || failure is .Some(_) {
+        line.checked_ns = now
+        follow_the_device(mut line)
+    }
+    failure
+}
+
+/// Opens the device again when Windows or the user chose another one, or when it went away.
+priv fn follow_the_device(mut line: SoundLine) needs { SoundNative } {
+    let used: Option<str> = match line.stream { .Some(stream) => .Some(stream.device.clone()), .None => .None }
+    if line_step(used, wanted_id(line.source, line.role, line.chosen)) is .OpenAgain {
+        let role = line.role
+        change_stream(mut line, role)
+    }
+}
+
+/// Changes to the other speakers when ours are silent and the call plays there.
+priv fn follow_the_call(mut line: SoundLine, verdict: StreamVerdict) needs { SoundNative } {
+    if !(verdict is .Silent) { return }
+    let .Some(stream) = line.stream else { return }
+    let other = other_role(line.role)
+    if must_change_speakers(verdict, stream.device, wanted_id(.Speakers, other, .None), speakers_play(other)) {
+        change_stream(mut line, other)
+    }
+}
+
+/// The old stream stays open until the new one works.
+priv fn change_stream(mut line: SoundLine, role: SpeakerRole) needs { SoundNative } {
+    let stream = match move (try open_stream(line.source, role, line.chosen)) { .Ok(open) => open, .Err(_) => return }
+    close_line(mut line)
+    line.stream = .Some(stream)
+    line.role = role
+    line.watch = SilenceWatch {}
+}
+
+/// Whether another program plays sound on these speakers.
+priv fn speakers_play(role: SpeakerRole) -> SoundActivity needs { SoundNative } {
+    let device = match move (try default_device(.Speakers, role)) { .Ok(found) => found, .Err(_) => return .Inactive }
+    defer release(device)
+    match move (try active_processes(device)) { .Ok(list) => if list.is_empty() { .Inactive } else { .Active }, .Err(_) => .Inactive }
+}
+
+/// `line` is empty or has one item. A loop can change that item in place.
+priv struct MicrophoneSlot { com: u64 = 0, line: Vec<SoundLine> = [] }
+
+/// The microphone for dictation.
+pub layer moustache.Microphone.Live(): moustache.Microphone needs { Native, SoundDevices, std.sys.Clock } {
+    let slot: std.sync.Mutex<MicrophoneSlot> = std.sync.Mutex.new(MicrophoneSlot {})
+    defer close_microphone(slot)
+
+    fn start() fails { moustache.AudioError } {
+        close_microphone(slot)
+        let com = start_com() catch { e => fail e.audio() }
+        let line = open_line(.Microphone, .StayEmpty, SoundDevices.chosen()) catch { e => {
+            stop_com(com)
+            fail e.audio()
+        } }
+        slot.with { mut s =>
+            s.com = com
+            s.line.push(line.clone())
+        }
+    }
+    /// The sound continues on another microphone when one is there. Without one, or when the microphone gives nothing
+    /// for some seconds, this fails.
+    fn drain(mut out: Vec<f32>) fails { moustache.AudioError } {
+        let lost: Option<SystemError> = slot.with { mut s =>
+            let answer: Option<SystemError> = .Some(.Windows { code: DEVICE_INVALIDATED })
+            for line in mut s.line {
+                let failure = read_line(mut line, mut out)
+                let quiet = std.time.nanos(std.sys.Clock.now() - line.heard_ns)
+                if line.stream is .Some(_) { if stream_health(quiet) is .Works { answer = .None } } else if failure is .Some(_) { answer = failure }
+            }
+            answer
+        }
+        if lost is .Some(e) { fail e.audio() }
+    }
+    fn stop() fails { moustache.AudioError } { close_microphone(slot) }
+}
+
+priv fn close_microphone(slot: std.sync.Mutex<MicrophoneSlot>) needs { Ole32, Memory, Com } {
+    slot.with { mut s =>
+        for line in mut s.line { close_line(mut line) }
+        stop_com(s.com)
+        s = MicrophoneSlot {}
+    }
+}
+
+/// Each list is empty or has one item.
+priv struct MeetingSlot {
+    com: u64 = 0
+    microphone: Vec<SoundLine> = []
+    speakers: Vec<SoundLine> = []
+    pairs: StreamPairs = StreamPairs {}
+    echo: Vec<EchoFilter> = []
+}
+
+pub layer MeetingSound.Live(): MeetingSound needs { Native, SoundDevices, std.sys.Clock } {
+    let slot: std.sync.Mutex<MeetingSlot> = std.sync.Mutex.new(MeetingSlot {})
+    defer close_meeting(slot)
+
+    fn start(place: MeetingPlace, echo: EchoRemoval) fails { moustache.AudioError } {
+        close_meeting(slot)
+        let com = start_com() catch { e => fail e.audio() }
+        let opened = open_meeting(place, SoundDevices.chosen()) catch { e => {
+            stop_com(com)
+            fail e.audio()
+        } }
+        opened.com = com
+        if place is .Online && echo is .On { opened.echo.push(EchoFilter.new(ECHO_TAIL)) }
+        slot.with { mut s => s = opened.clone() }
+    }
+    fn drain(mut microphone: Vec<f32>, mut speakers: Vec<f32>) { slot.with { mut s => drain_meeting(mut s, mut microphone, mut speakers) } }
+    fn stop() { close_meeting(slot) }
+}
+
+priv fn open_meeting(place: MeetingPlace, chosen: Option<str>) -> MeetingSlot needs { SoundNative, std.sys.Clock } fails { SystemError } {
+    let line = open_line(.Microphone, .BecomeSilence, chosen)?
+    if place is .InRoom { return MeetingSlot { microphone: [line] } }
+    let speakers = open_line(.Speakers, .BecomeSilence, .None) catch { e => {
+        close_line(mut line)
+        fail e
+    } }
+    MeetingSlot { microphone: [line], speakers: [speakers] }
+}
+
+priv fn drain_meeting(mut slot: MeetingSlot, mut microphone: Vec<f32>, mut speakers: Vec<f32>) needs { SoundNative, std.sys.Clock } {
+    let heard: Vec<f32> = []
+    for line in mut slot.microphone { let _ = read_line(mut line, mut heard) }
+    slot.pairs.add_microphone(heard)
+    let played: Vec<f32> = []
+    if slot.speakers.is_empty() { played = Vec.filled<f32>(heard.len(), 0.0) }
+    for line in mut slot.speakers { let _ = read_line(mut line, mut played) }
+    slot.pairs.add_speakers(played)
+    let at = microphone.len()
+    let at_speakers = speakers.len()
+    slot.pairs.take(mut microphone, mut speakers)
+    for filter in mut slot.echo {
+        while at + PAIR <= microphone.len() {
+            filter.clean(speakers[at_speakers..at_speakers + PAIR], mut microphone[at..at + PAIR])
+            at += PAIR
+            at_speakers += PAIR
+        }
+    }
+}
+
+priv fn close_meeting(slot: std.sync.Mutex<MeetingSlot>) needs { Ole32, Memory, Com } {
+    slot.with { mut s =>
+        for line in mut s.microphone { close_line(mut line) }
+        for line in mut s.speakers { close_line(mut line) }
+        stop_com(s.com)
+        s = MeetingSlot {}
+    }
+}

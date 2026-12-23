@@ -1,0 +1,93 @@
+/// Reaches each layer of `moustache.platform`, so one build for Windows checks all of its code. On Windows it also
+/// tells which services work: it reads settings and the list of devices, and it changes nothing.
+namespace moustache.platform.probe
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let all = std.sys.Env.arg(1) == .Some("all")
+    provide { std.Unsafe } {
+        provide {
+            moustache.platform.Native
+            std.sys.Clock.Live
+            moustache.platform.SoundDevices.Live
+            moustache.Microphone.Live
+            moustache.platform.MeetingSound.Live
+            moustache.Desktop.Live
+            moustache.platform.Keyboard.Live
+            moustache.platform.NotificationArea.Live
+            moustache.platform.CallProbe.Live
+            moustache.platform.Startup.Live
+            moustache.platform.Appearance.Live
+            moustache.platform.SingleInstance.Windows
+            moustache.platform.Credentials.Live
+            moustache.platform.DataFolders.Live
+            moustache.Fetch.Windows
+            moustache.Sha256.Windows
+        } {
+            if all { use_all() }
+            report()
+        }
+    }
+}
+
+/// The number of services that failed.
+fn report() -> u8 needs {
+    moustache.platform.SoundDevices, moustache.platform.CallProbe, moustache.platform.Startup, moustache.platform.Appearance, moustache.platform.Credentials
+    moustache.platform.DataFolders, moustache.Sha256, std.sys.Stdio
+} {
+    let failed: u8 = 0
+    if (try moustache.platform.SoundDevices.microphones()) is .Err(_) { failed += line("microphones") }
+    if (try moustache.platform.CallProbe.active_call()) is .Err(_) { failed += line("calls") }
+    if (try moustache.platform.Startup.setting()) is .Err(_) { failed += line("start with Windows") }
+    if (try moustache.platform.Appearance.colors()) is .Err(_) { failed += line("colors") }
+    if (try moustache.platform.Credentials.read("probe")) is .Err(_) { failed += line("credentials") }
+    if (try moustache.platform.DataFolders.find()) is .Err(_) { failed += line("folders") }
+    moustache.Sha256.begin()
+    moustache.Sha256.add(std.bytes.of_str("hello"))
+    if moustache.Sha256.finish() != "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824" { failed += line("SHA-256") }
+    failed
+}
+
+fn line(name: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("does not work here: $name")
+    1
+}
+
+/// Uses the services that record, paste or change something. The user asks for it with the argument `all`.
+fn use_all() needs {
+    moustache.Microphone, moustache.Desktop, moustache.platform.SoundDevices, moustache.platform.MeetingSound
+    moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.SingleInstance, moustache.Fetch
+    moustache.platform.Startup, moustache.platform.Credentials, moustache.platform.CallProbe, std.sys.Stdio
+} {
+    let sound: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    if (try moustache.Microphone.start()) is .Err(_) { let _ = line("microphone") }
+    if (try moustache.Microphone.drain(mut sound)) is .Err(_) { let _ = line("microphone sound") }
+    if (try moustache.Microphone.stop()) is .Err(_) { let _ = line("microphone stop") }
+    if (try moustache.platform.MeetingSound.start(.Online, .On)) is .Err(_) { let _ = line("meeting sound") }
+    moustache.platform.MeetingSound.drain(mut sound, mut speakers)
+    moustache.platform.MeetingSound.stop()
+    if (try moustache.platform.Keyboard.start(moustache.platform.KeyOptions {})) is .Err(_) { let _ = line("keyboard") }
+    let _ = moustache.platform.Keyboard.next(std.time.seconds(1))
+    if (try moustache.platform.Keyboard.tap_caps_lock()) is .Err(_) { let _ = line("Caps Lock") }
+    moustache.platform.Keyboard.stop()
+    let look = moustache.platform.TrayLook { icon: [], tip: "Moustache", menu: [.Choice { id: 1, text: "Quit" }, .Separator] }
+    if (try moustache.platform.NotificationArea.show(look)) is .Err(_) { let _ = line("notification area") }
+    let _ = moustache.platform.NotificationArea.next(std.time.seconds(1))
+    moustache.platform.NotificationArea.hide()
+    if (try moustache.platform.SingleInstance.claim()) is .Err(_) { let _ = line("single instance") }
+    if (try moustache.Fetch.open("https://example.com/", 0)) is .Err(_) { let _ = line("download") }
+    let page: Vec<u8> = []
+    if (try moustache.Fetch.read(mut page)) is .Err(_) { let _ = line("download data") }
+    moustache.Fetch.close()
+    if (try moustache.platform.Startup.set(.Off)) is .Err(_) { let _ = line("start setting") }
+    if (try moustache.platform.Credentials.save("probe", "test")) is .Err(_) { let _ = line("save a credential") }
+    if (try moustache.platform.Credentials.delete("probe")) is .Err(_) { let _ = line("delete a credential") }
+    if (try moustache.platform.SoundDevices.set_microphone_switch(.On)) is .Err(_) { let _ = line("microphone switch") }
+    if (try moustache.platform.SoundDevices.microphone_switch()) is .Err(_) { let _ = line("read the microphone switch") }
+    if (try moustache.platform.CallProbe.signs("Zoom")) is .Err(_) { let _ = line("signs of a call") }
+    if (try moustache.Desktop.copy("Moustache")) is .Err(_) { let _ = line("copy") }
+    match move (try moustache.Desktop.target()) {
+        .Ok(target) => { if (try moustache.Desktop.paste(target, "Moustache")) is .Err(_) { let _ = line("paste") } },
+        .Err(_) => { let _ = line("target") },
+    }
+}

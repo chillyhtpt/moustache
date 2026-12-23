@@ -1,0 +1,248 @@
+/// The user's own terms, and how they correct what the recognizer heard.
+namespace moustache.text
+
+/// Recognizers accept this many hint words.
+pub const MAX_HOTWORDS: u64 = 1_000
+
+/// A phrase of this many words can become one term.
+priv const MAX_PHRASE_WORDS: u64 = 3
+
+/// A term shorter than this is never repaired at the front of a compound.
+priv const MIN_COMPOUND_TERM: u64 = 5
+/// The letters that must follow the term in a compound.
+priv const MIN_COMPOUND_TAIL: u64 = 3
+
+/// One word or name that the user wants spelled exactly this way.
+@derive(Eq)
+pub struct Term {
+    /// The row in the store. `0` before the term is stored.
+    pub id: i64 = 0
+    pub text: str
+    /// What the recognizer writes in its place, when the user or a correction gave it.
+    pub misheard: Option<str> = .None
+    pub pinned: bool = false
+    pub uses: u64 = 0
+}
+
+priv struct Entry { term: Term, sound: Sound }
+
+/// Terms with their sounds, computed once. Build it again when the terms change.
+pub struct Dictionary { priv entries: Vec<Entry> }
+
+pub fn Dictionary.new(move terms: Vec<Term>) -> Dictionary {
+    let entries: Vec<Entry> = []
+    for term in move terms {
+        if term.text.trim_view().is_empty() { continue }
+        let sound = sound_of(term.text)
+        entries.push(Entry { term, sound })
+    }
+    Dictionary { entries }
+}
+
+/// How freely phrases may become terms.
+@derive(Copy, Eq)
+priv enum Reading {
+    /// "super base" becomes "Supabase", although both words are common.
+    Dictation
+    /// A phrase with a common word or a correct term stays, because nobody reviews each change.
+    Meeting
+}
+
+/// The words `[at, at + width)` of a text that should read as `written`.
+priv struct Correction { width: u64, core: Span, written: str }
+
+/// `text` with misheard phrases and near spellings replaced by the user's terms. Line breaks,
+/// spaces and punctuation around the words stay.
+pub fn Dictionary.correct(d: Dictionary, text: str) -> str {
+    let current = with_misheard_replaced(d, text)
+    let spans = words(current)
+    let out = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < spans.len() {
+        if correction_at(d, current, spans, at, .Dictation) is .Some(c) {
+            out.push(current[copied..c.core.from])
+            out.push(c.written)
+            copied = c.core.to
+            at += c.width
+        } else {
+            at += 1
+        }
+    }
+    out.push(current[copied..current.len()])
+    out
+}
+
+/// The changes that `text` needs, each once, for a transcript that marks and undoes every change.
+/// This also repairs a term at the front of a compound: "plunkdata" gives "Splunkdata".
+pub fn Dictionary.respellings(d: Dictionary, text: str) -> Vec<Respelling> {
+    let spans = words(text)
+    let out: Vec<Respelling> = []
+    let at: u64 = 0
+    while at < spans.len() {
+        if meeting_correction_at(d, text, spans, at) is .Some(c) {
+            let heard: view str = text[c.core.from..c.core.to]
+            if !out.any({ r => r.heard == heard }) {
+                out.push(Respelling { heard: heard.to_owned(), written: c.written.clone() })
+            }
+            at += c.width
+        } else {
+            at += 1
+        }
+    }
+    out
+}
+
+/// The hint words for the recognizer: terms of the active application first, then pinned terms,
+/// then the terms used most.
+pub fn rank_hotwords(terms: [Term], boosts: [str]) -> Vec<str> {
+    let ranked = [Hotword { tier: .Boosted, uses: 0, text: b.trim() } for b in boosts]
+    for t in terms {
+        ranked.push(Hotword { tier: if t.pinned { .Pinned } else { .Used }, uses: t.uses, text: t.text.trim() })
+    }
+    ranked.sort_by { a, b => a.tier.cmp(b.tier).then(b.uses.cmp(a.uses)).then(a.text.cmp(b.text)) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for word in ranked {
+        if out.len() == MAX_HOTWORDS { break }
+        if !word.text.is_empty() && seen.insert(word.text.lower()) { out.push(word.text.clone()) }
+    }
+    out
+}
+
+@derive(Copy, Eq, Ord)
+priv enum Tier { Boosted, Pinned, Used }
+
+priv struct Hotword { tier: Tier, uses: u64, text: str }
+
+/// The longest misheard phrase goes first, so that it wins from a phrase inside it.
+priv fn with_misheard_replaced(d: Dictionary, text: str) -> str {
+    let order: Vec<u64> = []
+    for i in 0..d.entries.len() {
+        if d.entries[i].term.misheard is .Some(_) { order.push(i) }
+    }
+    order.sort_by { a, b => misheard_len(d.entries[b]).cmp(misheard_len(d.entries[a])) }
+    let out = text.clone()
+    for i in order {
+        if d.entries[i].term.misheard is .Some(heard) {
+            out = replace_every(out, heard, d.entries[i].term.text)
+        }
+    }
+    out
+}
+
+priv fn misheard_len(e: Entry) -> u64 {
+    if e.term.misheard is .Some(heard) { heard.len() } else { 0 }
+}
+
+priv fn meeting_correction_at(d: Dictionary, text: str, spans: [Span], at: u64) -> Option<Correction> {
+    if correction_at(d, text, spans, at, .Meeting) is .Some(c) { return .Some(c.clone()) }
+    let core = core_of(text, spans[at])
+    let written = compound_repair(d, text[core.from..core.to])?
+    .Some(Correction { width: 1, core, written })
+}
+
+/// The longest phrase at word `at` that a term should replace.
+priv fn correction_at(d: Dictionary, text: str, spans: [Span], at: u64, reading: Reading) -> Option<Correction> {
+    let left = std.num.min(MAX_PHRASE_WORDS, spans.len() - at)
+    for shorter in 0..left {
+        let width = left - shorter
+        let phrase = spans[at..at + width]
+        let core = core_of(text, Span { from: phrase[0].from, to: phrase[width - 1].to })
+        let spoken: view str = text[core.from..core.to]
+        if spoken.is_empty() || (width > 1 && has_break(text, phrase)) { continue }
+        if reading is .Meeting && term_misheard_as(d, spoken) is .Some(i) {
+            return corrected(d, i, width, core, spoken)
+        }
+        if width > 1 && !may_join(d, text, phrase, reading) { continue }
+        if width == 1 && is_common_word(spoken) { continue }
+        if term_like(d, spoken) is .Some(i) {
+            // "is Splunk" sounds like "Splunk", but the word "is" must stay.
+            if width > 1 && one_word_is_enough(d, i, text, phrase) { continue }
+            return corrected(d, i, width, core, spoken)
+        }
+    }
+    .None
+}
+
+priv fn corrected(d: Dictionary, i: u64, width: u64, core: Span, spoken: str) -> Option<Correction> {
+    let term = d.entries[i].term
+    if term.text == spoken { return .None }
+    .Some(Correction { width, core, written: term.text.clone() })
+}
+
+/// Whether a clause or a sentence ends inside the phrase.
+priv fn has_break(text: str, phrase: [Span]) -> bool {
+    for span in phrase[0..phrase.len() - 1] {
+        let last = text.byte(span.to - 1)
+        if last == '.' || last == ',' || last == '!' || last == '?' || last == ';' || last == ':' { return true }
+    }
+    false
+}
+
+priv fn may_join(d: Dictionary, text: str, phrase: [Span], reading: Reading) -> bool {
+    if is_stopword(core_text(text, phrase[0])) || is_stopword(core_text(text, phrase[phrase.len() - 1])) {
+        return false
+    }
+    match reading {
+        .Dictation => true
+        .Meeting => !phrase.any({ span =>
+            is_common_word(core_text(text, span)) || is_term(d, core_text(text, span))
+        })
+    }
+}
+
+priv fn core_text(text: str, span: Span) -> str {
+    let core = core_of(text, span)
+    text[core.from..core.to].clone()
+}
+
+priv fn is_term(d: Dictionary, word: str) -> bool { d.entries.any({ e => e.term.text == word }) }
+
+priv fn term_misheard_as(d: Dictionary, spoken: str) -> Option<u64> {
+    d.entries.find_index { e => if e.term.misheard is .Some(heard) { heard.eq_fold(spoken) } else { false } }
+}
+
+/// The term that `spoken` stands for. A word that is already a term stands for nothing else, and
+/// equal letters win from similar letters.
+priv fn term_like(d: Dictionary, spoken: str) -> Option<u64> {
+    if is_term(d, spoken) { return .None }
+    let sound = sound_of(spoken)
+    if sound.letters.is_empty() { return .None }
+    let equal = d.entries.find_index { e => e.sound.letters == sound.letters }
+    if equal is .Some(_) { return equal }
+    d.entries.find_index { e => sounds_like(sound, e.sound) }
+}
+
+priv fn one_word_is_enough(d: Dictionary, i: u64, text: str, phrase: [Span]) -> bool {
+    phrase.any { span =>
+        let word = core_text(text, span)
+        !is_common_word(word) && sounds_like(sound_of(word), d.entries[i].sound)
+    }
+}
+
+/// "plunkdata" gives "Splunkdata", when the front sounds like a term.
+priv fn compound_repair(d: Dictionary, word: str) -> Option<str> {
+    if is_common_word(word) { return .None }
+    let ends = [at for (at, _) in word.char_indices()]
+    for e in d.entries {
+        let size = count_chars(e.term.text)
+        if size < MIN_COMPOUND_TERM || e.term.text.contains(" ") { continue }
+        let best: Option<Repair> = .None
+        for cut in [size, size - 1, size + 1] {
+            if cut + MIN_COMPOUND_TAIL > ends.len() { continue }
+            let head: view str = word[0..ends[cut]]
+            if head == e.term.text { return .None }
+            let sound = sound_of(head)
+            if !sounds_like(sound, e.sound) { continue }
+            let alike = similarity(sound.letters, e.sound.letters)
+            if best is .Some(b) && b.alike >= alike { continue }
+            best = .Some(Repair { alike, cut: ends[cut] })
+        }
+        if best is .Some(b) { return .Some("${e.term.text}${word[b.cut..word.len()]}") }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Repair { alike: f64, cut: u64 }

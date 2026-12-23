@@ -1,0 +1,153 @@
+/// Learns the spelling of a word when the user corrects pasted text.
+namespace moustache.text
+
+priv const MIN_LEARNED_CHARS: u64 = 2
+priv const MAX_LEARNED_CHARS: u64 = 48
+/// Up to this many words can become one word.
+priv const MAX_JOINED_WORDS: u64 = 3
+/// Up to this many words can each get a new spelling in one edit.
+priv const MAX_EDITED_WORDS: u64 = 4
+/// A run of hexadecimal digits of this length is an identifier, not a word.
+priv const MIN_HEX_RUN: u64 = 8
+/// Jaro similarity below which an edit is a change of mind and not a new spelling.
+priv const MIN_HEARD_SIMILARITY: f64 = 0.7
+
+/// The marks of code and addresses.
+priv const CODE_MARKS: str = "@*_`#[]()<>/\\=+~|{}\u{24}%^&:"
+
+/// What an edit teaches. `before` is the pasted text and `after` is the same text after the edit.
+pub fn learned(before: str, after: str) -> Vec<Respelling> {
+    respellings(before, after).filter(is_learnable)
+}
+
+/// The words that changed between `before` and `after`, when the edit is one small respelling.
+pub fn respellings(before: str, after: str) -> Vec<Respelling> {
+    let same_head = common_prefix(before, after)
+    let same_tail = common_suffix(before, after, same_head)
+    let old = Span {
+        from: if splits_word(before, after, same_head, same_head) { word_start(before, same_head) } else { same_head }
+        to: {
+            let to = before.len() - same_tail
+            if splits_word(before, after, to, after.len() - same_tail) { word_end(before, to) } else { to }
+        }
+    }
+    let new = Span { from: old.from, to: old.to + after.len() - before.len() }
+    let replacement: view str = after[new.from..new.to]
+    if has_code_mark(replacement) { return [] }
+    let heard = spelled_words(before[old.from..old.to])
+    let written = spelled_words(replacement)
+    if written.len() == 1 && !heard.is_empty() && heard.len() <= MAX_JOINED_WORDS {
+        heard = [std.text.join(heard, " ")]
+    }
+    if heard.len() != written.len() || heard.len() > MAX_EDITED_WORDS { return [] }
+    [Respelling { heard: heard[i].clone(), written: written[i].clone() } for i in 0..heard.len() if heard[i] != written[i]]
+}
+
+/// Whether the dictionary can use `r` without review. A common word is never learned, and neither
+/// is a respelling of a common word: "side" must not become "Snijders" everywhere.
+pub fn is_learnable(r: Respelling) -> bool {
+    let size = count_chars(r.written)
+    if size < MIN_LEARNED_CHARS || size > MAX_LEARNED_CHARS { return false }
+    if has_code_mark(r.heard) || !is_spelled(r.written) || is_hex_run(r.written) { return false }
+    if is_common_word(r.written) || is_common_word(r.heard) { return false }
+    if r.heard.eq_fold(r.written) { return has_capital(r.written) }
+    jaro(folded(r.heard), folded(r.written)) >= MIN_HEARD_SIMILARITY
+}
+
+priv fn common_prefix(a: str, b: str) -> u64 {
+    let at: u64 = 0
+    while at < a.len() && at < b.len() {
+        let d = a.decode_char(at)
+        if d.c != b.decode_char(at).c { break }
+        at += d.len
+    }
+    at
+}
+
+/// Bytes at the end that are equal, not counting the first `head` bytes of either text.
+priv fn common_suffix(a: str, b: str, head: u64) -> u64 {
+    let size: u64 = 0
+    while a.len() - size > head && b.len() - size > head {
+        let at = a.char_start_before(a.len() - size)
+        let other = b.char_start_before(b.len() - size)
+        if a.decode_char(at).c != b.decode_char(other).c { break }
+        size = a.len() - at
+    }
+    size
+}
+
+/// Whether the edit continues a word across `at` in `before` or `other` in `after`. "Jan morgen"
+/// edited to "Jan" does not touch "Jan".
+priv fn splits_word(before: str, after: str, at: u64, other: u64) -> bool {
+    is_inside_word(before, at) || is_inside_word(after, other)
+}
+
+priv fn is_inside_word(text: str, at: u64) -> bool {
+    let .Some(left) = char_before(text, at) else { return false }
+    let .Some(right) = char_after(text, at) else { return false }
+    is_spelling_char(left) && is_spelling_char(right)
+}
+
+/// The start of the word that `at` is in or just after.
+priv fn word_start(text: str, at: u64) -> u64 {
+    let from = at
+    while char_before(text, from) is .Some(c) && is_spelling_char(c) { from = text.char_start_before(from) }
+    from
+}
+
+/// The end of the word that `at` is in or just before.
+priv fn word_end(text: str, at: u64) -> u64 {
+    let to = at
+    while char_after(text, to) is .Some(c) && is_spelling_char(c) { to += text.decode_char(to).len }
+    to
+}
+
+priv fn is_spelling_char(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || is_joiner(c) }
+
+/// The apostrophes and the hyphen.
+priv fn is_joiner(c: std.text.Char) -> bool { c == '\'' || c == 0x2019 || c == '-' }
+
+/// The words of `text`, without apostrophes and hyphens at their edges.
+priv fn spelled_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = word_end(text, at)
+        let core = core_of(text, Span { from: at, to: end })
+        if core.from < core.to { out.push(text[core.from..core.to].clone()) }
+        at = if end < text.len() { end + text.decode_char(end).len } else { end }
+    }
+    out
+}
+
+priv fn has_code_mark(text: str) -> bool {
+    for mark in CODE_MARKS.chars() {
+        if text.contains(std.text.from_scalar(mark)) { return true }
+    }
+    false
+}
+
+/// Whether `text` holds only letters, apostrophes and hyphens.
+priv fn is_spelled(text: str) -> bool {
+    for c in text.chars() {
+        if !std.text.is_alphabetic(std.text.Char(c)) && !is_joiner(std.text.Char(c)) { return false }
+    }
+    true
+}
+
+priv fn is_hex_run(text: str) -> bool {
+    let digits: u64 = 0
+    for c in text.chars() {
+        if is_joiner(std.text.Char(c)) { continue }
+        if c >= 128 || !std.text.is_ascii_hexdigit(c.to_u8()) { return false }
+        digits += 1
+    }
+    digits >= MIN_HEX_RUN
+}
+
+priv fn has_capital(text: str) -> bool {
+    for c in text.chars() {
+        if is_upper(std.text.Char(c)) { return true }
+    }
+    false
+}

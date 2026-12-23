@@ -1,0 +1,148 @@
+/// The bytes of each record, as `memcpy` sees them, against the positions in the Windows headers.
+namespace moustache.platform
+
+priv shareable extern service RecordBytes {
+    fn guid(@ptr mut to: [u8], from: Guid, bytes: u64) -> u64 = "memcpy"
+    fn key(@ptr mut to: [u8], from: KeyRecord, bytes: u64) -> u64 = "memcpy"
+    fn sent_key(@ptr mut to: [u8], from: SentKey, bytes: u64) -> u64 = "memcpy"
+    fn message(@ptr mut to: [u8], from: Message, bytes: u64) -> u64 = "memcpy"
+    fn class(@ptr mut to: [u8], from: WindowClass, bytes: u64) -> u64 = "memcpy"
+    fn tray(@ptr mut to: [u8], from: TrayRecord, bytes: u64) -> u64 = "memcpy"
+    fn process(@ptr mut to: [u8], from: ProcessRecord, bytes: u64) -> u64 = "memcpy"
+    fn credential(@ptr mut to: [u8], from: CredentialRecord, bytes: u64) -> u64 = "memcpy"
+    fn wave(@ptr mut to: [u8], from: WaveFormat, bytes: u64) -> u64 = "memcpy"
+    fn property_key(@ptr mut to: [u8], from: PropertyKey, bytes: u64) -> u64 = "memcpy"
+    fn property(@ptr mut to: [u8], from: PropertyValue, bytes: u64) -> u64 = "memcpy"
+    fn point(@ptr mut to: [u8], from: ScreenPoint, bytes: u64) -> u64 = "memcpy"
+}
+
+/// Whether the fields 1, 2, 3 and so on start at these positions. The bytes between fields have no defined value.
+priv fn fields_are_at(bytes: [u8], positions: [u64]) -> bool {
+    for i in 0..positions.len() { if bytes[positions[i]].to_u64() != i + 1 { return false } }
+    true
+}
+
+test "Guid is 16 bytes in the order of Windows" {
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(std.mem.size_of<Guid>(), 0)
+        let _ = RecordBytes.guid(mut b, IID_CLIENT, 16)
+        assert b == [0x4Cu8, 0xAD, 0xB9, 0x1C, 0xFA, 0xDB, 0x32, 0x4C, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2]
+    }
+}
+
+test "KeyRecord is KBDLLHOOKSTRUCT" {
+    assert std.mem.size_of<KeyRecord>() == 24
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(24, 0)
+        let _ = RecordBytes.key(mut b, KeyRecord { key: 1, scan: 2, flags: 3, time: 4, extra: 5 }, 24)
+        assert fields_are_at(b, [0, 4, 8, 12, 16])
+    }
+}
+
+test "SentKey is INPUT with a key" {
+    assert std.mem.size_of<SentKey>() == 40
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(40, 0)
+        let _ = RecordBytes.sent_key(mut b, SentKey { kind: 1, key: 2, scan: 3, flags: 4, time: 5, extra: 6 }, 40)
+        assert fields_are_at(b, [0, 8, 10, 12, 16, 24])
+    }
+}
+
+test "Message is MSG" {
+    assert std.mem.size_of<Message>() == 48
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(48, 0)
+        let _ = RecordBytes.message(mut b, Message { window: 1, message: 2, word: 3, long: 4, time: 5, x: 6, y: 7 }, 48)
+        assert fields_are_at(b, [0, 8, 16, 24, 32, 36, 40])
+    }
+}
+
+test "WindowClass is WNDCLASSW" {
+    assert std.mem.size_of<WindowClass>() == 72
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(72, 0)
+        let class = WindowClass { style: 1, procedure: 2, class_extra: 3, window_extra: 4, module: 5, icon: 6, cursor: 7, background: 8, menu: 9, name: 10 }
+        let _ = RecordBytes.class(mut b, class, 72)
+        assert fields_are_at(b, [0, 8, 16, 20, 24, 32, 40, 48, 56, 64])
+    }
+}
+
+test "TrayRecord is NOTIFYICONDATAW" {
+    assert std.mem.size_of<TrayRecord>() == 976
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(976, 0)
+        let tip: [u16; 128] = [0; 128]
+        tip[0] = 7
+        let info: [u16; 256] = [0; 256]
+        info[0] = 10
+        let title: [u16; 64] = [0; 64]
+        title[0] = 12
+        let record = TrayRecord {
+            size: 1, window: 2, id: 3, flags: 4, message: 5, icon: 6, tip, state: 8, state_mask: 9, info, version: 11,
+            info_title: title, info_flags: 13, guid: Guid { a: 14, ..NO_GUID }, balloon_icon: 15,
+        }
+        let _ = RecordBytes.tray(mut b, record, 976)
+        assert fields_are_at(b, [0, 8, 16, 20, 24, 32, 40, 296, 300, 304, 816, 820, 948, 952, 968])
+    }
+}
+
+test "ProcessRecord is PROCESSENTRY32W" {
+    assert std.mem.size_of<ProcessRecord>() == 568
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(568, 0)
+        let name: [u16; 260] = [0; 260]
+        name[0] = 10
+        let record = ProcessRecord { size: 1, usage: 2, process: 3, heap: 4, module: 5, threads: 6, parent: 7, priority: 8, flags: 9, executable: name }
+        let _ = RecordBytes.process(mut b, record, 568)
+        assert fields_are_at(b, [0, 4, 8, 16, 24, 28, 32, 36, 40, 44])
+    }
+}
+
+test "CredentialRecord is CREDENTIALW" {
+    assert std.mem.size_of<CredentialRecord>() == 80
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(80, 0)
+        let record = CredentialRecord {
+            flags: 1, kind: 2, target: 3, comment: 4, written_low: 5, written_high: 6, secret_bytes: 7, secret: 8, persist: 9,
+            attribute_count: 10, attributes: 11, alias: 12, user: 13,
+        }
+        let _ = RecordBytes.credential(mut b, record, 80)
+        assert fields_are_at(b, [0, 4, 8, 16, 24, 28, 32, 40, 48, 52, 56, 64, 72])
+    }
+}
+
+test "WaveFormat is WAVEFORMATEX" {
+    assert std.mem.size_of<WaveFormat>() == 20
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(20, 0)
+        let _ = RecordBytes.wave(mut b, WaveFormat { tag: 1, channels: 2, rate: 3, bytes_per_second: 4, frame_bytes: 5, bits: 6, extra: 7 }, 20)
+        assert fields_are_at(b, [0, 2, 4, 8, 12, 14, 16])
+    }
+}
+
+test "PropertyKey is PROPERTYKEY" {
+    assert std.mem.size_of<PropertyKey>() == 20
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(20, 0)
+        let _ = RecordBytes.property_key(mut b, PropertyKey { group: NO_GUID, id: 1 }, 20)
+        assert fields_are_at(b, [16])
+    }
+}
+
+test "PropertyValue is PROPVARIANT" {
+    assert std.mem.size_of<PropertyValue>() == 24
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(24, 0)
+        let _ = RecordBytes.property(mut b, PropertyValue { kind: 1, value: 2, value_2: 3 }, 24)
+        assert fields_are_at(b, [0, 8, 16])
+    }
+}
+
+test "ScreenPoint is POINT" {
+    assert std.mem.size_of<ScreenPoint>() == 8
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(8, 0)
+        let _ = RecordBytes.point(mut b, ScreenPoint { x: 1, y: 2 }, 8)
+        assert fields_are_at(b, [0, 4])
+    }
+}

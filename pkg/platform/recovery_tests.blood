@@ -1,0 +1,149 @@
+namespace moustache.platform
+
+priv fn note(language: str, app: str) -> RecordingNote {
+    RecordingNote { language: language.clone(), app_name: app.clone(), started_ms: 1_000 }
+}
+priv fn half_second(level: f32) -> Vec<f32> { Vec.filled<f32>(8_000, level) }
+
+test "a crash in the middle of a dictation leaves the sound and its note" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let spill = Spill.start("/r", note("en", "Slack"))?
+        for _ in 0..6 { spill.add(half_second(0.25))? }
+        let .Some(found) = find_lost_recording("/r", []) else { fail std.sys.io_of(std.os.ENOENT, "") }
+        assert found.path == "/r/active_dictation.pcm"
+        assert found.note == note("en", "Slack")
+        assert found.length() == std.time.seconds(3)
+        let sound: Vec<f32> = []
+        assert read_recording(found.path, 0, 100_000, mut sound)? == 48_000
+        assert (sound[0] - 0.25).abs() < 0.001
+    }
+}
+
+test "at most one second waits in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let spill = Spill.start("/r", note("en", "Slack"))?
+        spill.add(half_second(0.25))?
+        assert file_length(spill.path) == 0
+        spill.add(half_second(0.25))?
+        assert file_length(spill.path) == SECOND_BYTES
+    }
+}
+
+test "a new dictation keeps the recording of a crash" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let first = Spill.start("/r", note("", "Notes"))?
+        first.add(Vec.filled<f32>(16_000, 0.1))?
+        let second = Spill.start("/r", note("nl", "Mail"))?
+        second.add(half_second(0.2))?
+        second.flush()?
+        keep_recent("/r", second.path)?
+        let .Some(found) = find_lost_recording("/r", []) else { fail std.sys.io_of(std.os.ENOENT, "") }
+        assert found.note.app_name == "Notes"
+    }
+}
+
+test "a finished recording keeps its name when the next dictation starts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let first = Spill.start("/r", note("en", "Slack"))?
+        first.add(half_second(0.25))?
+        let path = Spill.finish(move first, "/r")?
+        let _ = Spill.start("/r", note("nl", "Mail"))?
+        assert file_length(path) == 16_000
+        delete_recording(path)?
+        assert find_lost_recording("/r", []) == .None
+    }
+}
+
+test "the recording of a crash gets its own name at the start" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let spill = Spill.start("/r", note("en", "Slack"))?
+        spill.add(Vec.filled<f32>(16_000, 0.1))?
+        name_lost_recording("/r")?
+        let .Some(found) = find_lost_recording("/r", []) else { fail std.sys.io_of(std.os.ENOENT, "") }
+        assert found.path != "/r/active_dictation.pcm"
+        assert found.note.app_name == "Slack"
+    }
+}
+
+test "a recording without words is not kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let first = Spill.start("/r", note("", "Notes"))?
+        first.add(Vec.filled<f32>(1_600, 0.1))?
+        first.flush()?
+        assert find_lost_recording("/r", []) == .None
+        let _ = Spill.start("/r", note("", "Mail"))?
+        assert recordings("/r", ORPHAN).is_empty()
+    }
+}
+
+test "a computer without lost recordings has nothing to recover" {
+    provide { std.sys.MemFs } { assert find_lost_recording("/nothing", []) == .None }
+}
+
+test "only the five newest recordings stay" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/r")?
+        for i in 0..7 {
+            std.sys.Fs.write("/r/item_$i.pcm", Vec.filled<u8>(32_000, i.to_u8()))?
+            keep_recent("/r", "/r/item_$i.pcm")?
+        }
+        let left = recordings("/r/recent", RECENT_ITEM)
+        assert left.len() == MOST_RECENT
+        assert std.sys.Fs.read("/r/recent/dictation_${left[4]}.pcm")?[0] == 6
+    }
+}
+
+test "a recording older than seven days is deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/r/recent")?
+        std.sys.Fs.write("/r/recent/dictation_-700000000.pcm", [0u8, 0u8])?
+        std.sys.Fs.write("/r/item.pcm", [0u8, 0u8])?
+        keep_recent("/r", "/r/item.pcm")?
+        assert recordings("/r/recent", RECENT_ITEM).len() == 1
+    }
+}
+
+test "a file that ends in half a sample is still good" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.Fs.write("/r/active_dictation.pcm", Vec.filled<u8>(32_001, 0x10))?
+        let sound: Vec<f32> = []
+        assert read_recording("/r/active_dictation.pcm", 0, 100_000, mut sound)? == 16_000
+        save_wav("/r/active_dictation.pcm", "/r/out.wav")?
+        assert file_length("/r/out.wav") == 32_044
+        let .Some(found) = find_lost_recording("/r", []) else { fail std.sys.io_of(std.os.ENOENT, "") }
+        assert found.samples == 16_000
+        assert found.note == RecordingNote {}
+    }
+}
+
+test "a recording is read in pieces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.pcm", [0u8, 0u8, 0u8, 0x40u8])?
+        let sound: Vec<f32> = []
+        assert read_recording("/a.pcm", 1, 5, mut sound)? == 1
+        assert sound == [0.5f32]
+        assert read_recording("/a.pcm", 2, 5, mut sound)? == 0
+    }
+}
+
+test "the WAV header describes 16 kHz mono sound" {
+    let h = wav_header(32_000)
+    assert h.len() == 44
+    assert h.to_str_range(0, 4)? == "RIFF"
+    assert h.to_str_range(36, 40)? == "data"
+    assert h[4..8].to_vec() == [0x24u8, 0x7Du8, 0u8, 0u8]
+    assert h[24..28].to_vec() == [0x80u8, 0x3Eu8, 0u8, 0u8]
+}
+
+test "a recording that a dictation still uses is not lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let open = Spill.start("/r", RecordingNote {})?
+        open.add(Vec.filled<f32>(16_000, 0.1))?
+        let path = open.path.clone()
+        assert find_lost_recording("/r", [path]) == .None
+        let closed = Spill.finish(move open, "/r")?
+        assert find_lost_recording("/r", [closed]) == .None
+        assert find_lost_recording("/r", []) is .Some(_)
+    }
+}

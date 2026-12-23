@@ -1,0 +1,245 @@
+# Checks, tests and builds Moustache 3 on Windows. It publishes nothing.
+#
+# Blood 0.0.19 has no release for Windows. This workflow makes the compiler as docs/windows-bootstrap.md
+# of the Blood repository tells: Linux writes the compiler as LLVM IR for Windows, then Windows compiles it.
+# The cache keeps the result, so only the first run is slow.
+name: Moustache 3 on Windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "pkg/**"
+      - "workspace.blood"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v3-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  # The commit of the tag v0.0.19.
+  BLOOD_COMMIT: 2d107f137191b2c89b36998034017627a48fbf34
+  BLOOD_LINUX_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+  LLVM_VERSION: "21.1.8"
+  # Change the last number to make the compiler again.
+  TOOLCHAIN_KEY: blood-windows-0.0.19-2d107f13-llvm-21.1.8-v1
+
+jobs:
+  compiler-ir:
+    name: Write the compiler as LLVM IR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      ready: ${{ steps.toolchain.outputs.cache-hit }}
+    steps:
+      - name: Look for the finished compiler
+        id: toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: blood-windows
+          key: ${{ env.TOOLCHAIN_KEY }}
+          enableCrossOsArchive: true
+          lookup-only: true
+
+      - name: Check out Blood
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: anomalyco/blood
+          ref: ${{ env.BLOOD_COMMIT }}
+          path: blood-src
+          persist-credentials: false
+
+      - name: Install Blood for Linux
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_LINUX_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          blood=$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)
+          test -n "$blood"
+          "$blood" --version
+          dirname "$blood" >> "$GITHUB_PATH"
+
+      - name: Write the IR for Windows
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sh blood-src/tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap/ws" blood-src
+          cd "$RUNNER_TEMP/bootstrap/ws"
+          blood --db "$RUNNER_TEMP/store" build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc \
+            -o "$RUNNER_TEMP/bootstrap/ir"
+          grep -qx 'target: x86_64-pc-windows-msvc' "$RUNNER_TEMP/bootstrap/ir/MANIFEST.txt"
+
+      - name: Give the IR to the Windows job
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-windows-bootstrap
+          path: ${{ runner.temp }}/bootstrap
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    name: Check, test and build
+    needs: compiler-ir
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep LF line ends
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Check out Moustache
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Find the Microsoft linker libraries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vs)) { throw "Visual Studio with the C++ tools is not here" }
+          $before = @($env:PATH -split ';')
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($p in ($env:PATH -split ';')) { if ($p -and $before -notcontains $p) { $p >> $env:GITHUB_PATH } }
+          foreach ($v in "INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir") {
+            $value = [Environment]::GetEnvironmentVariable($v)
+            if ($value) { "$v=$value" >> $env:GITHUB_ENV }
+          }
+
+      - name: Cache LLVM
+        id: llvm
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\llvm-${{ env.LLVM_VERSION }}
+          key: v3-windows-llvm-${{ env.LLVM_VERSION }}-v1
+
+      - name: Install LLVM
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "C:\llvm-$env:LLVM_VERSION"
+          if (-not (Test-Path "$root\bin\clang.exe")) {
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            $name = "clang+llvm-$env:LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+            $archive = Join-Path $env:RUNNER_TEMP $name
+            curl.exe -fsSL --retry 3 -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$name"
+            if ($LASTEXITCODE -ne 0) { throw "The download of LLVM failed" }
+            tar.exe -xf $archive --strip-components=1 -C $root
+            if ($LASTEXITCODE -ne 0) { throw "The LLVM archive does not open" }
+            Remove-Item $archive
+          }
+          foreach ($file in "clang.exe", "lld-link.exe", "LLVM-C.dll") {
+            if (-not (Test-Path "$root\bin\$file")) { throw "LLVM has no $file" }
+          }
+          "$root\bin" >> $env:GITHUB_PATH
+          "CC=$root\bin\clang.exe" >> $env:GITHUB_ENV
+          "BLOOD_CC=$root\bin\clang.exe" >> $env:GITHUB_ENV
+          "BLOOD_LLVM_DLL=$root\bin\LLVM-C.dll" >> $env:GITHUB_ENV
+
+      - name: Get the finished compiler
+        id: toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: blood-windows
+          key: ${{ env.TOOLCHAIN_KEY }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: ${{ needs.compiler-ir.outputs.ready == 'true' }}
+
+      - name: Get the IR
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-windows-bootstrap
+          path: ${{ runner.temp }}/bootstrap
+
+      - name: Make the compiler
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        env:
+          BLOOD_STD_STORE: "0"
+          BLOOD_OBJ_CACHE: "0"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $boot = Join-Path $env:RUNNER_TEMP "bootstrap"
+          & "$boot\ir\bootstrap.ps1"
+          $seed = "$boot\ir\blood0.exe"
+          & $seed --version
+          if ($LASTEXITCODE -ne 0) { throw "The first compiler does not start" }
+          $out = Join-Path $env:GITHUB_WORKSPACE "blood-windows"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Set-Location "$boot\ws"
+          & $seed --db "$boot\store" build blood.drive.main -o "$out\blood.exe"
+          if ($LASTEXITCODE -ne 0) { throw "The compiler does not build itself" }
+          & "$out\blood.exe" build --std-store "$out\std-store"
+          if ($LASTEXITCODE -ne 0) { throw "The standard library does not build" }
+
+      - name: Keep the compiler
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: blood-windows
+          key: ${{ env.TOOLCHAIN_KEY }}
+          enableCrossOsArchive: true
+
+      - name: Use the compiler
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $home3 = Join-Path $env:GITHUB_WORKSPACE "blood-windows"
+          $version = (& "$home3\blood.exe" --version | Out-String).Trim()
+          if (-not $version.StartsWith("blood $env:BLOOD_VERSION ")) { throw "Wrong compiler: $version" }
+          Write-Host $version
+          $home3 >> $env:GITHUB_PATH
+          "BLOOD_STD_STORE=$home3\std-store" >> $env:GITHUB_ENV
+
+      - name: Get the packages of the lock file
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed" }
+
+      - name: Check
+        run: |
+          blood check pkg
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed" }
+
+      - name: Test
+        run: |
+          blood test pkg
+          if ($LASTEXITCODE -ne 0) { throw "blood test failed" }
+
+      - name: Build the probe of the Windows layers
+        run: |
+          blood build moustache.platform.probe.main -o "$env:RUNNER_TEMP\probe.exe"
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed" }
+
+      # The programs stay on the build computer. Nothing here publishes them.
+      - name: Build the app and the command line
+        run: |
+          foreach ($program in @("moustache.app.main", "Moustache"), @("moustache.cli.main", "moustache-cli")) {
+            blood build $program[0] -o "$env:RUNNER_TEMP\$($program[1]).exe"
+            if ($LASTEXITCODE -ne 0) { throw "blood build of $($program[0]) failed" }
+          }
+
+      # The probe only reads settings and lists. This computer has no microphone and perhaps no sound service,
+      # so a failed line is information and not an error of the build.
+      - name: Run the probe
+        continue-on-error: true
+        run: |
+          & "$env:RUNNER_TEMP\probe.exe"
+          Write-Host "Services that failed: $LASTEXITCODE"
+          exit $LASTEXITCODE

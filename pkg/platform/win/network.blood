@@ -1,0 +1,137 @@
+/// HTTPS through WinHTTP, and SHA-256 through CNG. WinHTTP checks the certificate of the server and uses the
+/// proxy of Windows. The calls wait, so run a download on its own task.
+namespace moustache.platform
+
+priv const AUTOMATIC_PROXY: u32 = 4
+priv const SECURE: u32 = 0x80_0000
+/// The status code of the answer, as a number.
+priv const STATUS_NUMBER: u32 = 0x2000_0013
+/// 64 KB
+priv const READ_SIZE: u32 = 65_536
+priv const DEFAULT_HEADER: str = "Accept: */*\r\n"
+
+/// The three handles of WinHTTP.
+@derive(Copy)
+priv struct HttpHandles { session: u64 = 0, connection: u64 = 0, request: u64 = 0 }
+
+pub layer moustache.Fetch.Windows(): moustache.Fetch needs { Native } {
+    let slot: std.sync.Mutex<HttpHandles> = std.sync.Mutex.new(HttpHandles {})
+    defer close_download(slot)
+
+    fn open(url: str, from: u64) -> u64 fails { moustache.FetchError } {
+        close_download(slot)
+        let address = HttpsAddress.of(url)?
+        slot.with_try { mut s => open_download(mut s, address, from)? }
+    }
+    fn read(mut out: Vec<u8>) -> u64 fails { moustache.FetchError } {
+        let request = slot.with { s => s.request }
+        read_download(request, mut out)?
+    }
+    fn close() { close_download(slot) }
+}
+
+/// After a failure the handles stay in `handles` until the next `close_download`.
+priv fn open_download(mut handles: HttpHandles, address: HttpsAddress, from: u64) -> u64 needs { Native } fails { moustache.FetchError } {
+    if !(std.os.target() is .Windows) { fail .Failed { code: NOT_IMPLEMENTED } }
+    handles.session = Winhttp.open(wide("Moustache/3"), AUTOMATIC_PROXY, 0, 0, 0)
+    if handles.session == 0 { fail last_http_error() }
+    let _ = Winhttp.set_timeouts(handles.session, 15_000, 15_000, 30_000, 30_000)
+    handles.connection = Winhttp.connect(handles.session, wide(address.host), address.port, 0)
+    if handles.connection == 0 { fail last_http_error() }
+    handles.request = Winhttp.request(handles.connection, wide("GET"), wide(address.path), 0, 0, 0, SECURE)
+    if handles.request == 0 { fail last_http_error() }
+    let headers = std.utf16.utf8_to_utf16("$DEFAULT_HEADER${range_header(from)}")
+    if Winhttp.send(handles.request, headers, headers.len().to_u32(), 0, 0, 0, 0) == 0 { fail last_http_error() }
+    // WinHTTP follows redirects here, but never from https to http.
+    if Winhttp.receive(handles.request, 0) == 0 { fail last_http_error() }
+    let status: u32 = 0
+    let bytes: u32 = 4
+    if Winhttp.header_number(handles.request, STATUS_NUMBER, 0, mut status, mut bytes, 0) == 0 { fail last_http_error() }
+    body_start(status.to_u64(), from)?
+}
+
+priv fn read_download(request: u64, mut out: Vec<u8>) -> u64 needs { Native } fails { moustache.FetchError } {
+    if !(std.os.target() is .Windows) { fail .Failed { code: NOT_IMPLEMENTED } }
+    if request == 0 { fail .Interrupted }
+    let piece = Vec.filled<u8>(READ_SIZE.to_u64(), 0)
+    let got: u32 = 0
+    if Winhttp.read(request, mut piece, READ_SIZE, mut got) == 0 { fail last_http_error() }
+    piece.truncate(got.to_u64())
+    out.append_move(piece)
+    got.to_u64()
+}
+
+priv fn last_http_error() -> moustache.FetchError needs { Kernel32 } {
+    if !(std.os.target() is .Windows) { return .Failed { code: NOT_IMPLEMENTED } }
+    http_error(Kernel32.last_error())
+}
+
+priv fn close_download(slot: std.sync.Mutex<HttpHandles>) needs { Winhttp } {
+    slot.with { mut s =>
+        close_handles(s)
+        s = HttpHandles {}
+    }
+}
+
+priv fn close_handles(handles: HttpHandles) needs { Winhttp } {
+    if !(std.os.target() is .Windows) { return }
+    for handle in [handles.request, handles.connection, handles.session] { if handle != 0 { let _ = Winhttp.close(handle) } }
+}
+
+@derive(Copy)
+priv struct HashHandles { algorithm: u64 = 0, hash: u64 = 0 }
+
+pub layer moustache.Sha256.Windows(): moustache.Sha256 needs { Native } {
+    let slot: std.sync.Mutex<HashHandles> = std.sync.Mutex.new(HashHandles {})
+    defer close_hash(slot)
+
+    fn begin() { begin_hash(slot) }
+    fn add(bytes: [u8]) { add_to_hash(slot, bytes) }
+    fn finish() -> str { finish_hash(slot) }
+}
+
+priv fn begin_hash(slot: std.sync.Mutex<HashHandles>) needs { Bcrypt } {
+    if !(std.os.target() is .Windows) { return }
+    close_hash(slot)
+    slot.with { mut s =>
+        if Bcrypt.open(mut s.algorithm, wide("SHA256"), 0, 0) == 0 { let _ = Bcrypt.create_hash(s.algorithm, mut s.hash, 0, 0, 0, 0, 0) }
+    }
+}
+
+priv fn add_to_hash(slot: std.sync.Mutex<HashHandles>, bytes: [u8]) needs { Bcrypt } {
+    if !(std.os.target() is .Windows) || bytes.is_empty() { return }
+    // A hash with a missing part must not look correct.
+    let code = slot.with { s => Bcrypt.add(s.hash, bytes, bytes.len().to_u32(), 0) }
+    if code != 0 { close_hash(slot) }
+}
+
+priv fn finish_hash(slot: std.sync.Mutex<HashHandles>) -> str needs { Bcrypt } {
+    if !(std.os.target() is .Windows) { return "" }
+    let hash = Vec.filled<u8>(32, 0)
+    let code = slot.with { s => if s.hash == 0 { -1 } else { Bcrypt.finish(s.hash, mut hash, 32, 0) } }
+    close_hash(slot)
+    if code != 0 { "" } else { hex_of(hash) }
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push(HEX[(b >> 4).to_u64()])
+        out.push(HEX[(b & 15).to_u64()])
+    }
+    out
+}
+priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+priv fn close_hash(slot: std.sync.Mutex<HashHandles>) needs { Bcrypt } {
+    slot.with { mut s =>
+        destroy_hash(s)
+        s = HashHandles {}
+    }
+}
+
+priv fn destroy_hash(handles: HashHandles) needs { Bcrypt } {
+    if !(std.os.target() is .Windows) { return }
+    if handles.hash != 0 { let _ = Bcrypt.destroy_hash(handles.hash) }
+    if handles.algorithm != 0 { let _ = Bcrypt.close(handles.algorithm, 0) }
+}

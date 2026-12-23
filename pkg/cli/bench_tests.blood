@@ -1,0 +1,110 @@
+namespace moustache.cli
+
+priv fn bench_options(move more: Vec<str>) -> BenchOptions fails { cli.Usage } {
+    let args: Vec<str> = ["bench", "/call.wav", "--reference", "/right.txt", "--dict", "/terms.txt", "--out-dir", "/out"]
+    args.append_move(more)
+    match parse_line(args)?.command { .Bench { options } => options.clone(), _ => fail cli.refuse("not bench") }
+}
+
+priv fn write_bench_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_two_voices("/call.wav")?
+    std.sys.write_text("/right.txt", "[00:00:01] Anna: de lane is leeg\n")?
+    std.sys.write_text("/terms.txt", "Splunk\nlane;leen\n")?
+}
+
+test "a reference loses its times and names" {
+    let text = "[00:00:01] Anna: Hoi Bram\nBram van Dijk: ja, de lane\nGewoon tekst: met dubbelepunt 12:00"
+    assert clean_reference(text) == "Hoi Bram ja, de lane met dubbelepunt 12:00"
+}
+
+test "a time in a sentence is not a name" {
+    assert clean_reference("12:00 is goed") == "12:00 is goed"
+}
+
+test "a list of terms can be text or CSV" {
+    let terms = read_terms("\u{feff}term,misspelling\nSplunk\nlane;leen\n# comment\n\"Empty Tray Detection\",ETD\nsplunk\n\n")
+    assert [t.text.clone() for t in terms] == ["Splunk", "lane", "Empty Tray Detection"]
+    assert [t.misheard.clone() for t in terms] == [.None, .Some("leen"), .Some("ETD")]
+}
+
+test "a term counts as a word, as the start of a word and as a phrase" {
+    let counts = term_counts("Splunk data in Splunk, lane", "plunkdata in Splunkdata, leen", ["Splunk", "lane"])
+    assert counts == [TermCount { term: "Splunk", reference: 2, result: 1 }, TermCount { term: "lane", reference: 1, result: 0 }]
+    assert term_counts("Empty tray detection. No empty tray detection", "", ["Empty Tray Detection"])[0].reference == 2
+}
+
+test "a short line in another language is a language switch" {
+    assert language_switches(["I don't", "ja dat klopt"], "nl") == ["I don't"]
+}
+
+test "one engine is measured against the reference" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, Engines.Ready, Recognizer.Scripted(["de leen is leeg"], .None), Polisher.LastLine
+        Speakers.Scripted([]), Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet), std.sys.Stdio.Capture
+    } {
+        write_bench_files()?
+        let raw = measure_engine(bench_options(["--engine", "gemma", "--transcript-out", "/t.md"])?, .Gemma)?
+        assert raw.wer_vs_reference == 0.25
+        assert raw.term_hits == 0
+        assert raw.term_errors == 1
+        assert raw.audio_ms == 4_000
+        assert raw.processor == "cpu"
+        assert std.text.from_utf8(std.sys.Fs.read("/t.md")?)? == "[00:00:00] de leen is leeg\n"
+        let corrected = measure_engine(bench_options(["--engine", "gemma", "--use-dict"])?, .Gemma)?
+        assert corrected.wer_vs_reference == 0.0
+        assert corrected.term_hits == 1
+    }
+}
+
+test "the folder of an online meeting has two sides" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        std.sys.Fs.write("/m/mic.pcm", [0, 64, 0, 192])?
+        std.sys.Fs.write("/m/remote.pcm", [])?
+        assert read_tracks("/m")? == [[0.5, -0.5], []]
+    }
+}
+
+test "an engine that is not installed is skipped and the summary has all runs" {
+    provide { std.sys.MemFs, Process.Exits(3), std.sys.Clock.Test, std.sys.Stdio.Capture, Progress.Lines(.Quiet) } {
+        write_bench_files()?
+        let rows = compare(bench_options([])?, test_home())?
+        assert [r.setup.clone() for r in rows] == ["1-parakeet", "2-parakeet-dict", "3-gemma", "4-gemma-dict"]
+        let csv = std.text.from_utf8(std.sys.Fs.read("/out/summary.csv")?)?
+        assert csv.starts_with("\"setup\",\"status\",\"models\",\"wall_s\",\"live_stt_s\",\"diarize_s\",\"postcall_s\",\"stop_to_transcript_s\",\"wer\"")
+        assert csv.contains("\"3-gemma\",\"skipped\",\"\",\"1.5\"")
+        assert std.text.from_utf8(std.sys.Fs.read("/out/1-parakeet.stderr.log")?)? == "a reason"
+    }
+}
+
+test "a run that fails tells where its log is" {
+    provide { std.sys.MemFs, Process.Exits(1), std.sys.Clock.Test, std.sys.Stdio.Capture, Progress.Lines(.Quiet) } {
+        write_bench_files()?
+        let rows = compare(bench_options([])?, test_home())?
+        assert rows[0].outcome is .Failed { note } && note == "Exit status 1. See 1-parakeet.stderr.log."
+    }
+}
+
+test "the summary has the columns of version 2 and the new ones" {
+    let result = BenchResult {
+        engine: "gemma", processor: "gpu", dictionary: true, audio_ms: 60_000, models: [BenchModel { id: "gemma", bytes_on_disk: 2_097_152 }],
+        load_ms: 2_000, live_stt_ms: 6_040, wer_vs_reference: 0.125, term_hits: 7, term_total: 9, term_errors: 2, terms: [], language_switches: [],
+        peak_memory_bytes: .Some(3_145_728),
+    }
+    let rows = [
+        BenchRow { setup: "4-gemma-dict", wall_ms: 9_000, outcome: .Ok(result) },
+        BenchRow { setup: "3-gemma", wall_ms: 100, outcome: .Failed { note: "a | b" } },
+    ]
+    let md = summary_markdown(bench_options(["--lang", "nl"])?, rows)
+    assert md.starts_with("# Benchmark summary\n\nMeeting folder: /call.wav  \nReference: /right.txt  \nLanguage: nl  \n\n| setup | status |")
+    assert md.contains("| 4-gemma-dict | ok | gemma (2 MB) | 9.0 | 6.0 | n/a | n/a | n/a | 0.1250 | 2 | 0 | n/a | n/a | n/a | n/a |  | 7 | 9 | 2.0 | 3 | gpu |")
+    assert md.contains("| a / b |")
+    for row in rows { assert row.cells(.Csv).len() == 21 }
+}
+
+test "a child gets arguments that the parser reads back" {
+    let o = bench_options(["--lang", "nl", "--terms", "a,b"])?
+    let line = parse_line(setup_arguments(SETUPS[3], o, test_home()))?
+    assert line.data_dir == .Some(test_home().root)
+    assert line.command is .Bench { options } && options.engine == .Some(.Gemma) && options.use_dict && options.recording == "/call.wav" && options.out == .Some("/out/4-gemma-dict.json")
+}

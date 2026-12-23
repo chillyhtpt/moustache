@@ -1,0 +1,139 @@
+/// Language evidence from function words: enough to notice a translation or a wrong recognition, with no model.
+namespace moustache.flow
+
+priv const ENGLISH_MARKERS: [str; 36] = [
+    "the", "i", "i'm", "i'll", "i've", "you", "you're", "you'll", "is", "are", "was", "were", "will", "would", "can", "could",
+    "should", "do", "does", "did", "to", "and", "of", "in", "that", "it", "it's", "for", "with", "this", "have", "has", "not",
+    "we", "they", "my",
+]
+priv const DUTCH_MARKERS: [str; 46] = [
+    "ik", "het", "de", "een", "van", "en", "dat", "dit", "is", "met", "voor", "niet", "zijn", "op", "te", "aan", "om", "zal",
+    "zullen", "doen", "maar", "ook", "heb", "heeft", "hebben", "naar", "bij", "uit", "nog", "wel", "kan", "kunnen", "worden",
+    "wij", "mijn", "je", "jij", "ze", "er", "hier", "als", "wat", "dan", "dus", "morgen",
+    "vandaag",
+]
+priv const OTHER_MARKERS: [str; 48] = [
+    "ich", "und", "der", "die", "das", "nicht", "ein", "eine", "wir", "für", "werden", "haben", "je", "le", "la", "les", "des",
+    "et", "est", "pas", "un", "une", "pour", "dans", "que", "qui", "avec", "sur", "nous", "mais", "yo", "el", "en", "es", "por",
+    "con", "para", "no", "eu", "não", "nao", "com", "uma", "um", "sie", "auch", "aber", "ist",
+]
+
+/// Lower case, without the marks around the word. It keeps the apostrophe of "I'm".
+priv fn plain_word(word: view str) -> str {
+    let bare = trim_marks(word).to_owned()
+    std.text.lower(std.text.replace(bare, "\u{2019}", "'"))
+}
+
+priv fn count_in(tokens: Vec<str>, markers: [str]) -> u64 {
+    let n: u64 = 0
+    for token in tokens {
+        if is_in(markers, token) { n += 1 }
+    }
+    n
+}
+
+/// Whether `answer` is a translation of `source`.
+pub fn changes_language(source: str, answer: str) -> bool {
+    let cjk_before = cjk_count(source)
+    let cjk_after = cjk_count(answer)
+    if (cjk_before >= 2 && cjk_after == 0) || (cjk_before == 0 && cjk_after >= 2) { return true }
+    let before = [plain_word(word) for word in words(source)]
+    let after = [plain_word(word) for word in words(answer)]
+    let english_before = count_in(before, ENGLISH_MARKERS)
+    let english_after = count_in(after, ENGLISH_MARKERS)
+    let dutch_before = count_in(before, DUTCH_MARKERS)
+    let dutch_after = count_in(after, DUTCH_MARKERS)
+    if english_before <= 1 && english_after >= 2 {
+        if dutch_before >= 2 && dutch_after == 0 { return true }
+        if count_in(before, OTHER_MARKERS) >= 2 && count_in(after, OTHER_MARKERS) == 0 { return true }
+    }
+    english_before >= 3 && dutch_before == 0 && dutch_after >= 2 && english_after == 0
+}
+
+// Function words that occur in one language only. Words that the languages share, such as "in", "we" and
+// "de", are not in the lists.
+priv const DUTCH_WORDS: [str; 103] = [
+    "het", "een", "dat", "die", "niet", "ik", "je", "jij", "ze", "zijn", "van", "op", "met", "voor", "naar", "maar",
+    "ook", "nog", "wel", "dan", "als", "er", "om", "te", "wat", "hoe", "waar", "kan", "moet", "gaat", "heb", "hebt",
+    "heeft", "ja", "nee", "dus", "toch", "even", "gewoon", "eigenlijk", "zit", "deze", "dit", "daar", "hier", "zo",
+    "nu", "al", "kunnen", "wordt", "worden", "mij", "mijn", "jouw", "hij", "zij", "ons", "onze", "hun", "bij", "uit",
+    "tot", "over", "door", "geen", "iets", "alles", "oké", "goed", "zeg", "zeggen", "weet", "denk", "kijk", "klopt",
+    "inderdaad", "precies", "heel", "veel", "wij", "jullie", "of", "nou", "hè", "toen", "zou", "zal", "wil", "mee",
+    "aan", "na", "geval", "ben", "bent", "was", "waren", "komt", "komen", "doen", "doet", "ga", "zien", "zie",
+]
+priv const ENGLISH_WORDS: [str; 66] = [
+    "the", "a", "and", "are", "that", "this", "it", "i", "you", "they", "not", "with", "for", "but", "also", "well",
+    "then", "what", "how", "where", "can", "must", "going", "have", "has", "yes", "so", "just", "actually", "there",
+    "now", "don't", "do", "does", "be", "were", "my", "your", "he", "she", "our", "their", "at", "from", "by",
+    "about", "all", "some", "interesting", "think", "know", "right", "okay", "yeah", "really", "would", "could",
+    "should", "very", "because", "it's", "i'm", "that's", "there's", "of", "to",
+]
+priv const SPANISH_WORDS: [str; 23] = [
+    "que", "quiero", "el", "la", "los", "las", "y", "es", "un", "una", "por", "para", "con", "sí", "pero", "yo", "tu",
+    "muy", "hola", "bueno", "pues", "esto", "eso",
+]
+priv const GERMAN_WORDS: [str; 18] = [
+    "ich", "nicht", "und", "ist", "das", "der", "die", "sie", "wir", "auch", "noch", "aber", "mit", "für", "auf",
+    "doch", "sehr", "jetzt",
+]
+
+/// The number of function words of one language in a text. `language` is an ISO 639-1 code.
+@derive(Copy, Eq, Show)
+pub struct LanguageHits { pub dutch: u64, pub english: u64, pub spanish: u64, pub german: u64 }
+
+pub fn LanguageHits.of(text: str) -> LanguageHits {
+    let tokens = [plain_word(word) for word in words(text)]
+    LanguageHits {
+        dutch: count_in(tokens, DUTCH_WORDS),
+        english: count_in(tokens, ENGLISH_WORDS),
+        spanish: count_in(tokens, SPANISH_WORDS),
+        german: count_in(tokens, GERMAN_WORDS),
+    }
+}
+
+priv fn LanguageHits.by_code(h: LanguageHits) -> [(str, u64); 4] {
+    [("nl", h.dutch), ("en", h.english), ("es", h.spanish), ("de", h.german)]
+}
+
+pub fn LanguageHits.total(h: LanguageHits) -> u64 { h.dutch + h.english + h.spanish + h.german }
+
+pub fn LanguageHits.in_language(h: LanguageHits, language: str) -> u64 {
+    for (code, count) in h.by_code() {
+        if code == language { return count }
+    }
+    0
+}
+
+/// The language with the most hits, or `.None` when two languages are equal or there is no hit.
+pub fn LanguageHits.leader(h: LanguageHits) -> Option<str> {
+    let best: Option<str> = .None
+    let most: u64 = 0
+    for (code, count) in h.by_code() {
+        if count > most {
+            best = .Some(code.clone())
+            most = count
+        } else if count == most {
+            best = .None
+        }
+    }
+    best
+}
+
+/// The language of a meeting: the setting of the user, or the language with the most hits. Dutch when there
+/// is no evidence.
+pub fn main_language(setting: Option<str>, texts: [str]) -> str {
+    if setting is .Some(code) && !code.is_empty() && code != "auto" {
+        // "nl-NL" and "nl_NL" are Dutch.
+        let end = code.find_byte_from(0, { b => b == '-' || b == '_' }) ?? code.len()
+        return std.text.lower(code[..end].clone())
+    }
+    let sum = LanguageHits { dutch: 0, english: 0, spanish: 0, german: 0 }
+    for text in texts {
+        let h = LanguageHits.of(text)
+        sum = LanguageHits {
+            dutch: sum.dutch + h.dutch, english: sum.english + h.english, spanish: sum.spanish + h.spanish,
+            german: sum.german + h.german,
+        }
+    }
+    sum.leader() ?? "nl"
+}

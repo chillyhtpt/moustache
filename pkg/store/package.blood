@@ -1,0 +1,17 @@
+/// `moustache.store`: the database of the user, and the import from version 2. No C.
+/// `tests` runs python3 to build version 2 files and to check the new file with another SQLite.
+Package {
+    name: "moustache.store"
+    version: "3.0.0"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env, .Process, .Scheduler]
+    deps: [
+        Dep { name: "moustache" }
+        Dep { name: "moustache.text" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    batches: [
+        Batch { name: "store", include: ["pkg/store/*.blood"], exclude: ["pkg/store/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/store/*_tests.blood"] }
+    ]
+}

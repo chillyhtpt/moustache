@@ -1,0 +1,221 @@
+/// Random event orders against a model of the application. The model loses replies, repeats them, sends
+/// them late and fires timers in any order. Each test runs 400 seeds and names the first seed that fails.
+namespace moustache.flow
+
+priv const SEEDS: u64 = 400
+
+/// The first seed for which `holds` is false.
+priv fn failing_seed(holds: (mut std.Tape) -> bool) -> Option<u64> {
+    for seed in 0..SEEDS {
+        let t = std.tape.fresh(seed)
+        if !holds(mut t) { return .Some(seed) }
+    }
+    .None
+}
+
+/// What the application knows about its recordings.
+struct FakeApp {
+    session: Session
+    now: std.time.Instant = std.time.Instant { ns: 0 }
+    replies: Vec<Event> = []
+    timers: Vec<Timer> = []
+    opened: Vec<u64> = []
+    archived: Vec<u64> = []
+    released: Vec<u64> = []
+    dropped: Vec<u64> = []
+    /// Recordings that hold words: longer than the limit, and not one short press.
+    spoken: Vec<u64> = []
+    saved: Vec<u64> = []
+    /// Text that went to a window or to the clipboard before it was saved.
+    unsaved_deliveries: u64 = 0
+    confirmed: Vec<u64> = []
+}
+
+priv fn FakeApp.new() -> FakeApp { FakeApp { session: Session.new(GestureOptions {}, 1) } }
+
+priv fn FakeApp.send(mut app: FakeApp, mut t: std.Tape, move event: Event) {
+    app.now = std.time.Instant { ns: app.now.ns + t.pick(700) * 1_000_000 }
+    if event is .Pasted(id) { app.confirmed.push(id) }
+    if event is .Copied(id) { app.confirmed.push(id) }
+    for effect in app.session.step(app.now, move event) { app.perform(mut t, effect) }
+}
+
+priv fn FakeApp.perform(mut app: FakeApp, mut t: std.Tape, effect: Effect) {
+    match effect {
+        .Open(id) => {
+            app.opened.push(id)
+            app.replies.push(.Opened { id, target: if t.bool() { .Some(notes_window()) } else { .None } })
+            app.replies.push(.Samples { id, level: 0.5 })
+            if t.pick(8) == 0 { app.replies.push(.MicrophoneFailed { id, error: .DeviceLost }) }
+        }
+        .Close(id) => {
+            let length = std.time.millis(t.pick(3_000).to_i64())
+            if length >= SHORTEST_DICTATION { app.spoken.push(id) }
+            app.replies.push(.Closed { id, length })
+        }
+        .Arm { timer, .. } => app.timers.push(timer),
+        .Recognize(id) => {
+            let text = if t.pick(6) == 0 { "" } else { "words of $id" }
+            let polish: PolishPlan = if t.bool() { .Rewrite } else { .Keep(.TurnedOff) }
+            app.replies.push(.Recognized { id, heard: moustache.Heard { text: text.clone() }, text, polish })
+            if t.pick(6) == 0 { app.replies.push(.RecognitionFailed { id, error: .ModelMissing }) }
+        }
+        .SaveWords { id, .. } => app.saved.push(id),
+        .Rewrite { id, part, text } => {
+            app.replies.push(.Rewritten { id, part, answer: text.clone() })
+            if t.pick(4) == 0 { app.replies.push(.RewriteFailed { id, part, reason: .StillLoading }) }
+        }
+        .Paste { id, .. } => {
+            if !app.saved.contains(id) { app.unsaved_deliveries += 1 }
+            app.replies.push(if t.pick(3) == 0 { .PasteFailed { id, error: .NoTarget } } else { .Pasted(id) })
+        }
+        .Copy { id, .. } => {
+            if !app.saved.contains(id) { app.unsaved_deliveries += 1 }
+            app.replies.push(if t.pick(3) == 0 { .CopyFailed(id) } else { .Copied(id) })
+        }
+        .Archive(id) => app.archived.push(id),
+        .Release(id) => app.released.push(id),
+        .Drop(id) => app.dropped.push(id),
+        .Abort(_) | .SaveResult { .. } | .Forget { .. } | .PassKey => {}
+    }
+}
+
+/// One random thing: a user action, a reply in any order, a repeated reply, or a timer.
+priv fn FakeApp.act(mut app: FakeApp, mut t: std.Tape) {
+    let action = t.pick(16)
+    match action {
+        0 | 1 | 2 => app.send(mut t, .Key(.Down)),
+        3 | 4 => app.send(mut t, .Key(.Up)),
+        5 => app.send(mut t, .Key(.BarStart)),
+        6 => app.send(mut t, .Key(.Stop)),
+        7 => app.send(mut t, .Cancel),
+        8 => app.send(mut t, .Recover),
+        9 => app.send(mut t, .Learned { word: "Splunk" }),
+        10 => app.send(mut t, .Key(.Resumed)),
+        11 => app.fire_timer(mut t),
+        12 => {
+            if app.replies.is_empty() { return }
+            let again = app.replies[t.pick(app.replies.len())].clone()
+            app.send(mut t, again)
+        }
+        _ => {
+            if app.replies.is_empty() { return }
+            let at = t.pick(app.replies.len())
+            if app.replies.try_remove(at) is .Some(reply) { app.send(mut t, reply) }
+        }
+    }
+}
+
+priv fn FakeApp.fire_timer(mut app: FakeApp, mut t: std.Tape) {
+    if app.timers.is_empty() { return }
+    let at = t.pick(app.timers.len())
+    if app.timers.try_remove(at) is .Some(timer) { app.send(mut t, .Elapsed(timer)) }
+}
+
+priv fn FakeApp.is_recording(app: FakeApp) -> bool {
+    app.session.bar() is .Opening | .Listening { .. }
+}
+
+/// Ends an open recording and then fires timers only. No other reply arrives.
+priv fn FakeApp.settle(mut app: FakeApp, mut t: std.Tape) -> bool {
+    if app.is_recording() { app.send(mut t, .Cancel) }
+    for _ in 0..500u64 {
+        if app.timers.is_empty() { return true }
+        app.fire_timer(mut t)
+    }
+    false
+}
+
+priv fn times(ids: Vec<u64>, id: u64) -> u64 {
+    let n: u64 = 0
+    for other in ids {
+        if other == id { n += 1 }
+    }
+    n
+}
+
+priv fn run_random_session(mut t: std.Tape) -> FakeApp {
+    let app = FakeApp.new()
+    for _ in 0..60u64 { app.act(mut t) }
+    app
+}
+
+test "no event order leaves the bar stuck" {
+    let failed = failing_seed { t =>
+        let app = run_random_session(mut t)
+        app.settle(mut t) && app.session.bar() == .Resting && !app.session.takes_cancel()
+    }
+    assert failed == .None
+}
+
+test "each recording is archived, released or dropped exactly once" {
+    let failed = failing_seed { t =>
+        let app = run_random_session(mut t)
+        let _ = app.settle(mut t)
+        app.opened.view_of().all { id =>
+            times(app.archived, id) + times(app.released, id) + times(app.dropped, id) == 1
+        }
+    }
+    assert failed == .None
+}
+
+test "a recording that Moustache gives back has no stored words" {
+    let failed = failing_seed { t =>
+        let app = run_random_session(mut t)
+        let _ = app.settle(mut t)
+        app.released.view_of().all { id => !app.saved.contains(id) }
+    }
+    assert failed == .None
+}
+
+test "text is saved before it leaves Moustache" {
+    let failed = failing_seed { t =>
+        run_random_session(mut t).unsaved_deliveries == 0
+    }
+    assert failed == .None
+}
+
+test "a cancel always leaves the listening and working states" {
+    let failed = failing_seed { t =>
+        let app = run_random_session(mut t)
+        let busy = app.session.takes_cancel()
+        let before = app.session.bar()
+        app.send(mut t, .Cancel)
+        !busy || app.session.bar() != before || before is .Learned { .. } | .Problem { .. } | .Done(_) | .Cancelled
+    }
+    assert failed == .None
+}
+
+test "only a recording without words is dropped" {
+    let failed = failing_seed { t =>
+        let app = FakeApp.new()
+        // Holds of 400 ms or longer, so no recording is one short press.
+        for _ in 0..12u64 {
+            app.send(mut t, .Key(.Down))
+            app.now = std.time.Instant { ns: app.now.ns + 400_000_000 }
+            let release: Event = if t.pick(4) == 0 { .Cancel } else { .Key(.Up) }
+            app.send(mut t, release)
+            app.send(mut t, .Key(.Up))
+            for _ in 0..t.pick(8) {
+                if app.replies.is_empty() { break }
+                if app.replies.try_remove(t.pick(app.replies.len())) is .Some(reply) { app.send(mut t, reply) }
+            }
+        }
+        let _ = app.settle(mut t)
+        app.dropped.view_of().all { id => !app.spoken.contains(id) }
+    }
+    assert failed == .None
+}
+
+test "the bar says pasted or copied only after Windows confirms it" {
+    let failed = failing_seed { t =>
+        let app = FakeApp.new()
+        let honest = true
+        for _ in 0..60u64 {
+            app.act(mut t)
+            if app.session.bar() is .Done(_) && app.confirmed.is_empty() { honest = false }
+        }
+        honest
+    }
+    assert failed == .None
+}

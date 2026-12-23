@@ -1,0 +1,179 @@
+/// One meeting: the notes of the user first, then the AI notes, and the transcript behind them.
+namespace moustache.ui
+
+fn draw_meeting(s: State, mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
+    plain_field(mut v, p, "title", "Title of the meeting", m.title.clone() ?? m.record.summary.title.clone(), |move text| .EditTitle(move text))
+    let summary = m.record.summary.clone()
+    let long = if summary.duration_ms is .Some(ms) { ", ${length(ms)}" } else { "" }
+    line(mut v, "when", "${s.clock.day(m.record.at)}, ${s.clock.time(m.record.at)}$long", p.muted, inter(12.0))
+    v.row("parts", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        option(mut v, p, "notes", "Notes", m.part is .Notes, .Part(.Notes))
+        option(mut v, p, "transcript", "Transcript", m.part is .Transcript, .Part(.Transcript))
+        v.space()
+        if s.timeline.shelf is .Trash {
+            button(mut v, p, "restore", "Restore", .Quiet, .Untrash(m.id))
+            button(mut v, p, "delete", "Delete forever", .Bare, .DeleteForever(m.id))
+        } else {
+            button(mut v, p, "copy", "Copy", .Quiet, .Copy(m.as_text()))
+            if !m.is_live() { button(mut v, p, "trash", "Move to trash", .Bare, .Trash(m.id)) }
+        }
+        button(mut v, p, "close", "Close", .Bare, .CloseDetail)
+    }
+    match m.part { .Notes => draw_notes(mut v, p, m), .Transcript => draw_transcript(mut v, p, m) }
+}
+
+fn draw_notes(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
+    let rows = m.note_rows()
+    v.col("notes", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in m.notes_reel.first..std.num.min(m.notes_reel.first + SHOWN_ROWS, rows.len()) {
+            match rows[i] {
+                .MyHeading => line(mut v, "mine", "My notes", p.text, inter(14.0, ui.FACE_SEMIBOLD))
+                .Line(at) => {
+                    v.col_at("line", at, ui.Box { w: .Fill }) { mut v =>
+                        plain_field(mut v, p, "note line", "Note ${at + 1}", m.lines[at], |move text| .EditLine { at, text: move text })
+                        v.on_key(.Enter, ui.Mods {}, .NextLine { at })
+                    }
+                }
+                .Draft => {
+                    plain_field(mut v, p, "note draft", "Add a note", m.draft, |move text| .EditDraft(move text))
+                    v.on_key(.Enter, ui.Mods {}, .NextLine { at: m.lines.len() })
+                    if m.lines.is_empty() { para(mut v, "draft help", "Type a note and press Enter. Only you change these notes.", p.muted, inter(12.0)) }
+                }
+                .AiHeading => draw_ai_heading(mut v, p, m)
+                .AiState => draw_ai_state(mut v, p, m)
+                .Ai(at) => draw_ai_note(mut v, p, m, at)
+            }
+        }
+    }
+}
+
+fn draw_ai_heading(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
+    v.row("ai", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        line(mut v, "text", "Written by AI", p.assistant, inter(14.0, ui.FACE_SEMIBOLD))
+        v.space()
+        if !(m.writing is .Running) && !m.record.segments.is_empty() {
+            button(mut v, p, "write", if m.record.ai_notes.is_empty() { "Write notes" } else { "Write again" }, .Quiet, .WriteNotes)
+        }
+    }
+}
+
+fn draw_ai_state(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
+    let (text, ink) = match m.writing {
+        .Running => ("The AI writes the notes. This can take a few minutes.", p.muted)
+        .Failed => ("The AI could not write the notes. Your notes and the transcript are safe. Try again.", p.warn)
+        .Idle => (if m.record.segments.is_empty() { "The transcript is empty, so there is nothing to write." } else { "There are no AI notes yet." }, p.muted)
+    }
+    para(mut v, "ai state", text, ink, inter(13.0))
+}
+
+/// AI text has its own color and a line at its left, and each note opens its place in the transcript.
+fn draw_ai_note(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting, at: u64) {
+    let note = m.record.ai_notes[at].clone()
+    let mark = v.style(ui.Style { bg: paint(p.assistant) })
+    v.row_at("ai note", at, ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.rect("mark", ui.Box { w: .Fixed(2.0), h: .Fixed(18.0), style: mark })
+        let font = match note.kind { .Heading => inter(14.0, ui.FACE_SEMIBOLD), .Point | .Paragraph => inter(14.0) }
+        para(mut v, "text", if note.kind is .Point { "- ${note.text}" } else { note.text.clone() }, p.assistant, font)
+        for i in 0..std.num.min(note.sources.len(), 3) {
+            if segment_at(m.record, note.sources[i]) is .Some(place) {
+                button(mut v, p, "source $i", length(m.record.segments[place].start_ms), .Bare, .ShowSource(note.sources[i]))
+                v.describe(0, "Source in the transcript")
+            }
+        }
+    }
+}
+
+fn draw_transcript(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
+    let count = m.record.segments.len()
+    if count == 0 {
+        if m.is_live() {
+            state_text(mut v, p, "empty", "Listening", "The words show here after each sentence.")
+        } else {
+            state_text(mut v, p, "empty", "No transcript", "Moustache heard no speech in this meeting.")
+        }
+        return
+    }
+    if m.naming is .Some(n) { draw_naming(mut v, p, n) }
+    let follows = m.follow is .Newest
+    let first = if follows { count.saturating_sub(SHOWN_ROWS) } else { m.transcript_reel.first }
+    v.col("transcript", ui.Box { w: .Fill, h: .Fill, gap: 8.0, justify: if follows { .End } else { .Start }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in first..std.num.min(first + SHOWN_ROWS, count) { draw_segment(mut v, p, m, i, first) }
+    }
+    if m.is_live() && !follows { button(mut v, p, "newest", "Go to the newest words", .Primary, .JumpToNewest) }
+}
+
+fn draw_segment(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting, at: u64, first: u64) {
+    let segment = m.record.segments[at].clone()
+    let is_marked = m.marked == .Some(segment.id)
+    let style = v.style(ui.Style { radius: 6.0, bg: paint(if is_marked { p.hover } else { p.surface }) })
+    v.col_at("segment", segment.id.raw.to_u64(), ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(6.0, 4.0), style }) { mut v =>
+        if at == first || m.record.segments[at - 1].speaker != segment.speaker {
+            v.row("who", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                draw_speaker(mut v, p, m, segment)
+                line(mut v, "time", length(segment.start_ms), p.muted, inter(12.0, ui.FACE_TABULAR_MONO))
+            }
+        }
+        para(mut v, "text", segment.text, p.text, inter(14.0))
+        for c in m.record.corrections {
+            if c.segment != segment.id { continue }
+            draw_correction(mut v, p, c)
+        }
+    }
+}
+
+fn draw_speaker(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting, segment: moustache.store.Segment) {
+    for speaker in m.record.speakers {
+        if segment.speaker != .Some(speaker.id) { continue }
+        let sure = if speaker.certainty is .Low { "${speaker.label} (not sure)" } else { speaker.label.clone() }
+        button(mut v, p, "speaker", sure, .Bare, .NameSpeaker(speaker.id))
+        v.describe(0, "Change the name")
+        return
+    }
+    line(mut v, "speaker", "Unknown speaker", p.muted, inter(13.0, ui.FACE_SEMIBOLD))
+}
+
+fn draw_correction(mut v: ui.View<Msg>, p: Palette, c: moustache.store.Correction) {
+    let is_on = c.state is .Applied
+    v.row_at("correction", c.id.raw.to_u64(), ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        let text = if is_on { "Changed \"${c.change.heard}\" to \"${c.change.written}\"" } else { "Kept \"${c.change.heard}\"" }
+        para(mut v, "text", text, p.assistant, inter(12.0))
+        let label = if is_on { "Undo" } else { "Change again" }
+        button(mut v, p, "undo", label, .Bare, .SetCorrection { id: c.id, state: if is_on { .Undone } else { .Applied } })
+        v.describe(0, text)
+    }
+}
+
+fn draw_naming(mut v: ui.View<Msg>, p: Palette, n: Naming) {
+    let style = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), ..card(p) })
+    let keeps = n.remember is .Voice
+    v.col("naming", ui.Box { w: .Fill, gap: 8.0, style }) { mut v =>
+        entry(mut v, p, "speaker name", "Who is this speaker?", n.name, |move text| .EditSpeaker(move text))
+        v.on_key(.Enter, ui.Mods {}, .SaveSpeaker)
+        switch(mut v, p, "remember", "Remember this voice", "Moustache then knows this person in later meetings.", keeps,
+            .RememberVoice(if keeps { .NameOnly } else { .Voice }))
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            button(mut v, p, "cancel", "Cancel", .Bare, .CancelSpeaker)
+            button(mut v, p, "save", "Save the name", .Primary, .SaveSpeaker)
+        }
+    }
+}
+
+/// The complete meeting as Markdown. The AI part has its own heading.
+pub fn OpenMeeting.as_text(m: OpenMeeting) -> str {
+    let out = "# ${meeting_title(m.record.summary)}\n"
+    let notes = m.notes()
+    if !notes.is_empty() { out.push("\n## My notes\n\n$notes\n") }
+    if !m.record.ai_notes.is_empty() {
+        out.push("\n## Written by AI\n\n")
+        for note in m.record.ai_notes {
+            match note.kind { .Heading => out.push("### ${note.text}\n"), .Point => out.push("- ${note.text}\n"), .Paragraph => out.push("${note.text}\n") }
+        }
+    }
+    if m.record.segments.is_empty() { return out }
+    out.push("\n## Transcript\n\n")
+    for segment in m.record.segments {
+        let who = for v in m.record.speakers { if segment.speaker == .Some(v.id) { break v.label.clone() } } else { "Unknown speaker" }
+        out.push("${length(segment.start_ms)} $who: ${segment.text}\n")
+    }
+    out
+}

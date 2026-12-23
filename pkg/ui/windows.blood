@@ -1,0 +1,59 @@
+/// The two windows as `ui.app` declares them. The state decides their size, place and visibility.
+namespace moustache.ui
+
+/// All controls of each page fit in this width.
+pub const LEAST_WINDOW: Extent = Extent { w: 960.0, h: 600.0 }
+
+@derive(Copy, Eq, Show)
+pub enum Window { Main, Bar }
+
+pub fn declare_windows(s: State, mut shell: ui.app.Shell<Window, Msg>) {
+    shell.window_with(.Main, "Moustache", s.main_spec())
+    shell.on_close(.CloseMain)
+    shell.window_with(.Bar, "Moustache bar", s.bar_spec())
+}
+
+pub fn draw_window(window: Window, s: State, mut v: ui.View<Msg>) {
+    match window { .Main => draw_main(s, mut v), .Bar => draw_bar(s, mut v) }
+}
+
+/// Both windows and the work that the app did not do yet.
+pub struct Desk { pub state: State, pub requests: Vec<Request> = [] }
+
+/// One turn of both windows. The app then takes and does `requests`. `false` when Moustache must end.
+pub fn Desk.next(mut d: Desk, mut runner: ui.app.Runner<Window, Msg>) -> bool needs { ui.WindowHost } {
+    runner.next(mut d, declare_desk, draw_desk, update_desk)
+}
+
+/// Gives an answer of the app to the windows.
+pub fn Desk.tell(mut d: Desk, mut runner: ui.app.Runner<Window, Msg>, msg: Msg) -> bool needs { ui.WindowHost } {
+    runner.send(mut d, .Main, msg.clone(), update_desk) || runner.send(mut d, .Bar, msg.clone(), update_desk)
+}
+
+fn declare_desk(d: Desk, mut shell: ui.app.Shell<Window, Msg>) { declare_windows(d.state, mut shell) }
+fn draw_desk(window: Window, d: Desk, mut v: ui.View<Msg>) { draw_window(window, d.state, mut v) }
+fn update_desk(mut d: Desk, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    for r in move d.state.apply(move msg, mut cmds) { d.requests.push(move r) }
+}
+
+/// Moustache stays active when the user closes this window.
+pub fn State.main_spec(s: State) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1_040.0, 720.0), min: .Some(ui.app.Size.new(LEAST_WINDOW.w, LEAST_WINDOW.h)), close: .Hide, visible: s.main_open
+        }
+        theme: s.theme, motion: s.motion, capacity: 1_024
+    }
+}
+
+/// An overlay never takes the focus, so the words still go to the application of the user.
+pub fn State.bar_spec(s: State) -> ui.app.WindowSpec {
+    let size = s.bar_extent()
+    let at = s.bar_position()
+    ui.app.WindowSpec {
+        kind: .OverlayHud {
+            size: ui.app.Size.new(size.w, size.h), origin: .Some(ui.app.Point.new(at.0, at.1)), visible: !(s.bar_face() is .Hidden)
+        }
+        theme: s.theme, motion: s.motion
+    }
+}

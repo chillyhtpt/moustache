@@ -1,0 +1,73 @@
+/// From the words of the recognizer to the words that the user gets.
+namespace moustache.app
+
+/// The words page of the user.
+pub struct Vocabulary {
+    pub terms: Vec<moustache.text.Term> = []
+    pub snippets: Vec<moustache.text.Snippet> = []
+    pub rules: Vec<moustache.text.AppRule> = []
+}
+
+/// The engine for this work, and the engine that continues when it fails.
+@derive(Copy, Eq)
+pub struct Engines.Plan { pub first: moustache.Engine, pub spare: Option<moustache.Engine> = .None }
+
+/// The choice of the user when its model is here, and otherwise the other engine. Parakeet can replace Gemma during the
+/// work, and not the reverse: a part for Parakeet can be too long for Gemma.
+pub fn plan_engines(wanted: moustache.Engine, models: Models, language: Option<str>) -> Engines.Plan {
+    let fast = models.parakeet && moustache.speech.parakeet_knows(language)
+    match wanted {
+        .Gemma => if models.gemma { Engines.Plan { first: .Gemma, spare: if fast { .Some(.Parakeet) } else { .None } } }
+            else if fast { Engines.Plan { first: .Parakeet } }
+            else { Engines.Plan { first: .Gemma } },
+        .Parakeet => if !fast && models.gemma { Engines.Plan { first: .Gemma } } else { Engines.Plan { first: .Parakeet } },
+    }
+}
+
+/// Everything that one recognition needs, so a later change of the settings does not touch it.
+pub struct Recipe {
+    pub engines: Engines.Plan
+    pub language: Option<str>
+    pub hints: Vec<str>
+    pub vocabulary: Vocabulary
+    pub remove_fillers: bool
+    pub target: moustache.Target
+    pub polish: moustache.store.PolishSettings
+    pub models: Models
+    pub now: moustache.text.Moment
+}
+
+pub const NO_TARGET: moustache.Target = moustache.Target { window: 0, executable: "", title: "" }
+
+/// The corrections that need no AI.
+pub fn Recipe.correct(r: Recipe, heard: str) -> str {
+    let text = moustache.text.Dictionary.new(r.vocabulary.terms.clone()).correct(heard)
+    if r.remove_fillers { moustache.text.clean_fillers(text) } else { text }
+}
+
+/// The final words before the AI step, and whether that step follows. A snippet is already as the user wants it.
+pub fn Recipe.write(r: Recipe, heard: str) -> (str, moustache.flow.PolishPlan) {
+    let text = r.correct(heard)
+    if moustache.text.expand_snippet(text, r.vocabulary.snippets, r.now, "") is .Some(expansion) { return (expansion, .Keep(.TurnedOff)) }
+    let rewrite = moustache.text.rewrite_for(r.target, r.vocabulary.rules, r.polish.styles)
+    if !r.polish.enabled || rewrite is .AsHeard { return (text, .Keep(.TurnedOff)) }
+    (text, if r.models.gemma { .Rewrite } else { .Keep(.StillLoading) })
+}
+
+/// The instructions for the AI step in the application of the user.
+pub fn Recipe.instructions(r: Recipe) -> str {
+    let (style, custom): (moustache.text.Style, str) = match moustache.text.rewrite_for(r.target, r.vocabulary.rules, r.polish.styles) {
+        .Polish { style, instructions } => (style, instructions),
+        .AsHeard => (.Natural, ""),
+    }
+    moustache.flow.polish_instructions(style, r.target.executable, custom)
+}
+
+/// The time at the place of the user.
+pub fn moment_of(clock: moustache.ui.Clock) -> moustache.text.Moment {
+    let there = std.time.at_offset(clock.now, clock.zone_s)
+    moustache.text.Moment {
+        year: there.date.year.to_u64(), month: there.date.month.to_u64(), day: there.date.day.to_u64(),
+        hour: there.time.hour.to_u64(), minute: there.time.minute.to_u64(),
+    }
+}

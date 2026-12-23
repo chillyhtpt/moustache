@@ -1,0 +1,156 @@
+/// The model files and the native libraries that Moustache uses, each with a fixed address, size and SHA-256.
+namespace moustache.speech
+
+@derive(Copy, Eq, Show)
+pub enum ModelId { Gemma, Parakeet, Segmentation, Voiceprint }
+
+@derive(Eq)
+pub struct ModelFile {
+    pub model: ModelId
+    pub name: str
+    /// An address that always gives the same bytes.
+    pub url: str
+    pub size: u64
+    /// SHA-256 in small hexadecimal letters.
+    pub sha256: str
+}
+
+/// Hugging Face addresses contain the commit. Checked on 2026-12-23: the size and SHA-256 of each large file are
+/// those that Hugging Face or GitHub publishes for that commit or release.
+/// Parakeet: the `main` branch changed on 2026-12-14, so this is the last commit with the files of Moustache 2.
+pub const MODEL_FILES: [ModelFile; 7] = [
+    ModelFile {
+        model: .Gemma, name: "gemma-4-E2B-it.litertlm", size: 2_481_831_936,
+        url: "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/c6a1202a829ddd234650c1adaebfa7215c935c8b/gemma-4-E2B-it.litertlm",
+        sha256: "3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415",
+    },
+    ModelFile {
+        model: .Parakeet, name: "encoder.int8.onnx", size: 652_282_294,
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/encoder.int8.onnx",
+        sha256: "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479",
+    },
+    ModelFile {
+        model: .Parakeet, name: "decoder.int8.onnx", size: 11_845_274,
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/decoder.int8.onnx",
+        sha256: "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
+    },
+    ModelFile {
+        model: .Parakeet, name: "joiner.int8.onnx", size: 6_355_277,
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/joiner.int8.onnx",
+        sha256: "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98",
+    },
+    ModelFile {
+        model: .Parakeet, name: "tokens.txt", size: 93_939,
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/tokens.txt",
+        sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+    },
+    ModelFile {
+        model: .Segmentation, name: "model.int8.onnx", size: 1_540_506,
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.int8.onnx",
+        sha256: "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d",
+    },
+    ModelFile {
+        model: .Voiceprint, name: "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx", size: 29_596_979,
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+        sha256: "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5",
+    },
+]
+
+/// The folder of a model below the model root. The names of Moustache 2, so its downloads stay useful.
+pub fn ModelId.folder(id: ModelId) -> str {
+    match id {
+        .Gemma => "gemma-4-e2b-litert-lm",
+        .Parakeet => "parakeet-tdt-v3-int8",
+        .Segmentation => "pyannote-segmentation-3-int8",
+        .Voiceprint => "campplus-speaker-id",
+    }
+}
+
+pub fn ModelId.files(id: ModelId) -> Vec<ModelFile> { [f.clone() for f in MODEL_FILES if f.model == id] }
+
+/// Bytes of all files of the model.
+pub fn ModelId.size(id: ModelId) -> u64 {
+    let sum: u64 = 0
+    for f in MODEL_FILES { if f.model == id { sum += f.size } }
+    sum
+}
+
+/// The path of a file of the model. Windows accepts "/" too.
+pub fn ModelFile.path(file: ModelFile, root: str) -> str { "$root/${file.model.folder()}/${file.name}" }
+
+priv fn only_path(id: ModelId, root: str) -> str { id.files()[0].path(root) }
+
+/// The configuration for models that `install` put below `root`.
+pub fn GemmaConfig.from_root(root: str, cache_dir: str) -> GemmaConfig {
+    GemmaConfig { model: only_path(.Gemma, root), cache_dir: cache_dir.clone() }
+}
+
+pub fn ParakeetConfig.from_root(root: str, processors: u64) -> ParakeetConfig {
+    ParakeetConfig { folder: "$root/${ModelId.Parakeet.folder()}", threads: recognition_threads(processors) }
+}
+
+pub fn SpeakersConfig.from_root(root: str, processors: u64) -> SpeakersConfig {
+    SpeakersConfig {
+        segmentation: only_path(.Segmentation, root), voiceprint: only_path(.Voiceprint, root),
+        threads: recognition_threads(processors),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Platform { Windows, Linux }
+
+/// An archive with native libraries. They are not in git, because they are large.
+@derive(Eq)
+pub struct NativeArchive {
+    pub platform: Platform
+    pub url: str
+    pub size: u64
+    pub sha256: str
+    /// Paths in the archive. The Windows files go next to the program, the Linux files in `native/linux/lib`.
+    pub files: Vec<str>
+}
+
+/// How to prepare a checkout:
+///
+/// - Windows: get both archives, compare the SHA-256, and put the files next to the program. The import libraries
+///   for the build are in `native/windows`. They come from `llvm-dlltool -m i386:x86-64 -d NAME.def -l NAME.lib`.
+/// - Linux (tests only): put the files in `native/linux/lib`. Then make a link file with an absolute path, because
+///   the tests run in another folder. In `native/linux`, for `litert-lm` and `sherpa-onnx-c-api`:
+///   `llvm-ifs --input-format=ELF --output-elf=libNAME.so --soname=$PWD/lib/libNAME.so lib/libNAME.so`.
+///
+/// The "MT" build of sherpa-onnx does not need the Visual C++ runtime on the computer of the user.
+/// The SHA-256 values are those that PyPI and GitHub publish.
+pub fn native_archives() -> Vec<NativeArchive> {
+    [
+        NativeArchive {
+            platform: .Windows, size: 30_906_538,
+            url: "https://files.pythonhosted.org/packages/6f/31/b4b2ef6b65193ee61dcb6aeb1c211bfc86f4f063596948710fe4785e75af/litert_lm_api-0.21.0-py3-none-win_amd64.whl",
+            sha256: "61cb47b03af6fb0627dd3e426aa3d98577ef35c33ed2a82d4d212014d3c73dde",
+            files: ["litert_lm/litert-lm.dll", "litert_lm/dxcompiler.dll", "litert_lm/dxil.dll"],
+        },
+        NativeArchive {
+            platform: .Windows, size: 8_307_815,
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-no-tts-lib.tar.bz2",
+            sha256: "06bfa330d96cba1963fc7f43df1049db785e0662724a15ff8eb8467d3086db16",
+            files: [
+                "sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-no-tts-lib/lib/sherpa-onnx-c-api.dll",
+                "sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-no-tts-lib/lib/onnxruntime.dll",
+            ],
+        },
+        NativeArchive {
+            platform: .Linux, size: 31_594_965,
+            url: "https://files.pythonhosted.org/packages/b8/47/c273b02d2f0bd97fc90707d18ed99918ade660f8d5d5a7a7142a25c6c223/litert_lm_api-0.21.0-py3-none-manylinux_2_27_x86_64.whl",
+            sha256: "abd1741a9236016f6d43d0ee64a5bc9e40752181021a314eaac48e2879656709",
+            files: ["litert_lm/liblitert-lm.so"],
+        },
+        NativeArchive {
+            platform: .Linux, size: 9_754_798,
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-linux-x64-shared-no-tts-lib.tar.bz2",
+            sha256: "7e8dcc277dfab8efdb4a3461df46983fa565a95313732ecb4ae1682f0b3ff58d",
+            files: [
+                "sherpa-onnx-v2.0.3-linux-x64-shared-no-tts-lib/lib/libsherpa-onnx-c-api.so",
+                "sherpa-onnx-v2.0.3-linux-x64-shared-no-tts-lib/lib/libonnxruntime.so",
+            ],
+        },
+    ]
+}

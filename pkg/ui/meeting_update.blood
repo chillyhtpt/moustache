@@ -1,0 +1,195 @@
+/// The rules for one open meeting. The AI never changes the lines of the user.
+namespace moustache.ui
+
+/// Returns whether the message is about a meeting.
+fn State.update_meeting(mut s: State, msg: Msg, mut out: Vec<Request>) -> bool {
+    match msg {
+        .MeetingLoaded { id, record } => {
+            if s.awaits(id) { s.show_meeting(id, record.clone()) }
+            return true
+        },
+        .SegmentAdded { id, segment } => {
+            if s.detail is .Meeting(m) && m.id == id { s.with_meeting({ mut m => m.record.segments.push(segment.clone()) }) }
+            return true
+        },
+        .NotesWritten { id, notes } => { s.take_ai_notes(id, notes, mut out); return true },
+        .NotesFailed(id) => {
+            if s.detail is .Meeting(m) && m.id == id { s.with_meeting({ mut m => m.writing = .Failed }) }
+            return true
+        },
+        _ => (),
+    }
+    if !msg.is_for_meeting() { return false }
+    let .Meeting(open) = std.mem.replace(mut s.detail, .Nothing) else { return true }
+    let m = move open
+    m.change(msg, mut out)
+    s.detail = .Meeting(move m)
+    true
+}
+
+fn State.with_meeting(mut s: State, change: |mut OpenMeeting| -> ()) {
+    match std.mem.replace(mut s.detail, .Nothing) {
+        .Meeting(open) => {
+            let m = move open
+            change(mut m)
+            s.detail = .Meeting(move m)
+        },
+        other => { s.detail = move other },
+    }
+}
+
+fn Msg.is_for_meeting(m: Msg) -> bool {
+    match m {
+        .Part(_) | .EditTitle(_) | .EditLine { .. } | .NextLine { .. } | .EditDraft(_) | .NotesPause(_) | .WriteNotes |
+        .ShowSource(_) | .JumpToNewest | .NameSpeaker(_) | .EditSpeaker(_) | .RememberVoice(_) | .SaveSpeaker |
+        .CancelSpeaker | .SetCorrection { .. } | .ScrollDetail(_) => true,
+        _ => false,
+    }
+}
+
+/// A reload keeps the place on the screen and the lines that are not saved yet.
+fn State.show_meeting(mut s: State, id: moustache.store.EntryId, move record: moustache.store.Meeting) {
+    let lines = [line.clone() for line in std.text.lines(record.user_notes) if !line.is_empty()]
+    if s.detail is .Meeting(_) {
+        s.with_meeting({ mut m =>
+            if m.saved == m.turn { m.lines = lines.clone() }
+            m.record = record.clone()
+        })
+        return
+    }
+    let follow: Follow = if record.summary.stage is .Recording { .Newest } else { .Held }
+    s.detail = .Meeting(OpenMeeting { id, record, lines, follow })
+}
+
+fn State.take_ai_notes(mut s: State, id: moustache.store.EntryId, notes: Vec<moustache.store.AiNote>, mut out: Vec<Request>) {
+    let replaced = s.detail is .Meeting(m) && m.id == id && !m.record.ai_notes.is_empty()
+    if s.awaits(id) { s.with_meeting({ mut m => m.record.ai_notes = notes.clone(); m.writing = .Idle }) }
+    if replaced {
+        s.say("New AI notes are ready. Your own notes did not change.", .Some(.AiNotes(id)), mut out)
+    } else {
+        s.say("The AI notes are ready.", .None, mut out)
+    }
+}
+
+fn State.save_notes(mut s: State, mut out: Vec<Request>) {
+    if s.detail is .Meeting(m) && (m.turn != m.saved || !m.draft.trim_view().is_empty()) {
+        s.with_meeting({ mut m => m.keep_draft(); m.save(mut out) })
+    }
+}
+
+fn OpenMeeting.change(mut m: OpenMeeting, msg: Msg, mut out: Vec<Request>) {
+    match msg {
+        .Part(part) => { m.part = part },
+        .EditTitle(title) => { m.title = .Some(title.clone()); m.edited(mut out) },
+        .EditLine { at, text } => if at < m.lines.len() { m.lines[at] = text.clone(); m.edited(mut out) },
+        .NextLine { at } => m.next_line(at, mut out),
+        .EditDraft(text) => { m.draft = text.clone() },
+        .NotesPause(turn) => if turn == m.turn { m.save(mut out) },
+        .WriteNotes => if !(m.writing is .Running) {
+            m.keep_draft()
+            m.save(mut out)
+            m.writing = .Running
+            out.push(.WriteNotes(m.id))
+        },
+        .ShowSource(id) => {
+            let .Some(at) = segment_at(m.record, id) else { return }
+            m.part = .Transcript
+            m.follow = .Held
+            m.marked = .Some(id)
+            m.transcript_reel = Reel { first: at }
+        },
+        .JumpToNewest => { m.follow = .Newest; m.marked = .None },
+        .ScrollDetail(by) => m.scroll(by),
+        .NameSpeaker(id) => {
+            let known = for v in m.record.speakers { if v.id == id { break v.label.clone() } } else { return }
+            m.naming = .Some(Naming { speaker: id, name: known, remember: .NameOnly })
+            out.push(.Focus(speaker_field()))
+        },
+        .EditSpeaker(name) => if m.naming is .Some(n) { m.naming = .Some(Naming { name: name.clone(), ..n.clone() }) },
+        .RememberVoice(remember) => if m.naming is .Some(n) { m.naming = .Some(Naming { remember, ..n.clone() }) },
+        .SaveSpeaker => m.save_speaker(mut out),
+        .CancelSpeaker => { m.naming = .None },
+        .SetCorrection { id, state } => {
+            out.push(.SetCorrection { id, state })
+            out.push(.LoadEntry(m.id))
+        },
+        _ => (),
+    }
+}
+
+fn OpenMeeting.edited(mut m: OpenMeeting, mut out: Vec<Request>) {
+    m.turn += 1
+    out.push(.Wait { ms: TYPING_PAUSE_MS, then: .SaveNotes(m.turn) })
+}
+
+/// The draft becomes the last line.
+fn OpenMeeting.keep_draft(mut m: OpenMeeting) {
+    if m.draft.trim_view().is_empty() { return }
+    m.lines.push(std.mem.take(mut m.draft))
+    m.turn += 1
+}
+
+fn OpenMeeting.save(mut m: OpenMeeting, mut out: Vec<Request>) {
+    if m.turn == m.saved { return }
+    m.saved = m.turn
+    let notes = m.notes()
+    if notes != m.record.user_notes {
+        m.record.user_notes = notes.clone()
+        out.push(.SetUserNotes { id: m.id, notes })
+    }
+    if m.title is .Some(title) && title != m.record.summary.title && !title.trim_view().is_empty() {
+        out.push(.SetTitle { id: m.id, title: title.clone() })
+        m.record.summary.title = title.clone()
+    }
+}
+
+/// The notes of the user as one text. An empty line is a removed line.
+pub fn OpenMeeting.notes(m: OpenMeeting) -> str {
+    std.text.join([l.clone() for l in m.lines if !l.trim_view().is_empty()], "\n")
+}
+
+fn OpenMeeting.next_line(mut m: OpenMeeting, at: u64, mut out: Vec<Request>) {
+    if at >= m.lines.len() {
+        m.keep_draft()
+        m.save(mut out)
+        m.notes_reel = m.notes_reel.travel(.Rows(0), m.note_rows().len())
+        out.push(.Focus(draft_field()))
+        return
+    }
+    out.push(.Focus(if at + 1 < m.lines.len() { line_field(at + 1) } else { draft_field() }))
+}
+
+fn OpenMeeting.scroll(mut m: OpenMeeting, by: Travel) {
+    if m.part is .Notes {
+        m.notes_reel = m.notes_reel.travel(by, m.note_rows().len())
+        return
+    }
+    let count = m.record.segments.len()
+    if by is .End && m.is_live() { m.follow = .Newest; return }
+    if m.follow is .Held {
+        m.transcript_reel = m.transcript_reel.travel(by, count)
+        return
+    }
+    if !by.goes_back() { return }
+    m.follow = .Held
+    m.transcript_reel = Reel { first: if by is .Start { 0 } else { count.saturating_sub(ROWS_BACK) } }
+}
+
+fn Travel.goes_back(t: Travel) -> bool {
+    match t { .Wheel(points) => points < 0.0, .Rows(n) => n < 0, .Start => true, .End => false }
+}
+
+pub fn OpenMeeting.is_live(m: OpenMeeting) -> bool { m.record.summary.stage is .Recording }
+
+fn OpenMeeting.save_speaker(mut m: OpenMeeting, mut out: Vec<Request>) {
+    let .Some(n) = std.mem.take(mut m.naming) else { return }
+    let name = n.name.trim()
+    if name.is_empty() { return }
+    for v in mut m.record.speakers { if v.id == n.speaker { v.label = name.clone() } }
+    out.push(.NameSpeaker { meeting: m.id, speaker: n.speaker, name, remember: n.remember })
+}
+
+fn segment_at(m: moustache.store.Meeting, id: moustache.store.SegmentId) -> Option<u64> {
+    for i in 0..m.segments.len() { if m.segments[i].id == id { return .Some(i) } }
+    .None
+}

@@ -1,0 +1,29 @@
+/// The services of `moustache` on top of the engines. The app provides `Gemma` and `Parakeet` below them.
+namespace moustache.speech
+
+/// More than 30 seconds of fast speech needs. It stops an answer that repeats itself.
+priv const SPEECH_TOKENS: i32 = 512
+pub layer moustache.Recognizer.Live: moustache.Recognizer needs { Gemma, Parakeet } {
+    fn transcribe(engine: moustache.Engine, samples: [f32], language: Option<str>, hints: [str]) -> moustache.Heard
+        fails { moustache.SpeechError } {
+        if samples.is_empty() { return moustache.Heard { text: "" } }
+        match engine {
+            .Gemma => transcribe_with_gemma(samples, language, hints)?,
+            .Parakeet => Parakeet.transcribe(samples, language, hints)?,
+        }
+    }
+}
+
+pub layer moustache.Polisher.Live: moustache.Polisher needs { Gemma } {
+    fn rewrite(instructions: str, text: str, most_tokens: u64) -> str fails { moustache.SpeechError } {
+        Gemma.answer(rewrite_message(instructions, text), std.num.min(most_tokens, 4_096).to_i32())?.trim()
+    }
+}
+
+/// Gemma gives no word times and does not name the language that it heard.
+priv fn transcribe_with_gemma(samples: [f32], language: Option<str>, hints: [str]) -> moustache.Heard
+    needs { Gemma } fails { moustache.SpeechError } {
+    if samples.len() > GEMMA_LIMIT_MS * moustache.SAMPLE_RATE / 1_000 { fail .AudioTooLong { limit_ms: GEMMA_LIMIT_MS } }
+    let answer = Gemma.answer(speech_message(transcription_prompt(language, hints), samples), SPEECH_TOKENS)?
+    moustache.Heard { text: one_line(answer), language: language.clone() }
+}

@@ -1,0 +1,213 @@
+/// The worker tasks and the channels between them and the owner thread. Each device and each engine has one worker, so
+/// nothing here needs a lock, and a slow job never stops the windows.
+namespace moustache.app
+
+/// The channels. Each worker has one for its jobs, and all of them send their news to the owner thread.
+pub struct Lines {
+    pub news: std.sync.Channel<News>
+    sound: std.sync.Channel<SoundJob>
+    speech: std.sync.Channel<SpeechJob>
+    desk: std.sync.Channel<DeskJob>
+    data: std.sync.Channel<DataJob>
+    listen: std.sync.Channel<ListenJob>
+    scribe: std.sync.Channel<ScribeJob>
+    models: std.sync.Channel<ModelsJob>
+}
+
+@derive(Copy, Eq, Show)
+priv enum ModelsJob { Find, Install }
+
+pub fn Lines.open() -> Lines {
+    Lines {
+        news: std.sync.Channel.unbounded<News>(), sound: std.sync.Channel.unbounded<SoundJob>(), speech: std.sync.Channel.unbounded<SpeechJob>(),
+        desk: std.sync.Channel.unbounded<DeskJob>(), data: std.sync.Channel.unbounded<DataJob>(), listen: std.sync.Channel.unbounded<ListenJob>(),
+        scribe: std.sync.Channel.unbounded<ScribeJob>(), models: std.sync.Channel.unbounded<ModelsJob>(),
+    }
+}
+
+pub fn Lines.release(move lines: Lines) {
+    let Lines { news, sound, speech, desk, data, listen, scribe, models } = move lines
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move sound)
+    std.sync.Channel.release(move speech)
+    std.sync.Channel.release(move desk)
+    std.sync.Channel.release(move data)
+    std.sync.Channel.release(move listen)
+    std.sync.Channel.release(move scribe)
+    std.sync.Channel.release(move models)
+}
+
+/// Gives work to its worker. The work that comes back belongs to the owner thread.
+pub fn Lines.hand_out(lines: Lines, move work: Work) -> Option<Work> needs { Switch } {
+    // A closed channel means that Moustache ends, so the work has no use.
+    match move work {
+        .Sound(job) => { let _ = lines.sound.try_send(job); .None },
+        .Speech(job) => { let _ = lines.speech.try_send(job); .None },
+        .Desk(job) => { let _ = lines.desk.try_send(job); .None },
+        .Data(job) => { let _ = lines.data.try_send(job); .None },
+        .Listen(job) => { let _ = lines.listen.try_send(job); .None },
+        .Scribe(job) => { let _ = lines.scribe.try_send(job); .None },
+        .InstallModels => { let _ = lines.models.try_send(.Install); .None },
+        .Stop(ticket) => { Switch.stop(ticket); .None },
+        mine => .Some(move mine),
+    }
+}
+
+/// The folders that the workers use.
+pub struct Places { pub models: str, pub recovery: str, pub meeting: str }
+
+pub fn Places.of(folders: moustache.platform.Folders) -> Places {
+    Places { models: folders.models.clone(), recovery: folders.recovery.clone(), meeting: "${folders.recovery}/meeting" }
+}
+
+/// While the microphone is open, the recorder reads it this often.
+priv const RECORD_NS: u64 = 30_000_000
+priv const MEETING_NS: u64 = 100_000_000
+/// A worker without work looks around this often.
+priv const IDLE_NS: u64 = 1_000_000_000
+priv const REST_NS: u64 = 30_000_000_000
+
+pub bundle Tools = { Recording, Speech, Meetings, moustache.Fetch, moustache.Sha256, std.sys.Process, Switch, std.tasks.Tasks }
+
+/// Runs the workers during `body`, and then ends them in the order of their work, so all words reach the store.
+@inline
+pub fn with_workers(lines: Lines, places: Places, body: || -> () from { body }) needs { Tools } {
+    scope {
+        let data = fork { data_worker(lines) }
+        let scribe = fork { scribe_worker(lines) }
+        scope {
+            let sound = fork { sound_worker(lines, places.recovery) }
+            let speech = fork { speech_worker(lines) }
+            let desk = fork { desk_worker(lines) }
+            let listen = fork { listen_worker(lines, places.meeting) }
+            let models = fork { models_worker(lines, places.models) }
+            let _ = lines.models.try_send(.Find)
+            body()
+            Switch.close()
+            std.sync.Channel.close(lines.sound)
+            std.sync.Channel.close(lines.speech)
+            std.sync.Channel.close(lines.desk)
+            std.sync.Channel.close(lines.listen)
+            std.sync.Channel.close(lines.models)
+            std.tasks.Task.join_ok(move sound)
+            std.tasks.Task.join_ok(move speech)
+            std.tasks.Task.join_ok(move desk)
+            std.tasks.Task.join_ok(move listen)
+            std.tasks.Task.join_ok(move models)
+        }
+        std.sync.Channel.close(lines.scribe)
+        std.tasks.Task.join_ok(move scribe)
+        std.sync.Channel.close(lines.data)
+        std.tasks.Task.join_ok(move data)
+    }
+}
+
+priv fn Lines.report(lines: Lines, move news: Vec<News>) { for item in move news { let _ = lines.news.try_send(move item) } }
+
+priv fn sound_worker(lines: Lines, folder: str) needs { Tools } {
+    let recorder = Recorder.new(folder)
+    // A failure leaves the file where it is.
+    let _ = try moustache.platform.name_lost_recording(folder)
+    loop {
+        match move lines.sound.recv_timeout(if recorder.is_open() { RECORD_NS } else { IDLE_NS }) {
+            .Ok(job) => lines.report(recorder.work(move job)),
+            .Err(e) => if e is .Closed {
+                recorder.shut_down()
+                return
+            },
+        }
+        lines.report(recorder.listen())
+    }
+}
+
+priv fn speech_worker(lines: Lines) needs { Tools } {
+    loop {
+        match move lines.speech.recv_timeout(REST_NS) {
+            .Ok(job) => {
+                let ticket = job.ticket()
+                if Switch.is_stopped(ticket) { continue }
+                let news = speak(ticket, move job)
+                // The answer of stopped work can meet a new try for the same dictation.
+                if !Switch.is_stopped(ticket) { lines.report(move news) }
+            },
+            .Err(e) => if e is .Closed { return } else { Engines.rest() },
+        }
+    }
+}
+
+priv fn speak(ticket: Option<Ticket>, move job: SpeechJob) -> Vec<News> needs { Tools } {
+    let news: Vec<News> = []
+    let work = Option.Some(move job)
+    stoppable(ticket) { if std.mem.take(mut work) is .Some(next) { news = do_speech(next) } }
+    news
+}
+
+priv fn desk_worker(lines: Lines) needs { Tools } {
+    loop {
+        match move lines.desk.recv_timeout(IDLE_NS) {
+            .Ok(job) => lines.report(do_desk(move job)),
+            .Err(e) => if e is .Closed { return },
+        }
+    }
+}
+
+priv fn data_worker(lines: Lines) needs { Tools } {
+    let clerk = Clerk {}
+    loop {
+        match move lines.data.recv_timeout(IDLE_NS) {
+            .Ok(job) => lines.report(clerk.work(move job)),
+            .Err(e) => if e is .Closed { return },
+        }
+    }
+}
+
+priv fn listen_worker(lines: Lines, folder: str) needs { Tools } {
+    let listener = Listener.new(folder)
+    loop {
+        let news: Vec<News> = []
+        let pages: Vec<ScribeJob> = []
+        let is_closed = match move lines.listen.recv_timeout(MEETING_NS) {
+            .Ok(job) => { listener.work(move job, mut news, mut pages); false },
+            .Err(e) => e is .Closed,
+        }
+        if is_closed { listener.shut_down(mut pages) } else { listener.listen(mut news, mut pages) }
+        for page in move pages { let _ = lines.scribe.try_send(move page) }
+        lines.report(move news)
+        if is_closed { return }
+    }
+}
+
+priv fn scribe_worker(lines: Lines) needs { Tools } {
+    let scribe = Scribe {}
+    loop {
+        match move lines.scribe.recv_timeout(IDLE_NS) {
+            .Ok(job) => {
+                // The words of a meeting are finished also when Moustache ends. The notes are not.
+                let is_long = job is .Finish(_) | .WriteNotes { .. }
+                lines.report(if is_long { write_up(mut scribe, move job) } else { scribe.work(move job) })
+            },
+            .Err(e) => if e is .Closed { return },
+        }
+    }
+}
+
+priv fn write_up(mut scribe: Scribe, move job: ScribeJob) -> Vec<News> needs { Tools } {
+    let news: Vec<News> = []
+    let work = Option.Some(move job)
+    stoppable(.None) { if std.mem.take(mut work) is .Some(next) { news = scribe.work(next) } }
+    news
+}
+
+priv fn install(lines: Lines, root: str) needs { Tools } {
+    stoppable(.None) { install_models(root) { move news => lines.report([news]) } }
+}
+
+priv fn models_worker(lines: Lines, root: str) needs { Tools } {
+    loop {
+        match lines.models.recv_timeout(IDLE_NS) {
+            .Ok(.Find) => lines.report([.ModelsAre(find_models(root))]),
+            .Ok(.Install) => install(lines, root),
+            .Err(e) => if e is .Closed { return },
+        }
+    }
+}

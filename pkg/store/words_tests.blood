@@ -1,0 +1,96 @@
+namespace moustache.store
+
+priv fn term(text: str, misheard: str) -> moustache.text.Term {
+    moustache.text.Term { text: text.clone(), misheard: if misheard.is_empty() { .None } else { .Some(misheard.clone()) } }
+}
+
+test "a correction becomes a term at once" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        assert Store.learn_term(heard_as("super base", "Supabase"))? is .Added(_)
+        assert Store.learn_term(heard_as("Super Base", "Supabase"))? == .Known
+        assert Store.terms()?.len() == 1
+        assert Store.terms()?[0].misheard == .Some("super base")
+    }
+}
+
+test "the last correction of the same words counts" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.learn_term(heard_as("super base", "SuperBase"))?
+        let _ = Store.learn_term(heard_as("super base", "Supabase"))?
+        assert [t.text.clone() for t in Store.terms()?] == ["Supabase"]
+    }
+}
+
+test "a removed word is not learned again until the user adds it" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let .Added(id) = Store.learn_term(heard_as("super base", "Supabase"))? else { fail Error.NotFound }
+        Store.unlearn_term(id)?
+        assert Store.terms()?.is_empty()
+        assert Store.learn_term(heard_as("supa base", "supabase"))? == .Refused
+        let _ = Store.save_term(term("Supabase", ""))?
+        assert Store.learn_term(heard_as("supa base", "Supabase"))? is .Added(_)
+    }
+}
+
+test "a term exists one time for each misheard text" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let plain = Store.save_term(term("Kubernetes", ""))?
+        assert Store.save_term(term("kubernetes", " "))? == plain
+        assert Store.save_term(term("Kubernetes", "cooper netties"))? != plain
+        assert Store.terms()?.len() == 2
+        assert (try Store.save_term(term(" ", "x"))) is .Err(.Empty)
+    }
+}
+
+test "an edit onto another term replaces that term" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let one = Store.save_term(term("Splunk", "plunk"))?
+        let two = Store.save_term(term("Elastic", "plank"))?
+        assert Store.save_term(moustache.text.Term { id: two, ..term("Elastic", "plunk") })? == two
+        assert [t.id for t in Store.terms()?] == [two]
+        assert (try Store.delete_term(one)) is .Err(.NotFound)
+    }
+}
+
+test "pinned terms come first, then the most used terms" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.save_term(term("Alpha", ""))?
+        let used = Store.save_term(term("Beta", ""))?
+        let _ = Store.save_term(moustache.text.Term { pinned: true, ..term("Gamma", "") })?
+        Store.count_term_uses([used, used, 99])?
+        assert [t.text.clone() for t in Store.terms()?] == ["Gamma", "Beta", "Alpha"]
+        assert Store.terms()?[1].uses == 2
+    }
+}
+
+test "a snippet has one expansion for each trigger" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.save_snippet(moustache.text.Snippet { trigger: "my address", expansion: "Street 1" })?
+        assert Store.save_snippet(moustache.text.Snippet { trigger: "My Address", expansion: "Street 2" })? == id
+        assert Store.snippets()? == [moustache.text.Snippet { id, trigger: "My Address", expansion: "Street 2" }]
+        assert (try Store.save_snippet(moustache.text.Snippet { trigger: "", expansion: "x" })) is .Err(.Empty)
+        Store.delete_snippet(id)?
+        assert Store.snippets()?.is_empty()
+    }
+}
+
+test "an edit of a deleted snippet is an error" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        assert (try Store.save_snippet(moustache.text.Snippet { id: 7, trigger: "a", expansion: "b" })) is .Err(.NotFound)
+    }
+}
+
+test "an application has one rule, and a rule keeps all its fields" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let rule = moustache.text.AppRule {
+            id: "slack-work", kind: .Executable, pattern: "slack.exe", style: .Casual, cleanup: .AsHeard
+            instructions: "Short.", vocabulary: ["Moustache", "a \"b\""], after_paste: .PressEnter, enabled: false, priority: 10
+        }
+        Store.save_rule(rule)?
+        assert Store.rules()? == [rule.clone()]
+        Store.save_rule(moustache.text.AppRule { id: "other", pattern: "SLACK.exe", ..rule.clone() })?
+        assert [r.id.clone() for r in Store.rules()?] == ["other"]
+        Store.delete_rule("other")?
+        assert Store.rules()?.is_empty()
+    }
+}

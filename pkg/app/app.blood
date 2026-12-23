@@ -1,0 +1,501 @@
+/// The rules of the app, without effects: news goes in, and work comes out. The owner thread holds the one `App`.
+namespace moustache.app
+
+/// What the app knows about one dictation, until its sound is archived.
+priv struct Talk {
+    id: u64
+    engines: Engines.Plan
+    target: moustache.Target = NO_TARGET
+    engine: moustache.Engine
+    length_ms: u64 = 0
+    recognize_ms: u64 = 0
+    polish_ms: u64 = 0
+    /// The start of the AI step or of the paste.
+    step_started: std.time.Instant
+}
+
+@derive(Copy)
+priv struct Alarm { timer: moustache.flow.Timer, due: std.time.Instant }
+
+/// The meeting that records now.
+priv struct RunningMeeting {
+    id: moustache.store.EntryId
+    started: std.time.Instant
+    sound: moustache.flow.SoundWatch
+    end: moustache.flow.CallEnd
+    is_muted: bool = false
+    is_silent: bool = false
+    /// Set while the user can still keep the recording.
+    stops_at: Option<std.time.Instant> = .None
+}
+
+priv enum MeetingState { None, Starting, Running(RunningMeeting) }
+
+pub struct App {
+    priv session: moustache.flow.Session
+    priv settings: moustache.store.Settings
+    priv vocabulary: Vocabulary = Vocabulary {}
+    priv models: Models = Models {}
+    priv clock: moustache.ui.Clock = moustache.ui.Clock {}
+    priv folders: moustache.platform.Folders
+    priv talks: Vec<Talk> = []
+    priv alarms: Vec<Alarm> = []
+    /// The number of the last ticket.
+    priv tickets: u64 = 0
+    /// The last bar that the windows got.
+    priv bar: moustache.Bar = .Resting
+    /// The words of the last dictation, for the copy button.
+    priv last_text: str = ""
+    /// The last application that got words, for "Paste again".
+    priv last_target: Option<moustache.Target> = .None
+    priv lost: Option<moustache.platform.LostRecording> = .None
+    /// The file of the lost recording that gets its words now. Nobody must offer it again meanwhile.
+    priv recovering: Option<str> = .None
+    /// The call application that uses the microphone now.
+    priv call: Option<str> = .None
+    priv meeting: MeetingState = .None
+}
+
+pub fn App.new(move settings: moustache.store.Settings, move folders: moustache.platform.Folders) -> App {
+    App { session: moustache.flow.Session.new(gestures_of(settings.keys), 1), settings, folders }
+}
+
+pub fn gestures_of(keys: moustache.store.KeySettings) -> moustache.flow.GestureOptions {
+    moustache.flow.GestureOptions {
+        hold: std.time.millis(keys.hold_ms.to_i64()), double_press: std.time.millis(keys.double_press_ms.to_i64()),
+        short_press: match keys.short_press { .Ignore => .Ignore, .PassToWindows => .PassToWindows },
+    }
+}
+
+pub fn key_options(keys: moustache.store.KeySettings) -> moustache.platform.KeyOptions {
+    moustache.platform.KeyOptions {
+        key: match keys.key { .CapsLock => .CapsLock, .RightCtrl => .RightCtrl, .ScrollLock => .ScrollLock, .Insert => .Insert },
+    }
+}
+
+/// The first work of a start.
+pub fn App.start(a: App) -> Vec<Work> {
+    [.Keys(key_options(a.settings.keys)), .Sound(.Choose(a.settings.speech.microphone.clone())), .Data(.LoadBasics), .Sound(.FindLost)]
+}
+
+pub fn App.set_clock(mut a: App, clock: moustache.ui.Clock) { a.clock = clock }
+
+/// Sends the timers that ended.
+pub fn App.tick(mut a: App, now: std.time.Instant) -> Vec<Work> {
+    let due = [alarm.timer for alarm in a.alarms if alarm.due.ns <= now.ns]
+    a.alarms.retain { alarm => alarm.due.ns > now.ns }
+    let out: Vec<Work> = []
+    for timer in due { a.step(now, .Elapsed(timer), mut out) }
+    out
+}
+
+pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work> {
+    let out: Vec<Work> = []
+    match move news {
+        .Key(event) => a.take_key(event, mut out),
+        .Tray(event) => a.take_tray(event, now, mut out),
+        .Ask(request) => a.answer(move request, now, mut out),
+        .Session(event) => a.note_and_step(move event, now, mut out),
+        .PartReady(id) => if a.talk(id) is .Some(i) {
+            let recipe = a.recipe(a.talks[i])
+            out.push(.Speech(.Prepare { ticket: a.new_ticket(id), recipe }))
+        },
+        .Heard(words) => a.take_words(move words, now, mut out),
+        .Tell(msg) => out.push(.Tell(move msg)),
+        .SettingsAre(settings) => a.use_settings(move settings, mut out),
+        .VocabularyIs(vocabulary) => a.vocabulary = move vocabulary,
+        .ModelsAre(models) => {
+            a.models = models
+            if models.complete() { out.push(.Tell(.DownloadIs(.Ready))) }
+        },
+        .KeysFailed => out.push(.Tell(.Said("The dictation key does not work. Start Moustache again."))),
+        .PasteAgain(text) => out.push(.Desk(.PasteAgain { target: a.last_target.clone(), text })),
+        .VoiceSample(samples) => out.push(.Speech(.LearnVoice { samples })),
+        .VoiceprintIs(print) => out.push(.Data(.LearnVoice { name: "Me", print, length_ms: (ENROLL_TIME.ns / 1_000_000).to_u64() })),
+        .LostRecording(recording) => if a.recovering != .Some(recording.path.clone()) {
+            a.lost = .Some(recording)
+            out.push(.Tell(.Banner(.SavedAudio)))
+        },
+        .Recovered(words) => a.store_recovered(move words, mut out),
+        .RecoveredSaved(recording) => {
+            a.recovering = .None
+            out.push(.Tell(.Said("The words of the saved audio are in the timeline.")))
+            out.push(.Sound(.KeepLost(recording)))
+        },
+        .RecoveryFailed(recording) => {
+            a.recovering = .None
+            a.lost = .Some(recording)
+            out.push(.Tell(.Said("Moustache could not write the saved audio. Try again.")))
+            out.push(.Tell(.Banner(.SavedAudio)))
+        },
+        .CallSeen(call) => {
+            if call is .Some(app) && a.settings.meetings.offer_on_call && a.meeting is .None { out.push(.Tell(.Banner(.CallOffer { app: app.clone() }))) }
+            a.call = move call
+        },
+        .MeetingBegan { id, app } => a.begin_meeting(id, app, now, mut out),
+        .MeetingFailed(error) => {
+            a.meeting = .None
+            out.push(.Tell(.Said(meeting_problem(error))))
+        },
+        .MeetingHeard(levels) => a.hear_meeting(levels, now, mut out),
+        .CallShows(signs) => a.watch_call(signs, now),
+        .MeetingEnded => {
+            a.meeting = .None
+            a.step(now, .Meeting(.None), mut out)
+            out.push(.Tell(.MeetingStopped))
+        },
+    }
+    out
+}
+
+// Input.
+
+priv fn App.take_key(mut a: App, event: moustache.platform.KeyEvent, mut out: Vec<Work>) {
+    match event.signal {
+        .Down => {
+            if a.is_setup() { out.push(.Tell(.KeyPressed)) }
+            a.step(event.at, .Key(.Down), mut out)
+        },
+        .Up => a.step(event.at, .Key(.Up), mut out),
+        .Escape => if a.session.takes_cancel() { a.step(event.at, .Cancel, mut out) },
+        .Resumed => a.step(event.at, .Key(.Resumed), mut out),
+        .Lost => out.push(.Keys(key_options(a.settings.keys))),
+    }
+}
+
+/// The choices in the menu of the notification area.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum MenuChoice { Open, TakeNotes, StartWithWindows, Quit }
+
+pub fn MenuChoice.id(c: MenuChoice) -> u32 { match c { .Open => 1, .TakeNotes => 2, .StartWithWindows => 3, .Quit => 4 } }
+
+pub fn tray_look(icon: [u8], start: moustache.platform.StartWithWindows) -> moustache.platform.TrayLook {
+    moustache.platform.TrayLook {
+        icon: icon.to_vec(), tip: "Moustache",
+        menu: [
+            .Choice { id: MenuChoice.Open.id(), text: "Open Moustache" }, .Choice { id: MenuChoice.TakeNotes.id(), text: "Take meeting notes" },
+            .Choice { id: MenuChoice.StartWithWindows.id(), text: match start { .Off => "Start with Windows", .On => "Do not start with Windows" } },
+            .Separator, .Choice { id: MenuChoice.Quit.id(), text: "Quit Moustache" },
+        ],
+    }
+}
+
+priv fn App.take_tray(mut a: App, event: moustache.platform.TrayEvent, now: std.time.Instant, mut out: Vec<Work>) {
+    let choice = match event {
+        .Open => MenuChoice.Open,
+        .Chosen(id) => {
+            let all = MenuChoice.values()
+            let .Some(at) = all.find_index({ c => c.id() == id }) else { return }
+            all[at]
+        },
+    }
+    match choice {
+        .Open => out.push(.Tell(.OpenMain)),
+        .TakeNotes => a.answer(.StartMeeting(.OnlineCall), now, mut out),
+        .StartWithWindows => out.push(.ToggleStart),
+        .Quit => out.push(.Quit),
+    }
+}
+
+/// Does a request of the windows, or gives it to the store.
+priv fn App.answer(mut a: App, move request: moustache.ui.Request, now: std.time.Instant, mut out: Vec<Work>) {
+    match move request {
+        .BarStart => a.step(now, .Key(.BarStart), mut out),
+        .BarStop => a.step(now, .Key(.Stop), mut out),
+        .BarCancel => a.step(now, .Cancel, mut out),
+        .BarRecover => a.step(now, .Recover, mut out),
+        .BarCopy => if !a.last_text.is_empty() { out.push(.Desk(.CopyText(a.last_text.clone()))) },
+        .Copy(text) => out.push(.Desk(.CopyText(move text))),
+        .SaveSettings(settings) => {
+            a.use_settings(settings.clone(), mut out)
+            out.push(.Data(.Ask(.SaveSettings(settings))))
+        },
+        .LoadMicrophones => out.push(.Sound(.ListMicrophones)),
+        .TestMicrophone => out.push(.Sound(.Test(.On))),
+        .StopMicrophoneTest => out.push(.Sound(.Test(.Off))),
+        .EnrollVoice => out.push(.Sound(.Enroll)),
+        .Download => out.push(.InstallModels),
+        .RecoverSavedAudio => if std.mem.take(mut a.lost) is .Some(recording) {
+            // The note has the language of that dictation.
+            let language: Option<str> = if recording.note.language.is_empty() { .None } else { .Some(recording.note.language.clone()) }
+            let recipe = a.recipe_for(plan_engines(a.settings.speech.engine, a.models, language), NO_TARGET, language)
+            a.recovering = .Some(recording.path.clone())
+            out.push(.Speech(.Recover { recording, recipe }))
+        },
+        .StartMeeting(mode) => a.start_meeting(mode, mut out),
+        .StopMeeting => a.stop_meeting(now, mut out),
+        .KeepRecording => a.keep_recording(now, mut out),
+        .WriteNotes(id) => out.push(.Scribe(.WriteNotes { id, models: a.models })),
+        .ImportRecording => out.push(.Tell(.Said("Use the command \"moustache-cli transcribe\" to import a recording."))),
+        .Help(action) => a.help(action, mut out),
+        .PrepareReport { .. } => out.push(.Tell(.ReportReady(a.diagnostics()))),
+        .SendReport { .. } => out.push(.SaveReport { path: "${a.folders.data}/moustache-report.txt", text: a.diagnostics() }),
+        .InstallUpdate => out.push(.Tell(.Said(NO_UPDATES))),
+        .DismissCrash | .Focus(_) | .Wait { .. } => (),
+        other => out.push(.Data(.Ask(move other))),
+    }
+}
+
+priv const NO_UPDATES: str = "This version cannot get updates. Install a new version by hand."
+
+priv fn App.help(a: App, action: moustache.ui.HelpAction, mut out: Vec<Work>) {
+    match action {
+        .CopyDiagnostics => {
+            out.push(.Desk(.CopyText(a.diagnostics())))
+            out.push(.Tell(.Said("Copied.")))
+        },
+        .OpenDataFolder => out.push(.Desk(.ShowFolder(a.folders.root.clone()))),
+    }
+}
+
+/// Facts about the program. No audio, dictated text, window title or key.
+pub fn App.diagnostics(a: App) -> str {
+    let engine = match a.settings.speech.engine { .Gemma => "Gemma", .Parakeet => "Parakeet" }
+    let lines: Vec<str> = [
+        "Moustache $VERSION", "Recognizer: $engine", "Gemma: ${installed(a.models.gemma)}", "Parakeet: ${installed(a.models.parakeet)}",
+        "Speaker models: ${installed(a.models.speakers)}", "AI polish: ${if a.settings.polish.enabled { "on" } else { "off" }}", "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn installed(ready: bool) -> str { if ready { "installed" } else { "missing" } }
+
+pub const VERSION: str = "3.0.0"
+
+priv fn App.use_settings(mut a: App, move settings: moustache.store.Settings, mut out: Vec<Work>) {
+    if settings.keys != a.settings.keys {
+        a.session.set_gestures(gestures_of(settings.keys))
+        out.push(.Keys(key_options(settings.keys)))
+    }
+    if settings.speech.microphone != a.settings.speech.microphone { out.push(.Sound(.Choose(settings.speech.microphone.clone()))) }
+    a.settings = move settings
+}
+
+priv fn App.is_setup(a: App) -> bool { !(a.settings.setup is .Finished) }
+
+// Dictation.
+
+/// Keeps the facts that the store needs later, and then moves the session.
+priv fn App.note_and_step(mut a: App, move event: moustache.flow.Event, now: std.time.Instant, mut out: Vec<Work>) {
+    match event {
+        .Opened { id, target: .Some(target) } => if a.talk(id) is .Some(i) { a.talks[i].target = target.clone() },
+        .Closed { id, length } => if a.talk(id) is .Some(i) { a.talks[i].length_ms = (length.ns / 1_000_000).to_u64() },
+        .Rewritten { id, .. } | .RewriteFailed { id, .. } => if a.talk(id) is .Some(i) {
+            a.talks[i].polish_ms += ms_between(a.talks[i].step_started, now)
+        },
+        _ => (),
+    }
+    a.step(now, move event, mut out)
+}
+
+priv fn App.take_words(mut a: App, move words: HeardWords, now: std.time.Instant, mut out: Vec<Work>) {
+    let HeardWords { id, engine, heard, text, polish, took_ms } = move words
+    if a.talk(id) is .Some(i) {
+        a.talks[i].engine = engine
+        a.talks[i].recognize_ms = took_ms
+    }
+    a.step(now, .Recognized { id, heard, text, polish }, mut out)
+}
+
+/// Moves the session, does its effects, and shows the bar when it changed.
+priv fn App.step(mut a: App, now: std.time.Instant, move event: moustache.flow.Event, mut out: Vec<Work>) {
+    for effect in move a.session.step(now, move event) { a.follow(move effect, now, mut out) }
+    let bar = a.session.bar()
+    if bar != a.bar {
+        a.bar = bar.clone()
+        out.push(.Tell(.BarIs(bar)))
+    }
+}
+
+priv fn App.follow(mut a: App, move effect: moustache.flow.Effect, now: std.time.Instant, mut out: Vec<Work>) {
+    match move effect {
+        .Open(id) => {
+            let language = a.settings.speech.language.clone()
+            let engines = plan_engines(a.settings.speech.engine, a.models, language)
+            a.talks.push(Talk { id, engines, engine: engines.first, step_started: now })
+            out.push(.Sound(.Open { id, engine: engines.first, language }))
+            out.push(.Speech(.Warm(engines.first)))
+            if a.settings.polish.enabled && a.models.gemma && !(engines.first is .Gemma) { out.push(.Speech(.Warm(.Gemma))) }
+        },
+        .Close(id) => out.push(.Sound(.Close { id })),
+        .Arm { timer, after } => a.alarms.push(Alarm { timer, due: std.time.Instant { ns: now.ns + after.ns.to_u64() } }),
+        .Recognize(id) => if a.talk(id) is .Some(i) {
+            let recipe = a.recipe(a.talks[i])
+            out.push(.Speech(.Recognize { ticket: a.new_ticket(id), recipe }))
+        },
+        .Abort(id) => out.push(.Stop(Ticket { dictation: id, number: a.tickets })),
+        .SaveWords { id, trigger, heard, text } => if a.talk(id) is .Some(i) {
+            let t: view Talk = a.talks[i]
+            out.push(.Data(.AddDictation {
+                id,
+                dictation: moustache.store.NewDictation {
+                    app: t.target.executable.clone(), domain: t.target.domain.clone(), started_by: trigger, engine: t.engine,
+                    language: heard.language.clone(), heard: heard.text.clone(), written: text, audio_ms: t.length_ms, recognize_ms: t.recognize_ms,
+                },
+            }))
+        },
+        .Rewrite { id, part, text } => if a.talk(id) is .Some(i) {
+            a.talks[i].step_started = now
+            let instructions = a.recipe(a.talks[i]).instructions()
+            out.push(.Speech(.Rewrite { ticket: a.new_ticket(id), part, instructions, text }))
+        },
+        .Paste { id, target, text } => {
+            a.mark_delivery(id, now, text)
+            let rule = moustache.text.resolve_rule(a.vocabulary.rules, target)
+            let after: moustache.text.AfterPaste = if rule is .Some(r) { r.after_paste } else { .Nothing }
+            a.last_target = .Some(target.clone())
+            out.push(.Desk(.Paste { id, target, text, into: a.settings.paste.into, after }))
+        },
+        .Copy { id, text } => {
+            a.mark_delivery(id, now, text)
+            out.push(.Desk(.Copy { id, text }))
+        },
+        .SaveResult { id, text, polish, delivery } => {
+            if a.is_setup() { out.push(.Tell(.FirstWords(text.clone()))) }
+            if a.talk(id) is .Some(i) {
+                let paste_ms = ms_between(a.talks[i].step_started, now)
+                out.push(.Data(.FinishDictation { id, text, polish, delivery, polish_ms: a.talks[i].polish_ms, paste_ms }))
+            }
+        },
+        .Archive(id) => { a.talks.retain { t => t.id != id }; out.push(.Sound(.Archive { id })) },
+        .Release(id) => { a.talks.retain { t => t.id != id }; out.push(.Sound(.Release { id })) },
+        .Drop(id) => { a.talks.retain { t => t.id != id }; out.push(.Sound(.Drop { id })) },
+        .Forget(word) => if a.vocabulary.terms.find_index({ t => t.text == word }) is .Some(i) {
+            out.push(.Data(.Unlearn { term: a.vocabulary.terms[i].id }))
+        },
+        .PassKey => out.push(.PassKey),
+    }
+}
+
+priv fn App.mark_delivery(mut a: App, id: u64, now: std.time.Instant, text: str) {
+    a.last_text = text.clone()
+    if a.talk(id) is .Some(i) { a.talks[i].step_started = now }
+}
+
+priv fn App.talk(a: App, id: u64) -> Option<u64> { a.talks.find_index { t => t.id == id } }
+
+priv fn App.new_ticket(mut a: App, id: u64) -> Ticket {
+    a.tickets += 1
+    Ticket { dictation: id, number: a.tickets }
+}
+
+priv fn App.recipe(a: App, talk: Talk) -> Recipe { a.recipe_for(talk.engines, talk.target, a.settings.speech.language) }
+
+priv fn App.recipe_for(a: App, engines: Engines.Plan, target: moustache.Target, language: Option<str>) -> Recipe {
+    let rule = moustache.text.resolve_rule(a.vocabulary.rules, target)
+    let boosts: Vec<str> = if rule is .Some(r) { r.vocabulary.clone() } else { [] }
+    Recipe {
+        engines, language: language.clone(), hints: moustache.text.rank_hotwords(a.vocabulary.terms, boosts), vocabulary: a.vocabulary.clone(),
+        remove_fillers: a.settings.speech.remove_fillers, target: target.clone(), polish: a.settings.polish, models: a.models, now: moment_of(a.clock),
+    }
+}
+
+/// The sound stays a lost recording until the store has its words.
+priv fn App.store_recovered(mut a: App, move words: RecoveredWords, mut out: Vec<Work>) {
+    let RecoveredWords { recording, engine, heard, text, took_ms } = move words
+    if text.trim_view().is_empty() {
+        a.recovering = .None
+        out.push(.Tell(.Said("The saved audio has no speech.")))
+        out.push(.Sound(.KeepLost(recording)))
+        return
+    }
+    let dictation = moustache.store.NewDictation {
+        app: recording.note.app_name.clone(), started_by: .Hold, engine, language: heard.language.clone(), heard: heard.text.clone(), written: text,
+        audio_ms: (recording.length().ns / 1_000_000).to_u64(), recognize_ms: took_ms,
+    }
+    out.push(.Data(.AddRecovered { recording, dictation }))
+}
+
+priv fn ms_between(from: std.time.Instant, to: std.time.Instant) -> u64 { if to.ns > from.ns { (to.ns - from.ns) / 1_000_000 } else { 0 } }
+
+// Meetings.
+
+priv fn App.start_meeting(mut a: App, mode: moustache.store.MeetingMode, mut out: Vec<Work>) {
+    if !(a.meeting is .None) { return }
+    if !a.models.gemma && !a.models.parakeet { out.push(.Tell(.Said("Download the models first."))); return }
+    if mode is .InPerson && !a.models.speakers { out.push(.Tell(.Said("Notes of a meeting in one room need the models for voices. Download the models first."))); return }
+    let settings = a.settings.meetings.clone()
+    let recipe = a.recipe_for(plan_engines(a.settings.speech.engine, a.models, settings.language), NO_TARGET, settings.language)
+    a.meeting = .Starting
+    out.push(.Listen(.Start { mode, app: if mode is .OnlineCall { a.call.clone() } else { .None }, recipe, settings }))
+}
+
+priv fn App.begin_meeting(mut a: App, id: moustache.store.EntryId, app: Option<str>, now: std.time.Instant, mut out: Vec<Work>) {
+    let silence = std.time.seconds(a.settings.meetings.stop_after_silence_s.to_i64())
+    a.meeting = .Running(RunningMeeting { id, started: now, sound: moustache.flow.SoundWatch.new(now), end: moustache.flow.CallEnd.new(now, silence) })
+    a.call = app.clone()
+    out.push(.Tell(.MeetingStarted(id)))
+    a.show_meeting(now, mut out)
+}
+
+/// The bar stops at once. The transcript of the last words follows.
+priv fn App.stop_meeting(mut a: App, now: std.time.Instant, mut out: Vec<Work>) {
+    if !(a.meeting is .Running(_)) { return }
+    a.meeting = .Starting
+    out.push(.Tell(.CallEnds(.None)))
+    out.push(.Listen(.Stop))
+    a.step(now, .Meeting(.None), mut out)
+}
+
+/// Changes the running meeting, if there is one.
+priv fn App.with_meeting(mut a: App, change: |mut RunningMeeting| -> () from { change }) {
+    match std.mem.replace(mut a.meeting, .None) {
+        .Running(running) => {
+            let m = move running
+            change(mut m)
+            a.meeting = .Running(m)
+        },
+        other => a.meeting = other,
+    }
+}
+
+priv fn App.keep_recording(mut a: App, now: std.time.Instant, mut out: Vec<Work>) {
+    a.with_meeting { mut m =>
+        m.stops_at = .None
+        let _ = m.end.keep_recording(now)
+    }
+    out.push(.Tell(.CallEnds(.None)))
+}
+
+priv fn App.hear_meeting(mut a: App, levels: MeetingLevels, now: std.time.Instant, mut out: Vec<Work>) {
+    let should_stop = false
+    let can_stop = a.settings.meetings.stop_with_call
+    a.with_meeting { mut m =>
+        m.is_muted = levels.switch is .Muted
+        m.is_silent = m.sound.observe(now, levels.microphone_rms, levels.computer_rms, if m.is_muted { .Muted } else { .On })
+        m.end.observe(now, .Sound { remote: levels.computer_voice, microphone: levels.microphone_voice })
+        if can_stop {
+            match m.end.poll(now) {
+                .Some(.Warn { stops_after, .. }) => m.stops_at = .Some(std.time.Instant { ns: now.ns + stops_after.ns.to_u64() }),
+                .Some(.CloseNotice { .. }) => { m.stops_at = .None; out.push(.Tell(.CallEnds(.None))) },
+                .Some(.Stop(_)) => should_stop = true,
+                .None => (),
+            }
+            if m.stops_at is .Some(at) { out.push(.Tell(.CallEnds(.Some((ms_between(now, at) + 999) / 1_000)))) }
+        }
+    }
+    if should_stop { a.stop_meeting(now, mut out) } else { a.show_meeting(now, mut out) }
+}
+
+priv fn App.watch_call(mut a: App, signs: moustache.platform.CallSigns, now: std.time.Instant) {
+    a.with_meeting { mut m =>
+        if signs.sound is .Some(sound) {
+            m.end.observe(now, .Application(match sound { .None => .None, .PlaysOnly => .PlaysOnly, .UsesMicrophone => .UsesMicrophone }))
+        }
+        if signs.window is .Some(window) { m.end.observe(now, match window { .Open => .WindowOpen, .Closed => .WindowClosed }) }
+    }
+}
+
+priv fn App.show_meeting(mut a: App, now: std.time.Instant, mut out: Vec<Work>) {
+    let .Running(m) = a.meeting else { return }
+    let status = moustache.flow.MeetingStatus { elapsed: std.time.since(m.started, now), muted: m.is_muted, silent: m.is_silent }
+    a.step(now, .Meeting(.Some(status)), mut out)
+}
+
+priv fn meeting_problem(e: moustache.AudioError) -> str {
+    match e {
+        .NoDevice => "Moustache found no microphone. Connect one and try again.",
+        .AccessDenied => "Windows does not let Moustache use the microphone. Change this in the privacy settings of Windows.",
+        .DeviceLost | .Unsupported | .Failed(_) => "The meeting did not start. Try again.",
+    }
+}

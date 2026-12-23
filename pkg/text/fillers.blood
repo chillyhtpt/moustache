@@ -1,0 +1,121 @@
+/// Removes hesitation sounds in English and Dutch, without a language model.
+namespace moustache.text
+
+/// The hesitation sounds that are not a "u" with a run of "m" or "h", in byte order.
+priv const FILLERS: [str; 8] = ["ehm", "ehmm", "erm", "euh", "euhh", "euhm", "uhm", "uhmm"]
+
+priv struct MarkRepair { broken: str, whole: str }
+
+/// The marks that stay behind when a word between them goes.
+priv const MARK_REPAIRS: [MarkRepair; 6] = [
+    MarkRepair { broken: " ,", whole: "," },
+    MarkRepair { broken: ",,", whole: "," },
+    MarkRepair { broken: ",.", whole: "." },
+    MarkRepair { broken: ",?", whole: "?" },
+    MarkRepair { broken: ",!", whole: "!" },
+    MarkRepair { broken: "  ", whole: " " },
+]
+
+/// `text` without "um", "uh" and "euh", with the punctuation, spaces and capitals repaired.
+/// Real words stay: "er" in Dutch, "Eh?" as a question, "Hmm" as a reply, and "UM" as a name.
+pub fn clean_fillers(text: str) -> str {
+    let kept: Vec<str> = []
+    // Quotes and brackets that lost their word. They go in front of the next word.
+    let opening = ""
+    let starts_sentence = true
+    let needs_capital = false
+    for span in words(text) {
+        let core = core_of(text, span)
+        let word: view str = text[span.from..span.to]
+        if !is_filler(text[core.from..core.to]) {
+            starts_sentence = ends_sentence(word)
+            kept.push("$opening${if needs_capital { capitalized(word) } else { word.to_owned() }}")
+            needs_capital = false
+            opening = ""
+            continue
+        }
+        let trail: view str = text[core.to..span.to]
+        if !kept.is_empty() && end_mark(trail) is .Some(mark) {
+            move_end_mark(mut kept[kept.len() - 1], mark)
+            starts_sentence = true
+        }
+        needs_capital = needs_capital || starts_sentence
+        opening.push(marks_in(text[span.from..core.from], OPENERS))
+        let closing = marks_in(trail, CLOSERS)
+        if closing.is_empty() { continue }
+        // The filler was the last word inside the quote, or the only one.
+        if opening.is_empty() && !kept.is_empty() {
+            drop_commas(mut kept[kept.len() - 1])
+            kept[kept.len() - 1].push(closing)
+        }
+        opening = ""
+    }
+    let starts_with_capital = if char_after(text.trim_start_view(), 0) is .Some(c) { is_upper(c) } else { false }
+    let tidy = repaired(std.text.join(kept, " "))
+    if starts_with_capital { capitalized(tidy) } else { tidy }
+}
+
+/// A recognizer writes a hesitation as "um" or "Um". "UM" is an abbreviation.
+priv fn is_filler(word: str) -> bool {
+    if word.len() < 2 || word.len() > 6 { return false }
+    if word.byte(0) == 'U' && is_upper(word.decode_char(1).c) { return false }
+    let w = word.lower()
+    if is_listed(FILLERS, w) { return true }
+    if w.byte(0) != 'u' { return false }
+    let second = w.byte(1)
+    if second != 'm' && second != 'h' { return false }
+    for i in 2..w.len() {
+        if w.byte(i) != second { return false }
+    }
+    true
+}
+
+priv const CLOSERS: str = "\"')]\u{2019}\u{201d}\u{bb}"
+priv const OPENERS: str = "\"'([\u{2018}\u{201c}\u{201e}\u{ab}"
+
+/// Whether `text` ends in a sentence mark, also inside a closing quote or bracket.
+priv fn ends_sentence(text: str) -> bool {
+    let end = text.len()
+    while char_before(text, end) is .Some(c) && CLOSERS.contains(std.text.from_scalar(c)) { end = text.char_start_before(end) }
+    end > 0 && (text.byte(end - 1) == '.' || text.byte(end - 1) == '!' || text.byte(end - 1) == '?')
+}
+
+priv fn end_mark(trail: str) -> Option<str> {
+    for c in trail.chars() {
+        if c == '.' || c == '!' || c == '?' { return .Some(std.text.from_scalar(c)) }
+    }
+    .None
+}
+
+/// "so, um." ends the sentence at "so".
+priv fn move_end_mark(mut last: str, mark: str) {
+    drop_commas(mut last)
+    if !ends_sentence(last) { last.push(mark) }
+}
+
+priv fn drop_commas(mut last: str) {
+    while last.ends_with(",") || last.ends_with(";") || last.ends_with(":") {
+        last = last[0..last.len() - 1].clone()
+    }
+}
+
+/// The marks of `text` that are in `wanted`, in order.
+priv fn marks_in(text: str, wanted: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let mark = std.text.from_scalar(c)
+        if wanted.contains(mark) { out.push(mark) }
+    }
+    out
+}
+
+priv fn repaired(move text: str) -> str {
+    for r in MARK_REPAIRS {
+        while text.contains(r.broken) { text = text.replace(r.broken, r.whole) }
+    }
+    let from: u64 = 0
+    while from < text.len() && (text.byte(from) == ',' || text.byte(from) == ';' || text.byte(from) == ' ') { from += 1 }
+    let to = text.len()
+    while to > from && (text.byte(to - 1) == ',' || text.byte(to - 1) == ';' || text.byte(to - 1) == ' ') { to -= 1 }
+    text[from..to].clone()
+}

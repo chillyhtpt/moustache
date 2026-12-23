@@ -1,0 +1,218 @@
+/// The functions of Windows that Moustache calls. A handle, a window and a COM object are a `u64`; 0 is none.
+namespace moustache.platform
+
+@target(os: "windows")
+pub shareable extern service Kernel32 {
+    fn alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn free(memory: u64) -> u64 = "GlobalFree"
+    fn lock(memory: u64) -> u64 = "GlobalLock"
+    fn unlock(memory: u64) -> i32 = "GlobalUnlock"
+    fn text_length(text: u64) -> i32 = "lstrlenW"
+    fn last_error() -> u32 = "GetLastError"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn ticks() -> u32 = "GetTickCount"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn module_path(module: u64, @ptr mut to: [u16], units: u32) -> u32 = "GetModuleFileNameW"
+    fn current_process() -> u32 = "GetCurrentProcessId"
+    fn current_thread() -> u32 = "GetCurrentThreadId"
+    fn create_thread(security: u64, stack: u64, entry: std.ffi.CFn<fn(u64) -> u32>, data: u64, flags: u32, mut id: u32) -> u64 = "CreateThread"
+    fn set_variable(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+    fn get_variable(@ptr name: [u16], @ptr mut to: [u16], units: u32) -> u32 = "GetEnvironmentVariableW"
+    fn open_process(access: u32, inherit: i32, process: u32) -> u64 = "OpenProcess"
+    fn process_path(process: u64, flags: u32, @ptr mut to: [u16], mut units: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn snapshot(flags: u32, process: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn first_process(snapshot: u64, mut record: ProcessRecord) -> i32 = "Process32FirstW"
+    fn next_process(snapshot: u64, mut record: ProcessRecord) -> i32 = "Process32NextW"
+    fn create_mutex(security: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+}
+
+@target(os: "windows")
+pub shareable extern service User32 {
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn set_foreground(window: u64) -> i32 = "SetForegroundWindow"
+    fn allow_foreground(process: u32) -> i32 = "AllowSetForegroundWindow"
+    fn to_top(window: u64) -> i32 = "BringWindowToTop"
+    fn window_thread(window: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId"
+    fn window_text(window: u64, @ptr mut to: [u16], units: i32) -> i32 = "GetWindowTextW"
+    fn is_window(window: u64) -> i32 = "IsWindow"
+    fn is_visible(window: u64) -> i32 = "IsWindowVisible"
+    fn is_minimized(window: u64) -> i32 = "IsIconic"
+    fn attach_input(from: u32, to: u32, attach: i32) -> i32 = "AttachThreadInput"
+    fn next_window(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW"
+    fn find_window(@ptr class: [u16], title: u64) -> u64 = "FindWindowW"
+    fn send_keys(count: u32, @ptr keys: [SentKey], size: i32) -> u32 = "SendInput"
+    fn key_state(key: i32) -> i16 = "GetKeyState"
+    fn key_state_now(key: i32) -> i16 = "GetAsyncKeyState"
+    fn open_clipboard(window: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn clipboard_data(format: u32) -> u64 = "GetClipboardData"
+    fn set_clipboard_data(format: u32, memory: u64) -> u64 = "SetClipboardData"
+    fn clipboard_sequence() -> u32 = "GetClipboardSequenceNumber"
+    fn hook(kind: i32, entry: std.ffi.CFn<fn(i32, u64, u64) -> i64>, module: u64, thread: u32) -> u64 = "SetWindowsHookExW"
+    fn unhook(hook: u64) -> i32 = "UnhookWindowsHookEx"
+    fn next_hook(hook: u64, code: i32, word: u64, long: u64) -> i64 = "CallNextHookEx"
+    fn register_class(class: WindowClass) -> u16 = "RegisterClassW"
+    fn register_message(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn create_window(style_ex: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, module: u64, data: u64) -> u64 = "CreateWindowExW"
+    fn destroy_window(window: u64) -> i32 = "DestroyWindow"
+    fn default_procedure(window: u64, message: u32, word: u64, long: i64) -> i64 = "DefWindowProcW"
+    fn window_data(window: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn set_window_data(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn get_message(mut message: Message, window: u64, first: u32, last: u32) -> i32 = "GetMessageW"
+    fn dispatch(message: Message) -> i64 = "DispatchMessageW"
+    fn post_message(window: u64, message: u32, word: u64, long: i64) -> i32 = "PostMessageW"
+    fn post_thread_message(thread: u32, message: u32, word: u64, long: i64) -> i32 = "PostThreadMessageW"
+    fn icon_from(@ptr png: [u8], bytes: u32, icon: i32, version: u32, width: i32, height: i32, flags: u32) -> u64 = "CreateIconFromResourceEx"
+    fn system_icon(module: u64, name: u64) -> u64 = "LoadIconW"
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn create_menu() -> u64 = "CreatePopupMenu"
+    fn add_to_menu(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn cursor(mut at: ScreenPoint) -> i32 = "GetCursorPos"
+    fn run_menu(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, area: u64) -> i32 = "TrackPopupMenu"
+}
+
+@target(os: "windows")
+pub shareable extern service Ole32 {
+    fn create(class: Guid, outer: u64, context: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn keep_running(mut cookie: u64) -> i32 = "CoIncrementMTAUsage"
+    fn stop_running(cookie: u64) -> i32 = "CoDecrementMTAUsage"
+    fn free(memory: u64) = "CoTaskMemFree"
+    fn clear(mut value: PropertyValue) -> i32 = "PropVariantClear"
+}
+
+@target(os: "windows")
+pub shareable extern service Shell32 {
+    fn tray(action: u32, record: TrayRecord) -> i32 = "Shell_NotifyIconW"
+    fn known_folder(id: Guid, flags: u32, token: u64, mut path: u64) -> i32 = "SHGetKnownFolderPath"
+}
+
+@target(os: "windows")
+pub shareable extern service Wts32 {
+    fn watch_session(window: u64, flags: u32) -> i32 = "WTSRegisterSessionNotification"
+    fn unwatch_session(window: u64) -> i32 = "WTSUnRegisterSessionNotification"
+}
+
+@target(os: "windows")
+pub shareable extern service Advapi32 {
+    fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn token_number(token: u64, class: i32, mut to: u32, bytes: u32, mut used: u32) -> i32 = "GetTokenInformation"
+    fn read_credential(@ptr target: [u16], kind: u32, flags: u32, mut out: u64) -> i32 = "CredReadW"
+    fn write_credential(record: CredentialRecord, flags: u32) -> i32 = "CredWriteW"
+    fn delete_credential(@ptr target: [u16], kind: u32, flags: u32) -> i32 = "CredDeleteW"
+    fn free_credential(memory: u64) = "CredFree"
+    fn read_value(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut to: [u16], mut bytes: u32) -> i32 = "RegGetValueW"
+    fn write_value(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr text: [u16], bytes: u32) -> i32 = "RegSetKeyValueW"
+    fn delete_value(root: u64, @ptr key: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+}
+
+@target(os: "windows")
+pub shareable extern service Winhttp {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn set_timeouts(handle: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(connection: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn send(request: u64, @ptr headers: [u16], units: u32, body: u64, body_bytes: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn header_number(request: u64, kind: u32, name: u64, mut to: u32, mut bytes: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(request: u64, @ptr mut to: [u8], bytes: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+@target(os: "windows")
+pub shareable extern service Bcrypt {
+    fn open(mut algorithm: u64, @ptr name: [u16], provider: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider"
+    fn create_hash(algorithm: u64, mut hash: u64, object: u64, object_bytes: u32, secret: u64, secret_bytes: u32, flags: u32) -> i32 = "BCryptCreateHash"
+    fn add(hash: u64, @ptr bytes: [u8], count: u32, flags: u32) -> i32 = "BCryptHashData"
+    fn finish(hash: u64, @ptr mut to: [u8], bytes: u32, flags: u32) -> i32 = "BCryptFinishHash"
+    fn destroy_hash(hash: u64) -> i32 = "BCryptDestroyHash"
+    fn close(algorithm: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider"
+}
+
+/// Copies between the memory of Windows and values of Blood, so no code needs `std.Unsafe`.
+pub shareable extern service Memory {
+    fn read_bytes(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+    fn read_units(@ptr mut to: [u16], from: u64, bytes: u64) -> u64 = "memcpy"
+    fn read_address(mut to: u64, from: u64, bytes: u64) -> u64 = "memcpy"
+    fn read_key(mut to: KeyRecord, from: u64, bytes: u64) -> u64 = "memcpy"
+    fn read_credential(mut to: CredentialRecord, from: u64, bytes: u64) -> u64 = "memcpy"
+    fn write_units(to: u64, @ptr from: [u16], bytes: u64) -> u64 = "memcpy"
+}
+
+/// The methods of COM objects. The first argument is the address of the method, from `method`.
+pub shareable extern service Com {
+    @indirect fn release(at: u64, this: u64) -> u32
+    @indirect fn query(at: u64, this: u64, iid: Guid, mut out: u64) -> i32
+    @indirect fn plain(at: u64, this: u64) -> i32
+    @indirect fn number(at: u64, this: u64, mut out: u32) -> i32
+    @indirect fn object(at: u64, this: u64, mut out: u64) -> i32
+    @indirect fn object_at(at: u64, this: u64, index: u32, mut out: u64) -> i32
+    @indirect fn endpoints(at: u64, this: u64, flow: i32, state: u32, mut out: u64) -> i32
+    @indirect fn default_endpoint(at: u64, this: u64, flow: i32, role: i32, mut out: u64) -> i32
+    @indirect fn endpoint_named(at: u64, this: u64, @ptr id: [u16], mut out: u64) -> i32
+    @indirect fn activate(at: u64, this: u64, iid: Guid, context: u32, options: u64, mut out: u64) -> i32
+    @indirect fn property(at: u64, this: u64, key: PropertyKey, mut out: PropertyValue) -> i32
+    @indirect fn initialize(at: u64, this: u64, mode: i32, flags: u32, buffer: i64, period: i64, format: WaveFormat, session: u64) -> i32
+    @indirect fn get_buffer(at: u64, this: u64, mut data: u64, mut frames: u32, mut flags: u32, position: u64, time: u64) -> i32
+    @indirect fn release_buffer(at: u64, this: u64, frames: u32) -> i32
+    @indirect fn set_mute(at: u64, this: u64, mute: i32, context: u64) -> i32
+}
+
+/// Everything that the layers of this package need from Windows. The app provides it one time, outside the layers.
+pub bundle Native = { Kernel32, User32, Ole32, Shell32, Wts32, Advapi32, Winhttp, Bcrypt, Memory, Com, KeyEntries, TrayEntries }
+
+/// The address of method `index` of a COM object.
+priv fn method(object: u64, index: u64) -> u64 needs { Memory } {
+    let table: u64 = 0
+    let _ = Memory.read_address(mut table, object, 8)
+    let address: u64 = 0
+    let _ = Memory.read_address(mut address, table + index * 8, 8)
+    address
+}
+
+priv fn release(object: u64) needs { Memory, Com } { if object != 0 { let _ = Com.release(method(object, 2), object) } }
+
+/// The error code of the last call that failed.
+priv fn last_failure() -> SystemError needs { Kernel32 } {
+    if !(std.os.target() is .Windows) { return .Unsupported }
+    .Windows { code: Kernel32.last_error().cast_signed() }
+}
+
+/// UTF-16 with a zero at the end.
+priv fn wide(text: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(text) }
+
+/// The text before the first zero.
+priv fn text_of(units: [u16]) -> str {
+    let end = units.len()
+    for i in 0..units.len() { if units[i] == 0 {
+        end = i
+        break
+    } }
+    std.utf16.utf16_to_utf8_lossy(units[0..end])
+}
+
+/// The text at an address of Windows. Empty for address 0.
+priv fn text_at(address: u64) -> str needs { Kernel32, Memory } {
+    if !(std.os.target() is .Windows) || address == 0 { return "" }
+    let count = Kernel32.text_length(address).to_u64()
+    let units = Vec.filled<u16>(count, 0)
+    let _ = Memory.read_units(mut units, address, count * 2)
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// A copy of `units` that Windows can keep. Free it with `Kernel32.free`. 0 when there is no memory.
+priv fn wide_memory(units: [u16]) -> u64 needs { Kernel32, Memory } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let bytes = units.len() * 2
+    let memory = Kernel32.alloc(MOVEABLE, bytes)
+    if memory == 0 { return 0 }
+    let to = Kernel32.lock(memory)
+    if to != 0 { let _ = Memory.write_units(to, units, bytes) }
+    let _ = Kernel32.unlock(memory)
+    memory
+}
+
+/// `GMEM_MOVEABLE`: the clipboard accepts only this kind.
+priv const MOVEABLE: u32 = 2

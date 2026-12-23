@@ -1,0 +1,120 @@
+/// A manual check of the engines with real models and a WAV file (16-bit mono, 16 kHz). `ROOT` is the folder with
+/// the model folders of `catalog.blood`. The program prints what it hears, so do not use private recordings.
+///
+/// `blood run moustache.speech.check.main -- ROOT gemma SOUND.wav [LANGUAGE]`
+namespace moustache.speech.check
+
+priv const USAGE: str = """
+    ROOT gemma SOUND.wav [LANGUAGE]
+    ROOT parakeet SOUND.wav [LANGUAGE]
+    ROOT speakers SOUND.wav
+    ROOT rewrite INSTRUCTIONS TEXT
+    """
+
+@derive(Eq)
+priv enum CheckError { Usage, Sound, Output, Speech(moustache.SpeechError) }
+
+priv enum Job {
+    Transcribe { engine: moustache.Engine, sound: str, language: Option<str> }
+    Speakers { sound: str }
+    Rewrite { instructions: str, text: str }
+}
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.SystemEnv } { std.os.args() }
+    let root = if args.is_empty() { "" } else { args[0].clone() }
+    provide {
+        moustache.speech.LiteRt, moustache.speech.Sherpa, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
+        moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(root, root)),
+        moustache.speech.Parakeet.Live(moustache.speech.ParakeetConfig.from_root(root, 4)),
+        moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(root, 4)),
+        moustache.Recognizer.Live, moustache.Polisher.Live,
+    } {
+        let start = std.sys.Clock.now()
+        let result = try start_job(args)
+        std.sys.Stdio.eprintln("${(std.sys.Clock.now() - start) / 1_000_000} ms, with the load of the model")
+        match result {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(explain(e))
+                1
+            },
+        }
+    }
+}
+
+priv fn explain(e: CheckError) -> str {
+    match e {
+        .Usage => USAGE,
+        .Sound => "The sound file is not 16-bit mono PCM at 16 kHz.",
+        .Output => "The program cannot write its output.",
+        .Speech(.ModelMissing) => "A model file is missing.",
+        .Speech(.AudioTooLong { limit_ms }) => "The sound is longer than $limit_ms ms.",
+        .Speech(.Cancelled) => "The work was cancelled.",
+        .Speech(.Engine { detail }) => "Engine error: $detail",
+    }
+}
+
+priv fn read_job(args: Vec<str>) -> Job fails { CheckError } {
+    if args.len() < 3 { fail .Usage }
+    let language: Option<str> = if args.len() > 3 { .Some(args[3].clone()) } else { .None }
+    match args[1] {
+        "gemma" => .Transcribe { engine: .Gemma, sound: args[2].clone(), language },
+        "parakeet" => .Transcribe { engine: .Parakeet, sound: args[2].clone(), language },
+        "speakers" => .Speakers { sound: args[2].clone() },
+        "rewrite" if args.len() > 3 => .Rewrite { instructions: args[2].clone(), text: args[3].clone() },
+        _ => fail .Usage,
+    }
+}
+
+priv fn start_job(args: Vec<str>)
+    needs { moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, std.sys.Fs, std.sys.Stdio }
+    fails { CheckError } {
+    run(read_job(args)?)?
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } fails { CheckError } {
+    std.sys.Stdio.write_out("$text\n") catch { _ => fail .Output }
+}
+
+priv fn run(job: Job)
+    needs { moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, std.sys.Fs, std.sys.Stdio }
+    fails { CheckError } {
+    match job {
+        .Transcribe { engine, sound, language } => {
+            let samples = read_sound(sound)?
+            let heard = moustache.Recognizer.transcribe(engine, samples, language, []) catch { e => fail .Speech(e) }
+            print_line(heard.text)?
+            for w in heard.words { print_line("${w.start_ms}-${w.end_ms} ${w.text}")? }
+        },
+        .Speakers { sound } => {
+            let samples = read_sound(sound)?
+            let turns = moustache.speech.Speakers.turns(samples, .Unknown) catch { e => fail .Speech(e) }
+            for t in turns { print_line("${t.start_ms}-${t.end_ms} voice ${t.voice}")? }
+            let print = moustache.speech.Speakers.voiceprint(samples) catch { e => fail .Speech(e) }
+            print_line("voiceprint with ${if print is .Some(p) { p.len() } else { 0 }} numbers")?
+        },
+        .Rewrite { instructions, text } => {
+            let answer = moustache.Polisher.rewrite(instructions, text, 1_024) catch { e => fail .Speech(e) }
+            print_line(answer)?
+        },
+    }
+}
+
+/// "data" as a little-endian number.
+priv const DATA_CHUNK: u32 = 0x61746164
+
+/// Reads the samples of the `data` chunk.
+priv fn read_sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { CheckError } {
+    let file = std.sys.Fs.read(path) catch { _ => fail .Sound }
+    if file.len() < 44 || std.bytes.load_u16_le(file, 22) != 1 || std.bytes.load_u32_le(file, 24) != 16_000 { fail .Sound }
+    loop (at: u64 = 12) {
+        if at + 8 > file.len() { fail .Sound }
+        let size = std.bytes.load_u32_le(file, at + 4).to_u64()
+        if std.bytes.load_u32_le(file, at) == DATA_CHUNK {
+            let count = std.num.min(size, file.len() - at - 8) / 2
+            break [std.bytes.load_i16_le(file, at + 8 + i * 2).to_f32() / 32_768.0 for i in 0..count]
+        }
+        continue(at + 8 + size + size % 2)
+    }
+}

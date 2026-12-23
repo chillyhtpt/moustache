@@ -1,0 +1,173 @@
+/// The Parakeet TDT 0.6B v3 engine through sherpa-onnx: the fallback recognizer, and the source of word timings.
+namespace moustache.speech
+
+/// The languages of Parakeet TDT 0.6B v3, from its model card.
+priv const PARAKEET_LANGUAGES: [str; 25] = [
+    "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk",
+    "sl", "es", "sv", "ru", "uk",
+]
+
+/// An unknown language is accepted, because the model finds the language itself.
+pub fn parakeet_knows(language: Option<str>) -> bool {
+    let .Some(code) = language else { return true }
+    let wanted = primary_language(code)
+    for known in PARAKEET_LANGUAGES {
+        if known == wanted { return true }
+    }
+    false
+}
+
+/// `BeamWithHotwords` uses the hints during recognition and takes about 3.5 times longer.
+@derive(Copy, Eq, Show)
+pub enum Decoding { Greedy, BeamWithHotwords }
+
+@derive(Eq)
+pub struct ParakeetConfig {
+    /// Folder with the four files of the model.
+    pub folder: str
+    pub decoding: Decoding = .Greedy
+    /// Processor threads. See `recognition_threads`.
+    pub threads: i32 = 2
+    /// The model leaves the memory after this time without a request.
+    pub idle_ns: u64 = 420_000_000_000
+}
+
+/// Half of the processors, but at least 2 and at most 4.
+pub fn recognition_threads(processors: u64) -> i32 { std.num.clamp(processors / 2, 2, 4).to_i32() }
+
+@derive(Copy, Eq, Show)
+pub enum EngineState { Unloaded, Loaded }
+
+pub shareable service Parakeet {
+    fn prewarm() fails { moustache.SpeechError }
+    fn transcribe(samples: [f32], language: Option<str>, hints: [str]) -> moustache.Heard fails { moustache.SpeechError }
+    /// Call it from time to time. It unloads a model that was idle for `ParakeetConfig.idle_ns`.
+    fn unload_if_idle() -> EngineState
+    fn unload()
+}
+
+priv struct ParakeetSlot { recognizer: Option<Handle> = .None, pieces: Option<Pieces> = .None, used_ns: u64 = 0 }
+
+pub layer Parakeet.Live(config: ParakeetConfig): Parakeet needs { Sherpa, std.sys.Fs, std.sys.Clock } {
+    let slot: std.sync.Mutex<ParakeetSlot> = std.sync.Mutex.new(ParakeetSlot {})
+    defer release_parakeet(slot)
+
+    fn prewarm() fails { moustache.SpeechError } {
+        slot.with_try { mut s => let _ = ready_recognizer(mut s, config)? }
+    }
+    fn transcribe(samples: [f32], language: Option<str>, hints: [str]) -> moustache.Heard fails { moustache.SpeechError } {
+        slot.with_try { mut s =>
+            let recognizer = ready_recognizer(mut s, config)?
+            defer s.used_ns = std.sys.Clock.now()
+            let hotwords: Option<str> = match s.pieces { .Some(p) => p.spell_all(hints), .None => .None }
+            decode(recognizer, samples, hotwords, language)?
+        }
+    }
+    fn unload_if_idle() -> EngineState {
+        slot.with { mut s =>
+            if is_idle(s.used_ns, std.sys.Clock.now(), config.idle_ns) { delete_recognizer(mut s) }
+            if s.recognizer is .None { EngineState.Unloaded } else { EngineState.Loaded }
+        }
+    }
+    fn unload() { slot.with { mut s => delete_recognizer(mut s) } }
+}
+
+priv fn release_parakeet(slot: std.sync.Mutex<ParakeetSlot>) needs { Sherpa } { slot.with { mut s => delete_recognizer(mut s) } }
+
+priv fn delete_recognizer(mut slot: ParakeetSlot) needs { Sherpa } {
+    let .Some(recognizer) = slot.recognizer else { return }
+    Sherpa.recognizer_delete(recognizer)
+    slot.recognizer = .None
+    slot.pieces = .None
+}
+
+priv fn ready_recognizer(mut slot: ParakeetSlot, config: ParakeetConfig) -> Handle
+    needs { Sherpa, std.sys.Fs, std.sys.Clock } fails { moustache.SpeechError } {
+    slot.used_ns = std.sys.Clock.now()
+    if slot.recognizer is .Some(recognizer) { return recognizer }
+    for name in ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"] {
+        require_filled("${config.folder}/$name")?
+    }
+    let recognizer = open_recognizer(config)?
+    if config.decoding is .BeamWithHotwords {
+        let tokens = std.sys.Fs.read_text("${config.folder}/tokens.txt") ?? ""
+        slot.pieces = .Some(Pieces.from_tokens(tokens))
+    }
+    slot.recognizer = .Some(recognizer)
+    slot.used_ns = std.sys.Clock.now()
+    recognizer
+}
+
+/// sherpa-onnx can stop the program on an empty model file, so Moustache looks first.
+priv fn require_filled(path: str) needs { std.sys.Fs } fails { moustache.SpeechError } {
+    require_model(path)?
+    let std.sys.Stat { len: size, .. } = std.sys.Fs.stat(path) catch { _ => fail .Engine { detail: "a model file cannot be read" } }
+    if size == 0 { fail .Engine { detail: "a model file is empty" } }
+}
+
+/// A path with a zero byte cannot go to a C function.
+priv fn c_path(path: str) -> std.ffi.CStr needs { std.mem.Arena } fails { moustache.SpeechError } {
+    std.ffi.CStr.from_str(path) catch { _ => fail .Engine { detail: "the text contains a zero byte" } }
+}
+
+priv fn c_field(path: str) -> CText needs { std.mem.Arena } fails { moustache.SpeechError } { CText.of(c_path(path)?) }
+
+priv fn decoding_name(decoding: Decoding) -> std.ffi.CStr {
+    match decoding { .Greedy => c"greedy_search", .BeamWithHotwords => c"modified_beam_search" }
+}
+
+priv fn open_recognizer(config: ParakeetConfig) -> Handle needs { Sherpa } fails { moustache.SpeechError } {
+    provide { std.mem.Arena } {
+        let settings = recognizer_settings(TransducerFiles {
+            encoder: c_field("${config.folder}/encoder.int8.onnx")?,
+            decoder: c_field("${config.folder}/decoder.int8.onnx")?,
+            joiner: c_field("${config.folder}/joiner.int8.onnx")?,
+        }, c_field("${config.folder}/tokens.txt")?, config)
+        Sherpa.recognizer_create(settings) ?? { fail .Engine { detail: "sherpa-onnx cannot open the Parakeet model" } }
+    }
+}
+
+priv fn recognizer_settings(files: TransducerFiles, tokens: CText, config: ParakeetConfig) -> OfflineRecognizerSettings {
+    OfflineRecognizerSettings {
+        feat: FeatureShape { sample_rate: moustache.SAMPLE_RATE.to_i32(), feature_dim: 80 },
+        model: OfflineModel {
+            transducer: files, unused_before: [0; 9], tokens, num_threads: config.threads, debug: 0, provider: CText.of(c"cpu"),
+            model_type: CText.of(c"nemo_transducer"), modeling_unit: CText {}, bpe_vocab: CText {}, unused_after: [0; 45],
+        },
+        unused_lm: [0; 2],
+        decoding_method: CText.of(decoding_name(config.decoding)),
+        max_active_paths: 4, hotwords_file: CText {}, hotwords_score: 1.5, rule_fsts: CText {}, rule_fars: CText {}, blank_penalty: 0.0,
+        unused_tail: [0; 5],
+    }
+}
+
+priv fn decode(recognizer: Handle, samples: [f32], hotwords: Option<str>, language: Option<str>) -> moustache.Heard
+    needs { Sherpa } fails { moustache.SpeechError } {
+    let stream = open_stream(recognizer, hotwords)?
+    defer Sherpa.stream_delete(stream)
+    Sherpa.stream_accept(stream, moustache.SAMPLE_RATE.to_i32(), samples, samples.len().to_i32())
+    Sherpa.stream_decode(recognizer, stream)
+    let json = Sherpa.result_json(stream) ?? { return moustache.Heard { text: "" } }
+    defer Sherpa.result_json_delete(json)
+    let text = json.to_str() ?? ""
+    let decoded: Decoded = std.json.decode(text) catch { _ => fail .Engine { detail: "sherpa-onnx gave an answer that Moustache cannot read" } }
+    heard_of(decoded, durations_of(stream), language)
+}
+
+priv fn open_stream(recognizer: Handle, hotwords: Option<str>) -> Handle needs { Sherpa } fails { moustache.SpeechError } {
+    let made = match hotwords {
+        .None => Sherpa.stream_create(recognizer),
+        .Some(lines) => provide { std.mem.Arena } { Sherpa.stream_create_hotwords(recognizer, c_path(lines)?) },
+    }
+    made ?? { fail .Engine { detail: "sherpa-onnx cannot start a recognition" } }
+}
+
+/// The length of each piece in seconds, or nothing.
+priv fn durations_of(stream: Handle) -> Vec<f32> needs { Sherpa } {
+    let result = Sherpa.result_get(stream) ?? { return [] }
+    defer Sherpa.result_delete(result)
+    let head = OfflineResultHead { unused_text: 0, unused_timestamps: 0, count: 0, unused_texts: [0; 6], durations: 0 }
+    let _ = Sherpa.copy_result(mut head, result, std.ffi.CSize.from_u64(std.mem.size_of<OfflineResultHead>()))
+    if head.durations == 0 || head.count <= 0 { return [] }
+    floats_of(Handle { raw: head.durations }, head.count.to_u64())
+}

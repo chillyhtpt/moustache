@@ -1,0 +1,229 @@
+/// The server for coding agents: Model Context Protocol, one JSON-RPC message on each line of standard input and
+/// output. Only JSON goes to standard output.
+namespace moustache.cli
+
+/// The versions that this server speaks, the newest first.
+pub const PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const MOST_LINE_BYTES: u64 = 4_194_304
+
+priv const TOOLS: str = """
+    {"tools":[
+    {"name":"inspect_audio","description":"Audio quality of a local WAV or FLAC file: duration, codec, sample rate, channels, RMS and peak level (dBFS), clipped samples (%), share of the recording with sound (%) and plain warnings.",
+    "inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to the file."}},"required":["path"]},
+    "annotations":{"readOnlyHint":true}},
+    {"name":"transcribe_file","description":"Transcribe a local WAV or FLAC file offline with Moustache. mode=meeting finds the speakers (names of enrolled voices) and can write notes. mode=memo is faster for one speaker. Returns the transcript with times and speakers.",
+    "inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to the file."},
+    "mode":{"type":"string","enum":["meeting","memo"],"default":"meeting"},
+    "model":{"type":"string","enum":["auto","parakeet","gemma"],"default":"auto"},
+    "language":{"type":"string","description":"auto, or a code such as en, nl, pt, de, zh.","default":"auto"},
+    "title":{"type":"string"},
+    "save":{"type":"boolean","default":true,"description":"Save in Moustache Meetings."},
+    "summarize":{"type":"boolean","default":false,"description":"Write AI meeting notes (slower)."},
+    "speakers":{"type":"integer","minimum":1,"description":"The number of speakers in meeting mode, if you know it."}},"required":["path"]}},
+    {"name":"search_transcripts","description":"Full-text search over saved meeting transcripts, meeting notes and dictation history.",
+    "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20}},"required":["query"]},
+    "annotations":{"readOnlyHint":true}},
+    {"name":"list_meetings","description":"Most recent meetings and imported recordings (id, title, date, length).",
+    "inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"default":20}}},
+    "annotations":{"readOnlyHint":true}},
+    {"name":"get_meeting","description":"One meeting with notes, speakers and the full transcript with times.",
+    "inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"format":{"type":"string","enum":["md","json"],"default":"md"}},"required":["id"]},
+    "annotations":{"readOnlyHint":true}},
+    {"name":"get_status","description":"Moustache status: version, data folder, installed models, dictionary size, names of enrolled speakers and AI notes.",
+    "inputSchema":{"type":"object","properties":{}},
+    "annotations":{"readOnlyHint":true}}
+    ]}
+    """
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Welcome { protocol_version: str, capabilities: Capabilities, server_info: ServerInfo, instructions: str }
+
+@derive(Copy, std.Json)
+priv struct Capabilities { tools: ToolCapability }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolCapability { list_changed: bool }
+
+@derive(std.Json)
+priv struct ServerInfo { name: str, title: str, version: str }
+
+@derive(std.Json)
+priv struct MeetingList { meetings: Vec<MeetingItem> }
+
+/// What a tool gives back. `structured` is the same answer as a JSON object.
+priv struct ToolAnswer { text: str, structured: str }
+
+priv enum ToolProblem { Fault(Fault), Arguments { reason: str }, Unknown { name: str } }
+
+pub bundle Agent = { SpeechWork, Engines, std.sys.Fs, std.sys.Clock }
+
+/// Serves until standard input closes.
+pub fn serve(home: Home) needs { Agent, std.sys.Stdio } fails { Fault } {
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(MOST_LINE_BYTES))
+    loop {
+        let next = input.next_line_bytes() catch { _ => fail .BadRequest }
+        let .Some(line) = next else { return }
+        let reply = answer_line(line, home)
+        if reply is .Some(text) { std.sys.Stdio.write_out("$text\n") catch { _ => fail .NoReader } }
+    }
+}
+
+/// `.None` for a notification and for an empty line.
+pub fn answer_line(line: [u8], home: Home) -> Option<str> needs { Agent } {
+    if !line.any({ b => b != ' ' && b != '\r' && b != '\t' }) { return .None }
+    match move (try jsonrpc.parse_incoming_bytes(line)) {
+        .Err(_) => .Some(refusal(.Null, jsonrpc.RpcError.new(-32700, "Parse error"))),
+        .Ok(.Single { item }) => answer_item(item, home),
+        .Ok(.Batch { items }) => {
+            let replies: Vec<str> = []
+            for item in items { if answer_item(item, home) is .Some(reply) { replies.push(reply) } }
+            if replies.is_empty() { .None } else { .Some("[${std.text.join(replies, ",")}]") }
+        },
+    }
+}
+
+priv fn answer_item(item: jsonrpc.IncomingItem, home: Home) -> Option<str> needs { Agent } {
+    match item {
+        .Notification { .. } => .None,
+        .Invalid { id, error } => .Some(refusal(id, error)),
+        .Request { request } => .Some(match move (try answer_request(request, home)) {
+            .Ok(result) => success(request.id, result),
+            .Err(e) => refusal(request.id, e),
+        }),
+    }
+}
+
+priv fn success(id: jsonrpc.Id, result: str) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(id, result, mut out) catch { e => return refusal(id, jsonrpc.RpcError.new(-32603, "Internal error: ${e.message}")) }
+    out.to_str() ?? ""
+}
+
+priv fn refusal(id: jsonrpc.Id, error: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, error, mut out)
+    out.to_str() ?? ""
+}
+
+/// The result as JSON.
+priv fn answer_request(request: jsonrpc.Request, home: Home) -> str needs { Agent } fails { jsonrpc.RpcError } {
+    let params = std.json.Cursor.new(std.bytes.of_str(request.params ?? "{}"))
+    match request.method {
+        "initialize" => {
+            let asked = params.opt_str("protocolVersion") ?? .None
+            std.json.encode(Welcome {
+                protocol_version: chosen_version(asked), capabilities: Capabilities { tools: ToolCapability { list_changed: false } },
+                server_info: ServerInfo { name: "moustache", title: "Moustache", version: VERSION },
+                instructions: "Offline transcription and search of the user's recordings, meetings and dictation history with Moustache. Paths are local file paths.",
+            })
+        },
+        "ping" => "{}",
+        "tools/list" => TOOLS.replace("\n", ""),
+        "tools/call" => {
+            let .Some(name) = params.opt_str("name") ?? .None else { fail jsonrpc.RpcError.new(-32602, "Invalid params: name is required") }
+            let arguments = arguments_of(params) catch { e => fail jsonrpc.RpcError.new(-32602, "Invalid params: the arguments are not correct at byte ${e.at}") }
+            tool_result(try call_tool(name, arguments, home))
+        },
+        _ => fail jsonrpc.RpcError.new(-32601, "Method not found"),
+    }
+}
+
+priv fn arguments_of(params: std.json.Cursor) -> str fails { std.json.Bad } {
+    if params.opt_field("arguments")? is .Some(a) { std.json.encode(a.decode<std.json.Value>()?) } else { "{}" }
+}
+
+priv fn chosen_version(asked: Option<str>) -> str {
+    if asked is .Some(version) { for known in PROTOCOL_VERSIONS { if known == version { return version.clone() } } }
+    PROTOCOL_VERSIONS[0]
+}
+
+/// A tool that fails gives a result with `isError`, so the agent can read the reason.
+priv fn tool_result(answer: std.Result<ToolAnswer, ToolProblem>) -> str {
+    match answer {
+        .Ok(a) => "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(a.text)}}],\"isError\":false,\"structuredContent\":${a.structured}}",
+        .Err(problem) => {
+            let reason = match problem {
+                .Fault(f) => f.message(),
+                .Arguments { reason } => reason.clone(),
+                .Unknown { name } => "unknown tool: $name",
+            }
+            "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reason)}}],\"isError\":true}"
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct PathArguments { path: Option<str> = .None }
+
+@derive(std.Json)
+priv struct TranscribeArguments {
+    path: Option<str> = .None
+    mode: Mode = .Meeting
+    model: EngineChoice = .Auto
+    language: Option<str> = .None
+    title: Option<str> = .None
+    save: bool = true
+    summarize: bool = false
+    speakers: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct SearchArguments { query: str = "", limit: u64 = 20 }
+
+@derive(std.Json)
+priv struct MeetingArguments { id: Option<i64> = .None, format: str = "md" }
+
+priv fn read_arguments<T: std.Json>(json: str) -> T fails { ToolProblem } {
+    std.json.decode<T>(json) catch { _ => fail .Arguments { reason: "The arguments do not agree with the input schema." } }
+}
+
+priv fn call_tool(name: str, arguments: str, home: Home) -> ToolAnswer needs { Agent } fails { ToolProblem } {
+    match name {
+        "inspect_audio" => {
+            let .Some(path) = read_arguments<PathArguments>(arguments)?.path else { fail .Arguments { reason: "path is required" } }
+            let sound = read_sound(path) catch { e => fail .Fault(e) }
+            let report = inspect(sound)
+            ToolAnswer { text: "${report.health()}\n\n${pretty(report)}", structured: std.json.encode(report) }
+        },
+        "transcribe_file" => transcribe_for_agent(read_arguments<TranscribeArguments>(arguments)?, home)?,
+        "search_transcripts" => {
+            let a = read_arguments<SearchArguments>(arguments)?
+            json_answer(search_all(home, a.query, std.num.clamp(a.limit, 1, 100)) catch { e => fail .Fault(e) })
+        },
+        "list_meetings" => {
+            let a = read_arguments<SearchArguments>(arguments)?
+            json_answer(MeetingList { meetings: list_meetings(home, std.num.clamp(a.limit, 1, 200)) catch { e => fail .Fault(e) } })
+        },
+        "get_meeting" => {
+            let a = read_arguments<MeetingArguments>(arguments)?
+            let .Some(id) = a.id else { fail .Arguments { reason: "id is required" } }
+            let meeting = read_meeting(home, id) catch { e => fail .Fault(e) }
+            ToolAnswer { text: if a.format == "json" { pretty(meeting) } else { meeting.markdown() }, structured: std.json.encode(meeting) }
+        },
+        "get_status" => json_answer(read_status(home)),
+        _ => fail .Unknown { name: name.clone() },
+    }
+}
+
+priv fn json_answer<T: std.Json>(value: T) -> ToolAnswer { ToolAnswer { text: pretty(value), structured: std.json.encode(value) } }
+
+priv fn transcribe_for_agent(a: TranscribeArguments, home: Home) -> ToolAnswer needs { Agent } fails { ToolProblem } {
+    let .Some(path) = a.path else { fail .Arguments { reason: "path is required" } }
+    let request = Request {
+        path: path.clone(), mode: a.mode, engine: a.model, language: language_of(a.language ?? ""), title: a.title.clone(),
+        notes: if a.summarize { .On } else { .Off }, speakers: a.speakers,
+    }
+    let finished = try finish_transcription(home, request, if a.save { .Save } else { .DoNotSave })
+    // The server can wait for days until the next call.
+    Engines.release()
+    match move finished {
+        .Ok(f) => {
+            let text = f.result.markdown()
+            for w in f.result.warnings { text.push("Note: $w\n") }
+            ToolAnswer { text, structured: std.json.encode(f.result) }
+        },
+        .Err(e) => fail .Fault(e),
+    }
+}

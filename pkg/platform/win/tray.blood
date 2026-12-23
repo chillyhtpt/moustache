@@ -1,0 +1,208 @@
+/// The notification area, with a hidden window on its own thread.
+namespace moustache.platform
+
+priv const TRAY_CLASS: str = "MoustacheTray"
+/// The icon sends this message to the window.
+priv const TRAY_MESSAGE: u32 = 0x8010
+/// A second start of Moustache sends this message.
+priv const OPEN_AGAIN: u32 = 0x8011
+/// The new look is in the word of this message.
+priv const NEW_LOOK: u32 = 0x8012
+priv const USER_DATA: i32 = -21
+priv const ICON_ADD: u32 = 0
+priv const ICON_CHANGE: u32 = 1
+priv const ICON_DELETE: u32 = 2
+priv const ICON_VERSION: u32 = 4
+/// Message, icon, tip and standard tip.
+priv const ICON_FIELDS: u32 = 0x87
+/// Return the choice, send no messages, accept both mouse buttons.
+priv const MENU_FLAGS: u32 = 0x182
+priv const MENU_SEPARATOR: u32 = 0x800
+/// `ERROR_INVALID_WINDOW_HANDLE`
+priv const NO_WINDOW: i32 = 1_400
+priv const STANDARD_ICON: u64 = 32_512
+
+/// What the thread of the icon owns.
+priv linear struct TrayThread {
+    look: TrayLook
+    /// The handle of the icon picture.
+    icon: u64
+    /// Windows sends this message when the notification area starts again.
+    area_started: u32
+    events: std.sync.Sink<TrayEvent>
+    ready: std.sync.Sink<i32>
+}
+
+priv bundle TrayNative = { Kernel32, User32, Shell32, Memory }
+
+@target(os: "windows")
+pub shareable extern service TrayEntries {
+    @c_symbol("moustache_platform_tray") fn thread() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("moustache_platform_tray_window") fn window() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+@c_fn("moustache_platform_tray")
+pub fn tray_thread(state: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { TrayNative, TrayEntries } { run_tray(state) }
+    if std.hot.try_box_into_inner<TrayThread>(state) is .Some(owned) { release_tray_thread(move owned) }
+    0
+}
+
+@c_fn("moustache_platform_tray_window")
+pub fn tray_window(window: u64, message: u32, word: u64, long: i64) -> i64 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { TrayNative } {
+        let state = User32.window_data(window, USER_DATA)
+        if state != 0 && tray_message(window, state, message, word, long) is .Swallow { return 0 }
+        User32.default_procedure(window, message, word, long)
+    }
+}
+
+priv fn tray_message(window: u64, state: u64, message: u32, word: u64, long: i64) -> KeyPath needs { TrayNative } {
+    if message == OPEN_AGAIN {
+        send_tray_event(state, .Open)
+        return .Swallow
+    }
+    if message == NEW_LOOK {
+        change_look(window, state, word)
+        return .Swallow
+    }
+    if message == TRAY_MESSAGE {
+        match tray_gesture(long) {
+            .Some(.Click) => send_tray_event(state, .Open),
+            .Some(.Menu) => run_tray_menu(window, state),
+            .None => {},
+        }
+        return .Swallow
+    }
+    let area_started = std.hot.try_with_box<TrayThread, u32>(state) { s => s.area_started } ?? 0
+    if message == area_started && message != 0 { let _ = put_icon(window, state, ICON_ADD) }
+    .Pass
+}
+
+priv fn send_tray_event(state: u64, event: TrayEvent) {
+    let _ = std.hot.try_with_box<TrayThread, ()>(state) { s => let _ = s.events.send(event) }
+}
+
+/// Windows handles messages while the menu is open, so the state is free in that time.
+priv fn run_tray_menu(window: u64, state: u64) needs { TrayNative } {
+    if !(std.os.target() is .Windows) { return }
+    let menu = User32.create_menu()
+    defer { let _ = User32.destroy_menu(menu) }
+    let items = std.hot.try_with_box<TrayThread, Vec<TrayItem>>(state) { s => s.look.menu.clone() } ?? []
+    for item in items { add_menu_item(menu, item) }
+    let at = ScreenPoint {}
+    let _ = User32.cursor(mut at)
+    // Without the focus, the menu does not close when the user clicks somewhere else.
+    let _ = User32.set_foreground(window)
+    let chosen = User32.run_menu(menu, MENU_FLAGS, at.x, at.y, 0, window, 0)
+    let _ = User32.post_message(window, 0, 0, 0)
+    if chosen > 0 { send_tray_event(state, .Chosen { id: chosen.to_u32() }) }
+}
+
+priv fn add_menu_item(menu: u64, item: TrayItem) needs { User32 } {
+    if !(std.os.target() is .Windows) { return }
+    let _ = match item {
+        .Choice { id, text } => User32.add_to_menu(menu, 0, id.to_u64(), wide(text)),
+        .Separator => User32.add_to_menu(menu, MENU_SEPARATOR, 0, wide("")),
+    }
+}
+
+/// Adds or changes the icon. The answer is 0 when Windows refuses.
+priv fn put_icon(window: u64, state: u64, action: u32) -> i32 needs { TrayNative } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let .Some(look) = std.hot.try_with_box<TrayThread, TrayLook>(state) { s => s.look.clone() } else { return 0 }
+    let icon = icon_of(look.icon)
+    let record = TrayRecord { window, flags: ICON_FIELDS, message: TRAY_MESSAGE, icon, tip: tip_units(look.tip) }
+    let done = Shell32.tray(action, record)
+    if action == ICON_ADD { let _ = Shell32.tray(ICON_VERSION, record) }
+    let old = std.hot.try_with_box_mut<TrayThread, u64>(state) { mut s => std.mem.replace(mut s.icon, icon) } ?? 0
+    if old != 0 { let _ = User32.destroy_icon(old) }
+    done
+}
+
+priv fn icon_of(png: [u8]) -> u64 needs { User32 } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let icon: u64 = if png.is_empty() { 0 } else { User32.icon_from(png, png.len().to_u32(), 1, 0x3_0000, 0, 0, 0) }
+    if icon == 0 { User32.system_icon(0, STANDARD_ICON) } else { icon }
+}
+
+/// Runs until `QUIT`.
+priv fn run_tray(state: u64) needs { TrayNative, TrayEntries } {
+    if !(std.os.target() is .Windows) { return }
+    let area_started = User32.register_message(wide("TaskbarCreated"))
+    let window = open_window(TRAY_CLASS, TrayEntries.window().raw())
+    let _ = User32.set_window_data(window, USER_DATA, state)
+    let _ = std.hot.try_with_box_mut<TrayThread, ()>(state) { mut s => s.area_started = area_started }
+    let shown = window != 0 && put_icon(window, state, ICON_ADD) != 0
+    let answer = if shown { 0 } else { std.num.max(Kernel32.last_error().cast_signed(), 1) }
+    let _ = std.hot.try_with_box<TrayThread, ()>(state) { s => let _ = s.ready.send(answer) }
+    let message = Message {}
+    while shown && User32.get_message(mut message, 0, 0, 0) > 0 {
+        let _ = User32.dispatch(message)
+    }
+    let _ = Shell32.tray(ICON_DELETE, TrayRecord { window, flags: 0, message: 0, icon: 0, tip: [0; 128] })
+    let _ = User32.destroy_window(window)
+}
+
+priv fn change_look(window: u64, state: u64, look: u64) needs { TrayNative } {
+    let .Some(new) = std.hot.try_box_into_inner<TrayLook>(look) else { return }
+    let _ = std.hot.try_with_box_mut<TrayThread, ()>(state) { mut s => s.look = new.clone() }
+    let _ = put_icon(window, state, ICON_CHANGE)
+}
+
+priv fn release_tray_thread(move owned: TrayThread) {
+    let TrayThread { look: _, icon: _, area_started: _, events, ready } = move owned
+    std.sync.Sink.release(move events)
+    std.sync.Sink.release(move ready)
+}
+
+pub layer NotificationArea.Live(): NotificationArea needs { Native } {
+    let events: std.sync.Channel<TrayEvent> = new_tray_events()
+    defer release_tray_events(move events)
+    let running: std.sync.Mutex<ThreadSlot> = std.sync.Mutex.new(ThreadSlot {})
+    defer stop_running(running)
+
+    fn show(look: TrayLook) fails { SystemError } {
+        running.with_try { mut r =>
+            if r.thread is .Some(_) { send_look(look)? } else { r.thread = .Some(start_tray(look, events.sink())?) }
+        }
+    }
+    fn next(wait: std.time.Duration) -> Option<TrayEvent> {
+        match move events.recv_timeout(std.num.max(wait.ns, 0).to_u64()) { .Ok(event) => .Some(event), .Err(_) => .None }
+    }
+    fn hide() { stop_running(running) }
+}
+
+priv fn new_tray_events() -> std.sync.Channel<TrayEvent> { std.sync.Channel.unbounded<TrayEvent>() }
+priv fn release_tray_events(move events: std.sync.Channel<TrayEvent>) { std.sync.Channel.release(move events) }
+
+/// The message goes to the window and not to its thread, because an open menu drops messages for the thread.
+priv fn send_look(look: TrayLook) needs { Native } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let window = User32.find_window(wide(TRAY_CLASS), 0)
+    if window == 0 || window_process(window) != Kernel32.current_process() { fail .Windows { code: NO_WINDOW } }
+    let .Ok(box) = std.hot.try_box_new_shared<TrayLook>(look.clone()) else { fail .Windows { code: NO_MEMORY } }
+    if User32.post_message(window, NEW_LOOK, box, 0) != 0 { return }
+    let error = last_failure()
+    let _ = std.hot.try_box_into_inner<TrayLook>(box)
+    fail error
+}
+
+priv fn start_tray(look: TrayLook, move events: std.sync.Sink<TrayEvent>) -> MessageThread needs { Native } fails { SystemError } {
+    let ready: std.sync.Channel<i32> = std.sync.Channel.unbounded<i32>()
+    defer std.sync.Channel.release(move ready)
+    let state = match move std.hot.try_box_new_shared<TrayThread>(TrayThread { look: look.clone(), icon: 0, area_started: 0, events: move events, ready: ready.sink() }) {
+        .Ok(handle) => handle,
+        .Err(back) => {
+            release_tray_thread(move back)
+            fail .Windows { code: NO_MEMORY }
+        },
+    }
+    if !(std.os.target() is .Windows) {
+        if std.hot.try_box_into_inner<TrayThread>(state) is .Some(owned) { release_tray_thread(move owned) }
+        fail .Unsupported
+    }
+    start_thread(TrayEntries.thread(), state, ready)?
+}

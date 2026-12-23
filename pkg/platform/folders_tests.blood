@@ -1,0 +1,17 @@
+namespace moustache.platform
+
+test "the data is in the folder of version 2" {
+    let folders = Folders.under("C:\\Users\\anna\\AppData\\Local\\")
+    assert folders.root == "C:\\Users\\anna\\AppData\\Local\\com.moustache.desktop"
+    assert folders.models == "C:\\Users\\anna\\AppData\\Local\\com.moustache.desktop\\models"
+}
+
+test "a long path gets the prefix that removes the limit" {
+    assert long_path("C:/data/a.bin") == "\\\\?\\C:\\data\\a.bin"
+    assert long_path("\\\\server\\share\\a.bin") == "\\\\?\\UNC\\server\\share\\a.bin"
+}
+
+test "a path that has the prefix, or no drive, stays the same" {
+    assert long_path("\\\\?\\C:\\a.bin") == "\\\\?\\C:\\a.bin"
+    assert long_path("models\\a.bin") == "models\\a.bin"
+}

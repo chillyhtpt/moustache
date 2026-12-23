@@ -1,0 +1,29 @@
+/// Warns when a meeting records no sound, so an empty recording is found during the meeting and not after it.
+namespace moustache.flow
+
+/// A working microphone in a quiet room is above this level (-80 dBFS). A dead or blocked source is not.
+priv const LEAST_SOUND_RMS: f32 = 0.0001
+/// The bar shows the warning after this time without sound.
+pub const NO_SOUND_LIMIT: std.time.Duration = std.time.seconds(20)
+
+@derive(Copy, Eq, Show)
+pub enum MicrophoneUse { On, Muted }
+
+@derive(Copy)
+pub struct SoundWatch { priv last_sound: std.time.Instant }
+
+pub fn SoundWatch.new(started: std.time.Instant) -> SoundWatch { SoundWatch { last_sound: started } }
+
+/// Takes the level of each source for one interval and returns whether the warning shows. Pass 0 for a
+/// source that sends nothing. A mute by the user is not a fault, so the count then starts again.
+pub fn SoundWatch.observe(
+    mut w: SoundWatch,
+    now: std.time.Instant,
+    microphone_rms: f32,
+    computer_rms: f32,
+    use_of_microphone: MicrophoneUse,
+) -> bool {
+    let has_sound = microphone_rms > LEAST_SOUND_RMS || computer_rms > LEAST_SOUND_RMS
+    if has_sound || use_of_microphone is .Muted { w.last_sound = now }
+    has_passed(w.last_sound, now, NO_SOUND_LIMIT)
+}

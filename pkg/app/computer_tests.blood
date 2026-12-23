@@ -1,0 +1,174 @@
+/// A computer in memory: one microphone, one window, the engines, and a user who controls them.
+namespace moustache.app
+
+/// What the polish does with the text.
+@derive(Copy, Eq, Show)
+enum PolishScript { AddsPeriod, Fails }
+
+struct ComputerState {
+    recording: bool = false
+    microphone_error: Option<moustache.AudioError> = .None
+    /// Sound that the program did not read yet.
+    voice: Vec<f32> = []
+    others: Vec<f32> = []
+    window: moustache.Target = moustache.Target { window: 7, executable: "notes.exe", title: "Notes" }
+    paste_error: Option<moustache.DesktopError> = .None
+    pasted: Vec<str> = []
+    clipboard: str = ""
+    enters: u64 = 0
+    /// What the recognizer hears, in this order.
+    texts: Vec<str> = []
+    /// How many parts the recognizer heard, and with which engine.
+    heard: Vec<moustache.Engine> = []
+    broken: Vec<moustache.Engine> = []
+    polish: PolishScript = .AddsPeriod
+    call: Option<str> = .None
+    signs: moustache.platform.CallSigns = moustache.platform.CallSigns {}
+}
+
+/// The hands and the voice of the user in a test.
+shareable service Computer {
+    fn speak(samples: [f32])
+    fn others_speak(samples: [f32])
+    fn will_hear(texts: [str])
+    fn change(state: ComputerChange)
+    fn pasted() -> Vec<str>
+    fn clipboard() -> str
+    fn enters() -> u64
+    fn heard() -> Vec<moustache.Engine>
+    fn is_recording() -> bool
+    fn microphone_problem() -> Option<moustache.AudioError>
+    /// The sound of both sides of a meeting, with the same length.
+    fn take_meeting() -> (Vec<f32>, Vec<f32>)
+}
+
+enum ComputerChange {
+    Microphone(Option<moustache.AudioError>)
+    Paste(Option<moustache.DesktopError>)
+    Break(moustache.Engine)
+    /// All engines work again.
+    Repair
+    Polish(PolishScript)
+    Call(Option<str>)
+    Signs(moustache.platform.CallSigns)
+}
+
+layer Computer.InMemory: Computer, moustache.Microphone, moustache.Desktop, moustache.platform.SoundDevices,
+    moustache.platform.CallProbe, moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, Engines {
+    let c: std.sync.Mutex<ComputerState> = std.sync.Mutex.new(ComputerState {})
+
+    fn speak(samples: [f32]) { c.with { mut s => s.voice.append_move(samples.to_vec()) } }
+    fn others_speak(samples: [f32]) { c.with { mut s => s.others.append_move(samples.to_vec()) } }
+    fn will_hear(texts: [str]) { c.with { mut s => for text in texts { s.texts.push(text.clone()) } } }
+    fn change(state: ComputerChange) {
+        c.with { mut s =>
+            match state {
+                .Microphone(error) => s.microphone_error = error,
+                .Paste(error) => s.paste_error = error,
+                .Break(engine) => s.broken.push(engine),
+                .Repair => s.broken.clear(),
+                .Polish(script) => s.polish = script,
+                .Call(call) => s.call = call.clone(),
+                .Signs(signs) => s.signs = signs,
+            }
+        }
+    }
+    fn pasted() -> Vec<str> { c.with { s => s.pasted.clone() } }
+    fn clipboard() -> str { clipboard_of(c) }
+    fn enters() -> u64 { c.with { s => s.enters } }
+    fn heard() -> Vec<moustache.Engine> { c.with { s => s.heard.clone() } }
+    fn is_recording() -> bool { c.with { s => s.recording } }
+    fn microphone_problem() -> Option<moustache.AudioError> { c.with { s => s.microphone_error } }
+    fn take_meeting() -> (Vec<f32>, Vec<f32>) {
+        c.with { mut s =>
+            let length = std.num.max(s.voice.len(), s.others.len())
+            while s.voice.len() < length { s.voice.push(0.0) }
+            while s.others.len() < length { s.others.push(0.0) }
+            (std.mem.take(mut s.voice), std.mem.take(mut s.others))
+        }
+    }
+
+    fn start() fails { moustache.AudioError } {
+        c.with_try { mut s =>
+            s.voice.clear()
+            if s.microphone_error is .Some(error) { fail error }
+            s.recording = true
+        }
+    }
+    fn drain(mut out: Vec<f32>) fails { moustache.AudioError } {
+        c.with_try { mut s =>
+            out.append_move(std.mem.take(mut s.voice))
+            if s.microphone_error is .Some(error) { fail error }
+        }
+    }
+    fn stop() fails { moustache.AudioError } { c.with { mut s => s.recording = false } }
+
+    fn target() -> moustache.Target fails { moustache.DesktopError } { c.with { s => s.window.clone() } }
+    fn paste(_target: moustache.Target, text: str) fails { moustache.DesktopError } {
+        c.with_try { mut s =>
+            // As in Windows, the words are on the clipboard when the paste is not possible.
+            s.clipboard = text.clone()
+            if s.paste_error is .Some(error) { fail error }
+            s.pasted.push(text.clone())
+        }
+    }
+    fn press_enter(_target: moustache.Target) fails { moustache.DesktopError } { c.with { mut s => s.enters += 1 } }
+    fn copy(text: str) fails { moustache.DesktopError } { c.with { mut s => s.clipboard = text.clone() } }
+
+    fn microphones() -> Vec<moustache.platform.SoundDevice> fails { moustache.platform.SystemError } { [moustache.platform.SoundDevice { id: "1", name: "Headset" }] }
+    fn choose(_id: Option<str>) {}
+    fn chosen() -> Option<str> { .None }
+    fn microphone_switch() -> moustache.platform.MicrophoneSwitch fails { moustache.platform.SystemError } { .On }
+    fn set_microphone_switch(_to: moustache.platform.MicrophoneSwitch) fails { moustache.platform.SystemError } {}
+
+    fn active_call() -> Option<str> fails { moustache.platform.SystemError } { c.with { s => s.call.clone() } }
+    fn signs(_app: str) -> moustache.platform.CallSigns fails { moustache.platform.SystemError } { c.with { s => s.signs } }
+
+    fn transcribe(engine: moustache.Engine, _samples: [f32], language: Option<str>, _hints: [str]) -> moustache.Heard fails { moustache.SpeechError } {
+        c.with_try { mut s =>
+            if s.broken.contains(engine) { fail .ModelMissing }
+            s.heard.push(engine)
+            moustache.Heard { text: s.texts.try_remove(0) ?? "", language: language.clone() }
+        }
+    }
+    fn rewrite(instructions: str, text: str, _most_tokens: u64) -> str fails { moustache.SpeechError } {
+        let script = c.with { s => s.polish }
+        if script is .Fails { fail .Engine { detail: "no memory" } }
+        if instructions.contains("dictation cleaner") { "$text." } else { point_from_last_line(text) }
+    }
+
+    fn turns(samples: [f32], _count: moustache.speech.SpeakerCount) -> Vec<moustache.speech.SpeakerTurn> fails { moustache.SpeechError } {
+        [moustache.speech.SpeakerTurn { start_ms: 0, end_ms: ms_of(samples.len()), voice: 0 }]
+    }
+    fn voiceprint(samples: [f32]) -> Option<Vec<f32>> fails { moustache.SpeechError } { if samples.is_empty() { .None } else { .Some([1.0, 0.0]) } }
+    fn unload_if_idle() -> moustache.speech.EngineState { .Unloaded }
+    fn unload() {}
+    fn warm(_engine: moustache.Engine) fails { moustache.SpeechError } {}
+    fn rest() {}
+}
+
+fn clipboard_of(c: std.sync.Mutex<ComputerState>) -> str { c.with { s => s.clipboard.clone() } }
+
+layer MeetingSound.OfComputer: moustache.platform.MeetingSound needs { Computer } {
+    fn start(_place: moustache.platform.MeetingPlace, _echo: moustache.platform.EchoRemoval) fails { moustache.AudioError } {
+        if Computer.microphone_problem() is .Some(error) { fail error }
+    }
+    fn drain(mut microphone: Vec<f32>, mut speakers: Vec<f32>) {
+        let (own, others) = Computer.take_meeting()
+        microphone.append_move(own)
+        speakers.append_move(others)
+    }
+    fn stop() {}
+}
+
+/// Repeats the last line of a transcript as one note with its source.
+fn point_from_last_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() { if line.starts_with("[") { last = line.clone() } }
+    let end = std.text.find_sub_in(last, 0, last.len(), "]") ?? 0
+    "## Decisions\n- ${last[end + 1..]} ${last[..end + 1]}"
+}
+
+/// A voice of this length. It has no pause.
+fn voice(ms: u64) -> Vec<f32> { [(if i % 40 < 20 { 0.3 } else { -0.3 }) for i in 0..ms * moustache.SAMPLE_RATE / 1_000] }
+fn quiet(ms: u64) -> Vec<f32> { Vec.filled<f32>(ms * moustache.SAMPLE_RATE / 1_000, 0.0) }

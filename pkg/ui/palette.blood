@@ -1,0 +1,64 @@
+/// The colors of Moustache: paper and ink with one walnut accent, and a cool ink for AI text.
+namespace moustache.ui
+
+/// sRGB colors as `0xRRGGBB`.
+@derive(Copy, Eq)
+pub struct Palette {
+    /// The window behind everything.
+    pub ground: u32
+    /// Rows, cards and the bar.
+    pub surface: u32
+    /// Fields and the tracks of controls.
+    pub sunken: u32
+    pub hover: u32
+    /// Lines that only divide.
+    pub line: u32
+    /// Outlines that show where a control is.
+    pub edge: u32
+    pub text: u32
+    pub muted: u32
+    pub accent: u32
+    pub on_accent: u32
+    /// Text from the AI step. Never used for text from the user.
+    pub assistant: u32
+    /// The microphone is on.
+    pub live: u32
+    pub good: u32
+    pub warn: u32
+}
+
+pub const LIGHT: Palette = Palette {
+    ground: 0xf6f3ee, surface: 0xfffdfa, sunken: 0xece7df, hover: 0xf0ebe3, line: 0xddd6ca, edge: 0x857b6d
+    text: 0x25211c, muted: 0x5c554b, accent: 0x7d4420, on_accent: 0xffffff, assistant: 0x24566e, live: 0xa92a20
+    good: 0x2a6340, warn: 0x714b00
+}
+
+pub const DARK: Palette = Palette {
+    ground: 0x191714, surface: 0x23201c, sunken: 0x13110f, hover: 0x2d2924, line: 0x3a352f, edge: 0x8b8275
+    text: 0xf0ece5, muted: 0xb5ada1, accent: 0xe3a77d, on_accent: 0x26140a, assistant: 0x93c5da, live: 0xff9084
+    good: 0x8ad1a4, warn: 0xe9bd70
+}
+
+pub fn Palette.of(theme: ui.tokens.Theme) -> Palette { match theme { .Dark => DARK, .Light => LIGHT } }
+
+/// Two colors that touch, and the least WCAG 2.1 ratio between them.
+pub struct Touch { pub name: str, pub front: u32, pub back: u32, pub least: f32 }
+
+/// Normal text needs 4.5. An outline or a mark that carries meaning needs 3.
+pub fn Palette.touches(p: Palette) -> Vec<Touch> {
+    let out: Vec<Touch> = []
+    let inks = [
+        ("text", p.text), ("muted", p.muted), ("accent", p.accent), ("assistant", p.assistant), ("live", p.live),
+        ("good", p.good), ("warn", p.warn),
+    ]
+    for ink in inks {
+        for back in [p.ground, p.surface, p.sunken, p.hover] {
+            out.push(Touch { name: ink.0.clone(), front: ink.1, back, least: 4.5 })
+        }
+    }
+    out.push(Touch { name: "text on the accent", front: p.on_accent, back: p.accent, least: 4.5 })
+    for back in [p.ground, p.surface, p.sunken, p.hover] { out.push(Touch { name: "edge", front: p.edge, back, least: 3.0 }) }
+    out
+}
+
+pub fn paint(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }

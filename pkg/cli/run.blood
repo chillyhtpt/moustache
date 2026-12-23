@@ -1,0 +1,89 @@
+/// Runs a command that the parser accepted.
+namespace moustache.cli
+
+pub bundle Tools = { Agent, moustache.Fetch, moustache.Sha256, std.sys.Process, std.sys.Stdio }
+
+/// The exit status. A reason goes to standard error.
+pub fn run(line: CommandLine, home: Home) -> u8 needs { Tools } {
+    match move (try run_command(line.command, home)) {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            e.exit_status()
+        },
+    }
+}
+
+priv fn run_command(chosen: Command, home: Home) needs { Tools } fails { Fault } {
+    match chosen {
+        .Inspect { file, json } => {
+            let report = inspect(read_sound(file)?)
+            print(if json { pretty(report) } else { report.text() })?
+        },
+        .Transcribe { options } => run_transcribe(options, home)?,
+        .Meetings { command } => run_meetings(command, home)?,
+        .Status { json } => {
+            let status = read_status(home)
+            print(if json { pretty(status) } else { status.text() })?
+        },
+        .Models { command: .List { json } } => {
+            let models = model_states()
+            print(if json { pretty(models) } else { models_text(models) })?
+        },
+        .Models { command: .Install { model } } => install_models(model, home.models())?,
+        .Bench { options } => run_bench(options, home)?,
+        .Mcp => serve(home)?,
+    }
+}
+
+priv fn run_transcribe(o: TranscribeOptions, home: Home) needs { Tools } fails { Fault } {
+    let request = Request {
+        path: o.file.clone(), mode: o.mode, engine: o.model, language: language_of(o.lang), title: o.title.clone(),
+        notes: if o.wants_notes() { .On } else { .Off }, speakers: o.speakers,
+    }
+    let finished = finish_transcription(home, request, if o.save { .Save } else { .DoNotSave })?
+    for w in finished.result.warnings { std.sys.Stdio.eprintln("warning: $w") }
+    write_result(finished.result.show_as(o.format), o.out)?
+    if finished.unsaved is .Some(e) { fail .NotSaved(e) }
+}
+
+priv fn run_meetings(command: MeetingsCommand, home: Home) needs { Tools } fails { Fault } {
+    match command {
+        .List { limit, json } => {
+            let items = list_meetings(home, limit)?
+            print(if json { pretty(items) } else { meetings_table(items) })?
+        },
+        .Search { limit, json, query } => {
+            let items = search_meetings(home, query, limit)?
+            print(if json { pretty(items) } else { meetings_table(items) })?
+        },
+        .Show { id, format } => {
+            let meeting = read_meeting(home, id)?
+            print(match format { .Json => pretty(meeting), .Md => meeting.markdown() })?
+        },
+    }
+}
+
+priv fn run_bench(o: BenchOptions, home: Home) needs { Tools } fails { Fault } {
+    let .Some(engine) = o.engine else {
+        let rows = compare(o, home)?
+        print(summary_markdown(o, rows))?
+        return
+    }
+    let result = measure_engine(o, match engine { .Gemma => .Gemma, .Parakeet => .Parakeet })?
+    write_result(pretty(result), o.out)?
+}
+
+priv fn write_result(text: str, out: Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    if out is .Some(path) { write_file(path, text)? } else { print(text)? }
+}
+
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.write_text(path, text) catch { _ => fail .CannotWrite { path: path.clone() } }
+}
+
+/// The text with one line end.
+priv fn print(text: str) needs { std.sys.Stdio } fails { Fault } {
+    let end = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    std.sys.Stdio.write_out("$text$end") catch { _ => fail .NoReader }
+}

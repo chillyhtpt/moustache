@@ -1,0 +1,196 @@
+/// The window with the focus, the clipboard and Ctrl+V.
+namespace moustache.platform
+
+priv const UNICODE_TEXT: u32 = 13
+/// `PROCESS_QUERY_LIMITED_INFORMATION`
+priv const READ_PROCESS: u32 = 0x1000
+/// `TOKEN_QUERY`
+priv const READ_TOKEN: u32 = 8
+/// `TokenElevation`
+priv const TOKEN_ELEVATION: i32 = 20
+priv const VK_CONTROL: u32 = 0x11
+priv const VK_V: u32 = 0x56
+priv const VK_RETURN: u32 = 0x0D
+
+priv bundle DesktopNative = { Kernel32, User32, Advapi32, Memory }
+
+priv fn window_title(window: u64) -> str needs { User32 } {
+    if !(std.os.target() is .Windows) { return "" }
+    let units = Vec.filled<u16>(512, 0)
+    let count = User32.window_text(window, mut units, 512)
+    if count <= 0 { return "" }
+    text_of(units)
+}
+
+/// 0 when the window is gone.
+priv fn window_process(window: u64) -> u32 needs { User32 } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let process: u32 = 0
+    let _ = User32.window_thread(window, mut process)
+    process
+}
+
+/// The file name of a program. Empty when Windows does not tell it.
+priv fn process_name(process: u32) -> str needs { Kernel32 } {
+    if !(std.os.target() is .Windows) || process == 0 { return "" }
+    let handle = Kernel32.open_process(READ_PROCESS, 0, process)
+    if handle == 0 { return "" }
+    defer { let _ = Kernel32.close_handle(handle) }
+    let units = Vec.filled<u16>(1_024, 0)
+    let count: u32 = 1_024
+    if Kernel32.process_path(handle, 0, mut units, mut count) == 0 { return "" }
+    file_name(text_of(units))
+}
+
+priv fn window_with_focus() -> moustache.Target needs { DesktopNative } fails { moustache.DesktopError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let window = User32.foreground()
+    let process = if window == 0 { 0 } else { window_process(window) }
+    if process == 0 || process == Kernel32.current_process() { fail .NoTarget }
+    let executable = process_name(process)
+    let title = window_title(window)
+    let domain = browser_domain(executable, title)
+    moustache.Target { window, executable, title, domain }
+}
+
+/// A process that does not open for us belongs to an administrator or to the system.
+priv fn window_privilege(window: u64) -> Privilege needs { DesktopNative } {
+    if !(std.os.target() is .Windows) { return .Normal }
+    let process = window_process(window)
+    if process == 0 { return .Normal }
+    let handle = Kernel32.open_process(READ_PROCESS, 0, process)
+    if handle == 0 { return .Elevated }
+    defer { let _ = Kernel32.close_handle(handle) }
+    let token: u64 = 0
+    if Advapi32.open_token(handle, READ_TOKEN, mut token) == 0 { return privilege_from(.None) }
+    defer { let _ = Kernel32.close_handle(token) }
+    let elevated: u32 = 0
+    let used: u32 = 0
+    let answered = Advapi32.token_number(token, TOKEN_ELEVATION, mut elevated, 4, mut used) != 0
+    privilege_from(if answered { .Some(elevated) } else { .None })
+}
+
+/// Gives the focus back to `window`. Windows can refuse, so the second try joins the input of that window.
+priv fn restore_focus(window: u64) -> FocusResult needs { DesktopNative, std.sys.Clock } {
+    if !(std.os.target() is .Windows) || window == 0 { return .Lost }
+    if User32.is_window(window) == 0 || User32.is_visible(window) == 0 || User32.is_minimized(window) != 0 { return .Lost }
+    if User32.foreground() == window { return .OnTarget }
+    let _ = User32.set_foreground(window)
+    if wait_for_focus(window, 5) is .OnTarget { return .OnTarget }
+    let process: u32 = 0
+    let theirs = User32.window_thread(window, mut process)
+    let ours = Kernel32.current_thread()
+    let joined = User32.attach_input(ours, theirs, 1)
+    let _ = User32.set_foreground(window)
+    let _ = User32.to_top(window)
+    if joined != 0 { let _ = User32.attach_input(ours, theirs, 0) }
+    wait_for_focus(window, 10)
+}
+
+/// Looks `tries` times, with 10 ms between them.
+priv fn wait_for_focus(window: u64, tries: u64) -> FocusResult needs { User32, std.sys.Clock } {
+    if !(std.os.target() is .Windows) { return .Lost }
+    for _ in 0..tries {
+        if User32.foreground() == window { return .OnTarget }
+        std.time.sleep(std.time.millis(10))
+    }
+    if User32.foreground() == window { .OnTarget } else { .Lost }
+}
+
+/// Another program can hold the clipboard for a short time. Close it after use.
+priv fn open_clipboard() needs { User32, std.sys.Clock } fails { moustache.DesktopError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    for _ in 0..CLIPBOARD_TRIES {
+        if User32.open_clipboard(0) != 0 { return }
+        std.time.sleep(CLIPBOARD_RETRY)
+    }
+    fail .ClipboardBusy
+}
+
+/// The units on the clipboard, with the zero at the end. `None` when it has no text.
+priv fn read_clipboard() -> Option<Vec<u16>> needs { DesktopNative, std.sys.Clock } fails { moustache.DesktopError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    open_clipboard()?
+    defer { let _ = User32.close_clipboard() }
+    let memory = User32.clipboard_data(UNICODE_TEXT)
+    if memory == 0 { return .None }
+    let text = Kernel32.lock(memory)
+    if text == 0 { return .None }
+    defer { let _ = Kernel32.unlock(memory) }
+    let count = Kernel32.text_length(text).to_u64()
+    let units = Vec.filled<u16>(count + 1, 0)
+    let _ = Memory.read_units(mut units, text, count * 2)
+    .Some(units)
+}
+
+/// Puts text with a zero at the end on the clipboard. The answer is the clipboard number of Windows.
+priv fn write_clipboard(units: [u16]) -> u32 needs { DesktopNative, std.sys.Clock } fails { moustache.DesktopError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let memory = wide_memory(units)
+    if memory == 0 { fail .Failed { code: NO_MEMORY } }
+    put_on_clipboard(memory) catch { e => {
+        let _ = Kernel32.free(memory)
+        fail e
+    } }
+    User32.clipboard_sequence()
+}
+
+/// Windows owns the memory when this succeeds.
+priv fn put_on_clipboard(memory: u64) needs { DesktopNative, std.sys.Clock } fails { moustache.DesktopError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    open_clipboard()?
+    defer { let _ = User32.close_clipboard() }
+    if User32.empty_clipboard() == 0 { fail last_failure().desktop() }
+    if User32.set_clipboard_data(UNICODE_TEXT, memory) == 0 { fail last_failure().desktop() }
+}
+
+/// Presses Ctrl+V. The text stays on the clipboard when this fails, so the user can paste it.
+priv fn press_paste() needs { DesktopNative } fails { moustache.DesktopError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let sent = send_keys([key_down(VK_CONTROL), key_down(VK_V), key_up(VK_V), key_up(VK_CONTROL)])
+    if sent == 4 { return }
+    let failure = last_failure().desktop()
+    // Windows took a part of the keys. Ctrl must not stay down.
+    if sent > 0 { let _ = send_keys([key_up(VK_V), key_up(VK_CONTROL)]) }
+    fail failure
+}
+
+layer PasteBoard.Windows: PasteBoard needs { DesktopNative, std.sys.Clock } {
+    fn read() -> Option<Vec<u16>> fails { moustache.DesktopError } { read_clipboard()? }
+    fn write(units: [u16]) -> u32 fails { moustache.DesktopError } { write_clipboard(units)? }
+    fn number() -> u32 { if std.os.target() is .Windows { User32.clipboard_sequence() } else { 0 } }
+    fn press() fails { moustache.DesktopError } { press_paste()? }
+}
+
+/// `paste` takes about a third of a second, because the other program needs time to read the clipboard. Call it
+/// on a task that may wait. Two calls run one after the other.
+pub layer moustache.Desktop.Live(): moustache.Desktop needs { Native, std.sys.Clock } {
+    let turn: std.sync.Mutex<PasteTurn> = std.sync.Mutex.new(PasteTurn {})
+
+    fn target() -> moustache.Target fails { moustache.DesktopError } { window_with_focus()? }
+    fn paste(target: moustache.Target, text: str) fails { moustache.DesktopError } {
+        turn.with_try { _ => paste_in(target.window, text)? }
+    }
+    fn press_enter(target: moustache.Target) fails { moustache.DesktopError } { enter_in(target.window)? }
+    fn copy(text: str) fails { moustache.DesktopError } { turn.with_try { _ => let _ = write_clipboard(wide(text))? } }
+}
+
+/// The user can change the window after the paste. Enter in another window could send something.
+priv fn enter_in(window: u64) needs { DesktopNative } fails { moustache.DesktopError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    if User32.foreground() != window { fail .NoTarget }
+    if tap(VK_RETURN) != 2 { fail last_failure().desktop() }
+}
+
+@derive(Copy)
+priv struct PasteTurn {}
+
+priv fn paste_in(window: u64, text: str) needs { DesktopNative, std.sys.Clock } fails { moustache.DesktopError } {
+    match paste_way(restore_focus(window), window_privilege(window)) {
+        .Paste => provide { PasteBoard.Windows } { paste_and_restore(wide(text))? },
+        .CopyOnly(reason) => {
+            let _ = write_clipboard(wide(text))?
+            fail reason
+        },
+    }
+}

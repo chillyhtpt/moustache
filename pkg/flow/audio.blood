@@ -1,0 +1,106 @@
+/// Sound levels, speech detection from energy, and the gain for quiet speech. All audio is mono at
+/// `moustache.SAMPLE_RATE`.
+namespace moustache.flow
+
+/// Samples in one frame: 32 ms.
+pub const FRAME: u64 = 512
+/// Speech is louder than this. Used when no speech detection model is available.
+priv const SPEECH_RMS: f32 = 0.012
+
+@derive(Copy, Eq, Show)
+pub enum Voice { Speech, Quiet }
+
+pub fn rms(samples: [f32]) -> f32 {
+    if samples.is_empty() { return 0.0 }
+    (sum_of_squares(samples) / samples.len().to_f64()).sqrt().to_f32()
+}
+
+pub fn peak(samples: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for s in samples { top = top.max(s.abs()) }
+    top
+}
+
+/// The energy decision for one frame.
+pub fn voice_of(frame: [f32]) -> Voice { if rms(frame) > SPEECH_RMS { .Speech } else { .Quiet } }
+
+pub fn dbfs(level: f32) -> f32 { if level <= 0.000001 { -120.0 } else { level.log10() * 20.0 } }
+
+priv fn from_db(db: f32) -> f32 { std.f32.pow(10.0, db / 20.0) }
+
+priv fn sum_of_squares(samples: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for s in samples {
+        let wide = s.to_f64()
+        sum += wide * wide
+    }
+    sum
+}
+
+priv const TARGET_RMS_DB: f32 = -18.0
+priv const KNEE_DB: f32 = -3.0
+priv const CEILING_DB: f32 = -1.5
+priv const MOST_GAIN_DB: f32 = 14.0
+/// A frame below this level is a pause or noise.
+priv const NOISE_RMS: f32 = 0.003
+priv const NOISE_PEAK: f32 = 0.005
+
+/// Makes quiet speech louder, in place, and returns the gain in dB. The gain stops at 14 dB. A soft limiter
+/// keeps each peak below -1.5 dBFS. Silence, noise and speech that is loud enough do not change.
+pub fn normalize_gain(mut samples: [f32]) -> f32 {
+    let top = peak(samples)
+    if top < NOISE_PEAK { return 0.0 }
+    let .Some(speech) = speech_rms(samples) else { return 0.0 }
+    let ceiling = from_db(CEILING_DB)
+    let gain = wanted_gain(speech, loud_level(samples), ceiling)
+    if gain <= 1.02 && top <= ceiling { return 0.0 }
+    let knee = from_db(KNEE_DB)
+    let headroom = ceiling - knee
+    for sample in mut samples {
+        let louder = sample * gain
+        let size = louder.abs()
+        sample = if size <= knee {
+            louder
+        } else {
+            (knee + ((size - knee) / headroom).tanh() * headroom).min(ceiling).copysign(louder)
+        }
+    }
+    gain.log10() * 20.0
+}
+
+/// The level of the frames that are above the noise, so a pause does not cause too much gain.
+priv fn speech_rms(samples: [f32]) -> Option<f32> {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + FRAME, samples.len())
+        let frame = samples[at..end]
+        if rms(frame) >= NOISE_RMS {
+            sum += sum_of_squares(frame)
+            count += frame.len()
+        }
+        at = end
+    }
+    if count == 0 { .None } else { .Some((sum / count.to_f64()).sqrt().to_f32()) }
+}
+
+priv fn wanted_gain(speech: f32, loud: f32, ceiling: f32) -> f32 {
+    let target = from_db(TARGET_RMS_DB)
+    if speech >= target { return 1.0 }
+    let gain = (target / speech).min(from_db(MOST_GAIN_DB))
+    if loud > from_db(KNEE_DB) { gain.min((ceiling / loud).max(1.0)) } else { gain }
+}
+
+/// The level that 99.5% of the samples do not exceed. One keyboard click thus does not count as loud speech.
+priv fn loud_level(samples: [f32]) -> f32 {
+    let bins: Vec<u64> = Vec.filled(1_024, 0)
+    for s in samples { bins[(s.abs().min(1.0) * 1_023.0).to_u64()] += 1 }
+    let rank = (samples.len() * 995 + 999) / 1_000
+    let seen: u64 = 0
+    for i in 0..bins.len() {
+        seen += bins[i]
+        if seen >= rank { return i.to_f32() / 1_023.0 }
+    }
+    1.0
+}

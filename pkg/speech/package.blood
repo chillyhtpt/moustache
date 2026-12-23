@@ -1,0 +1,21 @@
+/// `moustache.speech`: Gemma 4 through LiteRT-LM, Parakeet and speaker models through sherpa-onnx, and the model
+/// downloads. It calls the C interfaces directly and has no C files. `native_archives` in `catalog.blood` tells
+/// where the libraries come from. `memcpy` copies results out of memory that sherpa-onnx owns.
+Package {
+    name: "moustache.speech"
+    version: "3.0.0"
+    entry: "moustache.speech.check.main"
+    caps: [.Fs, .Clock, .Stdio, .Env]
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "moustache" }]
+    ffi: Ffi {
+        symbols: ["litert_lm_*", "SherpaOnnx*", "moustache_speech_on_chunk", "memcpy"]
+        linux: Link { libs: ["litert-lm", "sherpa-onnx-c-api"], lib_dirs: ["native/linux"] }
+        windows: Link { libs: ["litert-lm", "sherpa-onnx-c-api"], lib_dirs: ["native/windows"] }
+    }
+    batches: [
+        Batch { name: "speech", include: ["pkg/speech/*.blood"], exclude: ["pkg/speech/*_tests.blood", "pkg/speech/check/*.blood"] }
+        Batch { name: "check", include: ["pkg/speech/check/*.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/speech/*_tests.blood"] }
+    ]
+}

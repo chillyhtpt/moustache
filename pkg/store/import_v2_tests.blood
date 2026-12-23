@@ -1,0 +1,238 @@
+namespace moustache.store
+
+priv const ALL_IMPORTED: ImportReport = ImportReport {
+    dictations: 3, meetings: 2, segments: 3, voices: 2, terms: 2, snippets: 1, rules: 3, open_suggestions: 1
+}
+
+test "the import brings all data of version 2" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-all")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        make_v2(old, .Closed, v2_data())?
+        provide { Store.Live(.Memory) } {
+            assert Store.import_v2(old, at(1_000))? == .Imported(ALL_IMPORTED)
+            assert shown(Store.timeline(TimelineQuery {})?) == ["plain", "Design review", "Weekly sync", "我们明天开会", "Goedemorgen allemaal."]
+        }
+    }
+}
+
+test "imported dictations keep the words as heard and the reason for plain words" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-dictations")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        make_v2(old, .Closed, v2_data())?
+        provide { Store.Live(.Memory) } {
+            let _ = Store.import_v2(old, at(1_000))?
+            let first = Store.timeline(find("goedemorgen"))?
+            assert first[0].at == at(100)
+            assert first[0].content == .Dictation(Dictation {
+                app: "slack.exe", domain: .None, started_by: .Hold, engine: .Some(.Parakeet), language: .Some("nl")
+                heard: "um goedemorgen allemaal", written: "Goedemorgen allemaal.", polish: .Some(.Applied), delivery: .None
+                audio_ms: 1_400, recognize_ms: 95, polish_ms: 300, paste_ms: 12
+            })
+            assert Store.timeline(find("开会"))?[0].content is .Dictation(d) && d.app == "Chrome" && d.engine is .None && d.polish == .Some(.Skipped(.StillLoading))
+            assert Store.timeline(find("plain"))?[0].content is .Dictation(d) && d.language is .None && d.polish == .Some(.Skipped(.TurnedOff))
+        }
+    }
+}
+
+test "an imported meeting keeps its speakers, corrections and notes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-meeting")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        make_v2(old, .Closed, v2_data())?
+        provide { Store.Live(.Memory) } {
+            let _ = Store.import_v2(old, at(1_000))?
+            let m = Store.meeting(Store.timeline(find("splunkdata"))?[0].id)?
+            assert m.at == at(250)
+            assert m.summary.stage == .Ready
+            assert m.summary.duration_ms == .Some(60_000)
+            assert m.summary.language == .Some("nl")
+            assert m.user_notes == "ask about sorter"
+            assert [n.kind for n in m.ai_notes] == [.Heading, .Point, .Paragraph]
+            assert [n.text.clone() for n in m.ai_notes] == ["Decisions", "Release on Friday", "All agreed."]
+            assert [s.label.clone() for s in m.speakers] == ["You", "Anna"]
+            assert m.speakers[1].certainty == .Low
+            assert m.speakers[1].person is .Known(_)
+            assert texts(m) == ["Hallo.", "De Splunkdata is klaar."]
+            assert m.segments[0].channel == .Some(.Microphone)
+            assert m.segments[0].heard == "Hallo."
+            assert m.segments[1].speaker == .Some(m.speakers[1].id)
+            assert m.segments[1].heard == "De plunkdata is klaar."
+            assert m.segments[1].words == [moustache.Word { text: "De", start_ms: 2_000, end_ms: 2_100 }]
+            assert m.corrections[0].source == .LanguageModel
+            assert Store.set_correction(m.corrections[0].id, .Undone)?
+            assert Store.timeline(find("ruis"))?.is_empty()
+            assert summary(Store.timeline(find("design"))?[0].id)?.origin == .File("review.m4a")
+        }
+    }
+}
+
+test "the import brings voices, terms, snippets and rules" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-words")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        make_v2(old, .Closed, v2_data())?
+        provide { Store.Live(.Memory) } {
+            let _ = Store.import_v2(old, at(1_000))?
+            assert [v.name.clone() for v in Store.voices()?] == ["You", "Anna"]
+            assert Store.voices()?[0].owner == .Me
+            assert Store.voiceprints()?[1].values == [1.0f32, 0.0f32]
+            assert [t.text.clone() for t in Store.terms()?] == ["Kubernetes", "Supabase"]
+            assert Store.terms()?[1].uses == 3
+            assert Store.learn_term(heard_as("nettie", "netties"))? == .Refused
+            assert Store.snippets()?[0].expansion == "Street 1"
+            let rules = Store.rules()?
+            assert [r.cleanup for r in rules] == [.Polish, .AsHeard, .AsHeard]
+            assert [r.kind for r in rules] == [.Executable, .Domain, .AppName]
+            assert rules[0].style == .Casual
+            assert rules[0].vocabulary == ["Moustache"]
+            assert rules[0].after_paste == .PressEnter
+        }
+    }
+}
+
+test "the import brings the settings that version 3 still has" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-settings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        make_v2(old, .Closed, v2_data())?
+        provide { Store.Live(.Memory) } {
+            let _ = Store.import_v2(old, at(1_000))?
+            let s = Store.settings()?
+            assert s.setup == .Finished
+            assert s.keys == KeySettings { key: .RightCtrl, hold_ms: 300, short_press: .PassToWindows }
+            assert s.speech == SpeechSettings { microphone: .Some("Mic 1") }
+            assert s.polish.enabled
+            assert s.polish.styles.work_chat == .Formal
+            assert s.polish.styles.email == .Formal
+            assert s.paste == PasteSettings { restore_clipboard: false }
+            assert s.bar == BarSettings { edge: .Left, anchor_permille: 250 }
+            assert s.meetings == MeetingSettings { language: .Some("nl"), stop_after_silence_s: 15 }
+        }
+    }
+}
+
+test "a second import does nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-twice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        make_v2("$dir/moustache.db", .Closed, v2_data())?
+        provide { Store.Live(.File("$dir/moustache3.db")) } {
+            assert Store.import_v2("$dir/moustache.db", at(1_000))? == .Imported(ALL_IMPORTED)
+            assert Store.import_v2("$dir/moustache.db", at(2_000))? == .AlreadyDone
+        }
+        provide { Store.Live(.File("$dir/moustache3.db")) } {
+            assert Store.import_v2("$dir/moustache.db", at(3_000))? == .AlreadyDone
+            assert Store.timeline(TimelineQuery {})?.len() == 5
+        }
+    }
+}
+
+test "the import reads rows that are only in the log, and changes no version 2 file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-wal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let old = "$dir/moustache.db"
+        make_v2(old, .KilledWithLog, v2_data())?
+        let main = std.sys.Fs.read(old)?
+        let log = std.sys.Fs.read("$old-wal")?
+        provide { Store.Live(.File("$dir/moustache3.db")) } {
+            assert Store.import_v2(old, at(1_000))? == .Imported(ALL_IMPORTED)
+        }
+        assert std.sys.Fs.read(old)? == main
+        assert std.sys.Fs.read("$old-wal")? == log
+        assert !std.sys.Fs.exists("$dir/moustache3.db.import")?
+        assert !std.sys.Fs.exists("$dir/moustache3.db.import-wal")?
+    }
+}
+
+test "without a version 2 file a later start can still import" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-none")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        provide { Store.Live(.Memory) } {
+            assert Store.import_v2(old, at(1_000))? == .NoFile
+            make_v2(old, .Closed, V2_DICTATIONS)?
+            assert Store.import_v2(old, at(1_000))? is .Imported(_)
+        }
+    }
+}
+
+test "the data that version 3 already has wins" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-merge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        make_v2(old, .Closed, v2_data())?
+        provide { Store.Live(.Memory) } {
+            let _ = Store.save_term(term("SupaBase", "super base"))?
+            let _ = Store.save_snippet(moustache.text.Snippet { trigger: "My address", expansion: "Street 9" })?
+            let me = Store.enroll_voice("Sam", .Me, [0.0, 1.0], 4_000, at(10))?
+            Store.save_settings(unusual_settings())?
+            let .Imported(report) = Store.import_v2(old, at(1_000))? else { fail Error.NotFound }
+            assert report == ImportReport { voices: 1, terms: 1, snippets: 0, ..ALL_IMPORTED }
+            assert Store.snippets()?[0].expansion == "Street 9"
+            assert Store.settings()? == unusual_settings()
+            assert Store.voices()?[0].name == "Sam"
+            assert Store.voices()?[0].id == me.id
+        }
+    }
+}
+
+test "a file that version 2.4.9 did not upgrade is refused and can be imported later" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-old")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        make_v2("$dir/old.db", .Closed, "PRAGMA user_version = 5;")?
+        make_v2("$dir/moustache.db", .Closed, V2_DICTATIONS)?
+        std.sys.Fs.write("$dir/text.db", Vec.filled<u8>(4_096, 0x41u8))?
+        provide { Store.Live(.Memory) } {
+            assert (try Store.import_v2("$dir/old.db", at(1_000))) == .Err(.OlderVersion)
+            assert (try Store.import_v2("$dir/text.db", at(1_000))) is .Err(_)
+            assert Store.import_v2("$dir/moustache.db", at(1_000))? is .Imported(_)
+        }
+    }
+}
+
+test "a long history comes in several parts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("v2-long")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        make_v2(old, .Closed, """
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1001)
+            INSERT INTO history (created_at, mode, raw_text, final_text, stt_provider) SELECT i, 'push_to_talk', 'w' || i, 'w' || i, 'parakeet' FROM n;
+            """)?
+        provide { Store.Live(.Memory) } {
+            assert Store.import_v2(old, at(5_000))? == .Imported(ImportReport { dictations: 1_001 })
+            assert Store.timeline(find("w1001"))?.len() == 1
+        }
+    }
+}
+
+test "Markdown notes become typed notes" {
+    let notes = notes_from_markdown("## Issue #4\n* one\n-  two\n#tag here\n\n###\n")
+    assert [n.kind for n in notes] == [.Heading, .Point, .Point, .Paragraph]
+    assert [n.text.clone() for n in notes] == ["Issue #4", "one", "two", "#tag here"]
+}
+
+test "settings that version 2 could not read are the defaults of version 2" {
+    let old = std.json.decode<V2Settings>("{}")?
+    let s = settings_from_v2(old)
+    assert !s.polish.enabled
+    assert s.setup == .Microphone
+    assert s.meetings == MeetingSettings {}
+    assert s.paste == PasteSettings {}
+    assert s.bar == BarSettings {}
+    assert s.keys == KeySettings {}
+}

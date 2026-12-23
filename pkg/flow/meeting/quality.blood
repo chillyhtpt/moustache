@@ -1,0 +1,157 @@
+/// Checks on a meeting transcript after the call: noise, wrong language, order of speakers.
+namespace moustache.flow
+
+/// Below this mean token log-probability the recognizer was not sure.
+pub const LOW_CONFIDENCE: f32 = -1.0
+priv const VERY_LOW_CONFIDENCE: f32 = -1.6
+/// The start of a meeting, where join tones and line noise occur.
+priv const EARLY_MS: u64 = 5_000
+/// Text with fewer words than this gives little evidence.
+priv const SHORT_WORDS: u64 = 5
+/// Another speaker must start this far inside a segment to divide it.
+priv const SPLIT_MARGIN_MS: u64 = 300
+/// The longest pause between two segments of one block.
+priv const BLOCK_GAP_MS: u64 = 4_000
+
+@derive(Eq)
+pub struct MeetingSegment {
+    pub id: u64
+    pub speaker: Option<u64> = .None
+    pub start_ms: u64
+    pub end_ms: u64
+    pub text: str
+    pub words: Vec<moustache.Word> = []
+    /// The mean token log-probability, when the recognizer gives it.
+    pub confidence: Option<f32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Suspicion { ShortForeign, MixedLanguage, LowConfidence }
+
+/// Why a segment needs a second recognition with a fixed language, if it does. A long segment that is
+/// completely in another language is correct: the speaker used that language.
+pub fn suspicion(text: str, confidence: Option<f32>, main: str) -> Option<Suspicion> {
+    let count = words(text).len()
+    if count == 0 { return .None }
+    let hits = LanguageHits.of(text)
+    let expected = hits.in_language(main)
+    let foreign = hits.total() - expected
+    if count < SHORT_WORDS && hits.leader() is .Some(language) && language != main { return .Some(.ShortForeign) }
+    if expected > 0 && foreign * 5 >= (expected + foreign) * 2 { return .Some(.MixedLanguage) }
+    if confidence is .Some(c) && c < LOW_CONFIDENCE { return .Some(.LowConfidence) }
+    .None
+}
+
+/// Whether the text of a second recognition is better than the first text.
+pub fn accepts_second_text(old: str, new: str, main: str) -> bool {
+    if new.trim_view().is_empty() || new.trim_view() == old.trim_view() { return false }
+    let before = LanguageHits.of(old)
+    let after = LanguageHits.of(new)
+    let foreign_before = before.total() - before.in_language(main)
+    let foreign_after = after.total() - after.in_language(main)
+    foreign_after < foreign_before || foreign_before == 0 && foreign_after == 0
+}
+
+/// The segments at the start of the meeting that are noise. Hide them. Do not delete them.
+pub fn early_noise(segments: [MeetingSegment], main: str) -> Vec<u64> {
+    [s.id for s in segments if is_early_noise(s, main)]
+}
+
+priv fn is_early_noise(s: MeetingSegment, main: str) -> bool {
+    if s.start_ms >= EARLY_MS || words(s.text).len() >= SHORT_WORDS { return false }
+    let unsure = s.confidence is .Some(c) && c < VERY_LOW_CONFIDENCE
+    let foreign = LanguageHits.of(s.text).leader() is .Some(language) && language != main
+    unsure || foreign
+}
+
+/// Divides each segment in which another speaker starts to talk. A segment without word times stays
+/// complete. The first piece keeps the id. The caller gives the other pieces an id.
+@derive(Eq)
+pub struct SplitSegment { pub id: u64, pub pieces: Vec<MeetingSegment> }
+
+pub fn split_at_interjections(segments: [MeetingSegment]) -> Vec<SplitSegment> {
+    let out: Vec<SplitSegment> = []
+    for segment in segments {
+        if segment.words.len() < 2 { continue }
+        let starts = piece_starts(segment, segments)
+        if starts.len() < 2 { continue }
+        out.push(SplitSegment { id: segment.id, pieces: pieces_of(segment, starts) })
+    }
+    out
+}
+
+/// The word index at which each piece starts. The first is always 0.
+priv fn piece_starts(segment: MeetingSegment, all: [MeetingSegment]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for other in all {
+        if other.id == segment.id || other.speaker == segment.speaker { continue }
+        let inside = other.start_ms > segment.start_ms + SPLIT_MARGIN_MS && other.start_ms + SPLIT_MARGIN_MS < segment.end_ms
+        if !inside { continue }
+        let at = segment.words.find_index { word => word.start_ms >= other.start_ms }
+        if at is .Some(i) { starts.push(i) }
+    }
+    starts.sort()
+    starts.dedup()
+    starts
+}
+
+priv fn pieces_of(segment: MeetingSegment, starts: Vec<u64>) -> Vec<MeetingSegment> {
+    let out: Vec<MeetingSegment> = []
+    for i in 0..starts.len() {
+        let from = starts[i]
+        let is_last = i + 1 == starts.len()
+        let to = if is_last { segment.words.len() } else { starts[i + 1] }
+        let piece = segment.words.view_of()[from..to].to_vec()
+        let texts = [word.text.clone() for word in piece]
+        out.push(MeetingSegment {
+            id: segment.id,
+            speaker: segment.speaker,
+            start_ms: if from == 0 { segment.start_ms } else { piece[0].start_ms },
+            end_ms: if is_last { segment.end_ms } else { segment.words[to].start_ms },
+            text: std.text.join(texts, " "),
+            words: piece,
+            confidence: segment.confidence,
+        })
+    }
+    out
+}
+
+/// Consecutive segments of one speaker that the transcript shows as one paragraph.
+@derive(Eq)
+pub struct TranscriptBlock { pub speaker: Option<u64>, pub start_ms: u64, pub end_ms: u64, pub segments: Vec<u64> }
+
+/// Sorts the segments by start time and joins the segments of one speaker when nobody else talks between them.
+pub fn transcript_blocks(segments: [MeetingSegment]) -> Vec<TranscriptBlock> {
+    let order = [i for i in 0..segments.len()]
+    order.sort_by { a, b =>
+        let by_start = segments[a].start_ms.cmp(segments[b].start_ms)
+        by_start.then(segments[a].end_ms.cmp(segments[b].end_ms)).then(segments[a].id.cmp(segments[b].id))
+    }
+    let out: Vec<TranscriptBlock> = []
+    for at in 0..order.len() {
+        let s = segments[order[at]]
+        let last = out.len()
+        if last > 0 && joins_block(out[last - 1], s, segments, order.view_of()[..at]) {
+            out[last - 1].end_ms = std.num.max(out[last - 1].end_ms, s.end_ms)
+            out[last - 1].segments.push(s.id)
+            continue
+        }
+        out.push(TranscriptBlock { speaker: s.speaker, start_ms: s.start_ms, end_ms: s.end_ms, segments: [s.id] })
+    }
+    out
+}
+
+priv fn joins_block(block: TranscriptBlock, s: MeetingSegment, segments: [MeetingSegment], earlier: [u64]) -> bool {
+    if block.speaker.is_none() || block.speaker != s.speaker || s.start_ms > block.end_ms + BLOCK_GAP_MS { return false }
+    let from = std.num.min(block.end_ms, s.start_ms)
+    let to = std.num.max(block.end_ms, s.start_ms)
+    !earlier.any { i => segments[i].speaker != s.speaker && segments[i].end_ms > from && segments[i].start_ms < to }
+}
+
+/// Word error rate of a recognition result, without case and punctuation. For the benchmark.
+pub fn word_error_rate(reference: str, result: str) -> f64 {
+    let wanted = folded_words(reference)
+    let got = folded_words(result)
+    if wanted.is_empty() { return if got.is_empty() { 0.0 } else { 1.0 } }
+    edit_distance(wanted, got).to_f64() / wanted.len().to_f64()
+}

@@ -1,0 +1,56 @@
+/// The model files.
+namespace moustache.app
+
+pub fn find_models(root: str) -> Models needs { std.sys.Fs } {
+    Models {
+        gemma: moustache.speech.is_installed(moustache.speech.ModelId.Gemma.files(), root),
+        parakeet: moustache.speech.is_installed(moustache.speech.ModelId.Parakeet.files(), root),
+        speakers: moustache.speech.is_installed(speaker_files(), root),
+    }
+}
+
+priv fn speaker_files() -> Vec<moustache.speech.ModelFile> {
+    let files = moustache.speech.ModelId.Segmentation.files()
+    files.append_move(moustache.speech.ModelId.Voiceprint.files())
+    files
+}
+
+/// Gets the models that are not here, the small ones first, so the first dictation does not wait for all of them.
+pub fn install_models(root: str, tell: |move News| -> () from { tell }) needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } {
+    let before = find_models(root)
+    let missing: Vec<Vec<moustache.speech.ModelFile>> = []
+    if !before.parakeet { missing.push(moustache.speech.ModelId.Parakeet.files()) }
+    if !before.speakers { missing.push(speaker_files()) }
+    if !before.gemma { missing.push(moustache.speech.ModelId.Gemma.files()) }
+    let total: u64 = 0
+    for files in missing { for file in files { total += file.size } }
+    let ready: u64 = 0
+    let shown: u64 = 0
+    for files in missing {
+        let result = try moustache.speech.install(files, root) { p =>
+            // The windows do not need each piece of one megabyte.
+            let done = ready + p.done
+            if done >= shown + total / 200 {
+                shown = done
+                tell(.Tell(.DownloadIs(.Running { done, total })))
+            }
+        }
+        if result.err() is .Some(error) {
+            tell(.Tell(.DownloadIs(.Failed(download_error(error)))))
+            return
+        }
+        for file in files { ready += file.size }
+        tell(.ModelsAre(find_models(root)))
+    }
+    if missing.is_empty() { tell(.ModelsAre(before)) }
+}
+
+priv fn download_error(e: moustache.speech.InstallError) -> moustache.ui.DownloadError {
+    match e {
+        .Cancelled => .Cancelled,
+        .Network(_) => .Network,
+        .DiskFull => .DiskFull,
+        .Disk => .Disk,
+        .WrongContent => .WrongContent,
+    }
+}

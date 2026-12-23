@@ -1,0 +1,120 @@
+namespace moustache.store
+
+test "the data is there after the next start" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("reopen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${std.r#test.TempDir.path(tmp)}/moustache3.db"
+        provide { Store.Live(.File(file.clone())) } { let _ = Store.add_dictation(spoken("goedemorgen"), at(10))? }
+        provide { Store.Live(.File(file)) } { assert shown(Store.timeline(find("goede"))?) == ["goedemorgen"] }
+    }
+}
+
+test "another SQLite finds no error in the file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("integrity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        make_v2("$dir/moustache.db", .Closed, v2_data())?
+        provide { Store.Live(.File("$dir/moustache3.db")) } {
+            let _ = Store.import_v2("$dir/moustache.db", at(1_000))?
+            for i in 0..40 {
+                let id = Store.add_dictation(spoken("dictation number $i with ideeën 我们明天开会"), at(2_000))?
+                Store.finish_polish(id, "Dictation $i.", .Applied, 5)?
+                if i % 3 == 0 {
+                    Store.move_to_trash(id, at(3_000))?
+                    Store.delete_forever(id)?
+                }
+            }
+            let meeting = Store.timeline(find("weekly"))?[0].id
+            Store.replace_ai_notes(meeting, [AiNote { kind: .Point, text: "New" }])?
+            assert Store.undo_ai_notes(meeting)?
+        }
+        assert python(CHECK_FILE, ["$dir/moustache3.db"])? == "ok 0"
+    }
+}
+
+test "a file from a later version is refused and stays as it is" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("later")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${std.r#test.TempDir.path(tmp)}/moustache3.db"
+        let _ = python("import sqlite3, sys; sqlite3.connect(sys.argv[1], isolation_level=None).executescript('CREATE TABLE t(a); PRAGMA user_version = 99')", [file.clone()])?
+        let before = std.sys.Fs.read(file)?
+        assert (try open_and_close(.File(file.clone()))) is .Err(.NewerVersion)
+        assert std.sys.Fs.read(file)? == before
+    }
+}
+
+test "a file that is not a database is an error" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("text")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${std.r#test.TempDir.path(tmp)}/moustache3.db"
+        std.sys.Fs.write(file, Vec.filled<u8>(4_096, 0x41u8))?
+        assert (try open_and_close(.File(file))) is .Err(.Damaged)
+    }
+}
+
+test "a missing folder is made at the first start" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("folder")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${std.r#test.TempDir.path(tmp)}/data/moustache3.db"
+        open_and_close(.File(file.clone()))?
+        assert std.sys.Fs.exists(file)?
+    }
+}
+
+/// Arguments: file. Leaves a process behind that writes one snippet and holds the lock for 400 ms.
+priv const HOLD_LOCK: str = """
+    import os, sqlite3, sys, time
+    ready, tell = os.pipe()
+    if os.fork():
+        os.close(tell)
+        assert os.read(ready, 1) == b'x'
+        os._exit(0)
+    for fd in (0, 1, 2):
+        os.close(fd)
+    db = sqlite3.connect(sys.argv[1], isolation_level=None)
+    db.execute('BEGIN IMMEDIATE')
+    db.execute("INSERT INTO snippets (phrase, expansion) VALUES ('a', 'A')")
+    os.write(tell, b'x')
+    time.sleep(0.4)
+    db.execute('COMMIT')
+    """
+
+test "a change waits for another program that writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("busy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${std.r#test.TempDir.path(tmp)}/moustache3.db"
+        provide { Store.Live(.File(file.clone())) } {
+            let _ = python(HOLD_LOCK, [file.clone()])?
+            let _ = Store.save_snippet(moustache.text.Snippet { trigger: "b", expansion: "B" })?
+            assert [s.trigger.clone() for s in Store.snippets()?] == ["a", "b"]
+        }
+    }
+}
+
+test "a failed transaction leaves nothing, and the next one works" {
+    provide { std.sys.SystemFs } {
+        let c = open_connection(.Memory)?
+        let failed = try half_a_change(mut c)
+        let left = try query(mut c, "SELECT id FROM timeline", [])
+        let next = try add_dictation(mut c, spoken("next"), at(1))
+        close_connection(move c)
+        assert failed is .Err(.NotFound)
+        assert left is .Ok(rows) && rows.is_empty()
+        assert next is .Ok(_)
+    }
+}
+
+priv fn half_a_change(mut c: Connection) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        let _ = insert(mut c, "INSERT INTO timeline (kind, at_ms) VALUES ('dictation', 1)", [])?
+        delete_voice(mut c, VoiceId { raw: 5 })?
+    }?
+}
+
+priv fn open_and_close(place: Place) needs { std.sys.Fs } fails { Error } { close_connection(move open_connection(place)?) }

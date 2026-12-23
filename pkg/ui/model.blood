@@ -1,0 +1,229 @@
+/// Everything the two windows show, as one plain value.
+namespace moustache.ui
+
+/// The three destinations of the main window.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Page { Timeline, Words, Settings }
+
+/// Work that the app does for a page.
+@derive(Copy, Eq, Show)
+pub enum Loading { Waiting, Ready, Failed(moustache.store.Error) }
+
+/// Where a long list is scrolled: its first visible row. Rows that arrive below never move it.
+@derive(Copy, Eq)
+pub struct Reel {
+    pub first: u64 = 0
+    /// Points of the wheel that did not fill a row yet.
+    priv rest: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Travel { Wheel(f32), Rows(i64), Start, End }
+
+@derive(Eq)
+pub struct Timeline {
+    pub search: str = ""
+    pub shelf: moustache.store.Shelf = .Timeline
+    pub entries: Vec<moustache.store.Entry> = []
+    pub loading: Loading = .Waiting
+    /// Whether the store can have older entries.
+    pub has_more: bool = false
+    pub reel: Reel = Reel {}
+    /// Only the answer to the last request counts.
+    priv turn: u64 = 0
+}
+
+/// How the live transcript moves. The user changes this by scrolling, and never a new line.
+@derive(Copy, Eq, Show)
+pub enum Follow { Newest, Held }
+
+@derive(Copy, Eq, Show)
+pub enum MeetingPart { Notes, Transcript }
+
+/// The AI step that writes notes.
+@derive(Copy, Eq, Show)
+pub enum Writing { Idle, Running, Failed }
+
+@derive(Eq)
+pub struct OpenMeeting {
+    pub id: moustache.store.EntryId
+    pub record: moustache.store.Meeting
+    pub part: MeetingPart = .Notes
+    /// The notes of the user, one line each.
+    pub lines: Vec<str> = []
+    /// The line that the user types at the end.
+    pub draft: str = ""
+    pub notes_reel: Reel = Reel {}
+    pub transcript_reel: Reel = Reel {}
+    pub follow: Follow = .Held
+    /// The segment that a source link opened.
+    pub marked: Option<moustache.store.SegmentId> = .None
+    pub writing: Writing = .Idle
+    /// The speaker that gets a name, and the typed name.
+    pub naming: Option<Naming> = .None
+    pub title: Option<str> = .None
+    /// Grows with each change of the notes or the title. `saved` is the last stored one.
+    priv turn: u64 = 0
+    priv saved: u64 = 0
+}
+
+@derive(Eq)
+pub struct Naming { pub speaker: moustache.store.SpeakerId, pub name: str, pub remember: moustache.store.Remember }
+
+/// What the right side of the timeline shows.
+@derive(Eq)
+pub enum Detail {
+    Nothing
+    Opening(moustache.store.EntryId)
+    Dictation(moustache.store.Entry)
+    Meeting(OpenMeeting)
+    Failed { id: moustache.store.EntryId, error: moustache.store.Error }
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum WordsPart { Terms, Snippets, Tone, Applications }
+
+@derive(Eq)
+pub struct WordsPage {
+    pub terms: Vec<moustache.text.Term> = []
+    pub snippets: Vec<moustache.text.Snippet> = []
+    pub rules: Vec<moustache.text.AppRule> = []
+    pub loading: Loading = .Waiting
+    pub part: WordsPart = .Terms
+    pub reel: Reel = Reel {}
+    pub term: str = ""
+    pub misheard: str = ""
+    pub trigger: str = ""
+    pub expansion: str = ""
+    pub pattern: str = ""
+}
+
+/// The parts of the settings page. One is open, so that the page stays short.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Section { Dictation, Writing, Bar, Meetings, Voices, Models, Help }
+
+/// A report leaves the computer only after the user reads it and selects "Send".
+@derive(Eq)
+pub enum Report {
+    Closed
+    Preparing { dumps: bool }
+    Preview { text: str, dumps: bool }
+    Sending
+    Sent { path: str }
+    Failed
+}
+
+@derive(Eq)
+pub struct SettingsPage {
+    pub open: Option<Section> = .Some(.Dictation)
+    pub more: bool = false
+    pub reel: Reel = Reel {}
+    pub microphones: Vec<str> = []
+    pub voices: Vec<moustache.store.Voice> = []
+    pub report: Report = .Closed
+    pub version: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum DownloadError { Network, DiskFull, Disk, WrongContent, Cancelled }
+
+/// The models. They load in the background, and no page waits for them.
+@derive(Copy, Eq)
+pub enum Download { Waiting, Running { done: u64, total: u64 }, Ready, Failed(DownloadError) }
+
+/// What setup saw while it asked.
+@derive(Eq)
+pub struct Trial {
+    /// The loudest level so far, in `[0, 1]`.
+    pub loudest: f32 = 0.0
+    pub level: f32 = 0.0
+    pub key_seen: bool = false
+    pub words: Option<str> = .None
+    pub typed: str = ""
+}
+
+/// A short message in the main window. `undo` is the one action that takes the change back.
+@derive(Eq)
+pub struct Note { pub text: str, pub undo: Option<Undo> = .None }
+
+@derive(Eq)
+pub enum Undo {
+    Untrash(moustache.store.EntryId)
+    Trash(moustache.store.EntryId)
+    Words { id: moustache.store.EntryId, text: str }
+    AiNotes(moustache.store.EntryId)
+    Term(moustache.text.Term)
+    Snippet(moustache.text.Snippet)
+    Rule(moustache.text.AppRule)
+}
+
+/// Something that happened while the user was away.
+@derive(Eq)
+pub enum Banner {
+    Crash { summary: str, details: str, open: bool }
+    /// A crash left audio without words.
+    SavedAudio
+    /// An application uses the microphone. Nothing records before the user selects "Take notes".
+    CallOffer { app: str }
+    Update { version: str }
+}
+
+/// The part of the screen that windows can use. The origin is at the top left.
+@derive(Copy, Eq)
+pub struct Screen { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub struct State {
+    pub theme: ui.tokens.Theme = .Light
+    pub motion: ui.MotionPref = .Full
+    pub clock: Clock = Clock {}
+    pub screen: Screen = Screen { x: 0.0, y: 0.0, w: 1280.0, h: 720.0 }
+    pub main_open: bool = true
+    pub page: Page = .Timeline
+    pub settings: moustache.store.Settings = moustache.store.Settings {}
+    pub bar: moustache.Bar = .Resting
+    /// Set while the call-end notice is visible: the seconds before the recording stops.
+    pub call_end: Option<u64> = .None
+    /// How far the user dragged the bar from its place.
+    pub drag: Option<(f32, f32)> = .None
+    pub timeline: Timeline = Timeline {}
+    pub detail: Detail = .Nothing
+    pub words: WordsPage = WordsPage {}
+    pub settings_page: SettingsPage = SettingsPage {}
+    pub download: Download = .Waiting
+    pub trial: Trial = Trial {}
+    pub note: Option<Note> = .None
+    priv note_turn: u64 = 0
+    pub banners: Vec<Banner> = []
+    /// The meeting that records now.
+    pub recording: Option<moustache.store.EntryId> = .None
+}
+
+/// The windows of a new start.
+pub fn State.new(settings: moustache.store.Settings, version: str) -> State {
+    State { settings: settings.clone(), settings_page: SettingsPage { version: version.clone() } }
+}
+
+pub fn State.is_setup(s: State) -> bool { !(s.settings.setup is .Finished) }
+
+/// Moves the first row. `count` is the number of rows. The last row always stays visible.
+pub fn Reel.travel(r: Reel, by: Travel, count: u64) -> Reel {
+    let last = count.saturating_sub(1)
+    match by {
+        .Start => Reel {}
+        .End => Reel { first: last }
+        .Rows(n) => Reel { first: shifted(r.first, n, last) }
+        .Wheel(points) => {
+            if !std.f32.is_finite(points) { return r }
+            let sum = r.rest + points
+            let rows = std.f32.trunc(sum / WHEEL_ROW)
+            Reel { first: shifted(r.first, rows.to_i64(), last), rest: sum - rows * WHEEL_ROW }
+        }
+    }
+}
+
+/// The wheel travel that moves one row.
+priv const WHEEL_ROW: f32 = 40.0
+
+fn shifted(first: u64, by: i64, last: u64) -> u64 {
+    std.num.min(std.num.max(first.to_i64() + by, 0).to_u64(), last)
+}

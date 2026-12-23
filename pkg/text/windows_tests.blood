@@ -1,0 +1,64 @@
+namespace moustache.text
+
+priv fn window(text: str, end: Seam) -> Window { Window { text: text.clone(), end } }
+
+priv fn mid(a: str, b: str) -> str { join_windows([window(a, .MidThought), window(b, .Pause)]) }
+
+priv fn paused(a: str, b: str) -> str { join_windows([window(a, .Pause), window(b, .Pause)]) }
+
+test "a sentence cut in the middle becomes one sentence" {
+    assert join_windows([
+        window("In fact, it should.", .MidThought),
+        window("Describe a feature.", .MidThought),
+        window("And not.", .MidThought),
+        window("Be an action for the customer at all.", .Pause),
+    ]) == "In fact, it should describe a feature and not be an action for the customer at all."
+}
+
+test "words that both windows heard are kept once" {
+    assert mid("give every passenger a clear, private divest.", "Divest spot in the queue.")
+        == "give every passenger a clear, private divest spot in the queue."
+    assert mid("we go to the", "To the airport.") == "we go to the airport."
+}
+
+test "names and the word I keep their capital" {
+    assert join_windows([
+        window("Take a look at", .MidThought),
+        window("Daisugi SSL fact sheet.", .Pause),
+        window("I think so.", .Pause),
+    ]) == "Take a look at Daisugi SSL fact sheet. I think so."
+    assert mid("I want to go to.", "Amsterdam by train.") == "I want to go to Amsterdam by train."
+}
+
+test "different clauses all stay" {
+    assert paused("Overall the new layout works well", "from a UI perspective. I think it's much better.")
+        == "Overall the new layout works well from a UI perspective. I think it's much better."
+}
+
+test "a short equal word after a pause stays" {
+    assert paused("We will test it.", "It should pass cleanly.") == "We will test it. It should pass cleanly."
+    assert paused("Dat is één.", "Één is genoeg.") == "Dat is één. Één is genoeg."
+}
+
+test "a Dutch sentence cut in the middle becomes one sentence" {
+    assert mid("Ik denk dat.", "Het project klaar is.") == "Ik denk dat het project klaar is."
+    assert mid("We gaan naar de.", "Patiënt toe.") == "We gaan naar de patiënt toe."
+}
+
+test "repeated Dutch words match in any case" {
+    assert mid("dit is voor alle cliënten.", "Cliënten in België.") == "dit is voor alle cliënten in België."
+    assert paused("dat is het café.", "CAFÉ de Zon.") == "dat is het café de Zon."
+}
+
+test "a period after an accented letter is removed too" {
+    assert mid("we zitten in het café.", "En we wachten.") == "we zitten in het café en we wachten."
+}
+
+test "an abbreviation keeps its period" {
+    assert mid("Dit is Jansen B.V.", "En dat ook.") == "Dit is Jansen B.V. En dat ook."
+}
+
+test "empty windows change nothing" {
+    assert join_windows([]) == ""
+    assert join_windows([window(" ", .Pause), window("Ja.", .MidThought), window("", .Pause), window("Ja.", .Pause)]) == "Ja."
+}

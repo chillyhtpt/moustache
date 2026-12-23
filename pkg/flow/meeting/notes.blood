@@ -1,0 +1,302 @@
+/// Meeting notes. The notes of the user and the notes of the model are different types, so the model can
+/// never change the words of the user. Each point of the model names the transcript segments behind it.
+namespace moustache.flow
+
+/// Text of the user. Only the user changes it.
+@derive(Eq)
+pub struct UserNotes { pub text: str = "" }
+
+/// One point of the model. `sources` is never empty: a point without a source is not kept.
+@derive(Eq)
+pub struct AiPoint { pub text: str, pub sources: Vec<u64> }
+
+/// The title is empty for the points before the first heading.
+@derive(Eq)
+pub struct AiSection { pub title: str, pub points: Vec<AiPoint> }
+
+@derive(Eq)
+pub struct AiNotes {
+    pub sections: Vec<AiSection> = []
+    /// Points that the transcript does not support. They are not in `sections`.
+    pub removed: u64 = 0
+    pub quality: NotesQuality = .Complete
+}
+
+/// `Repeated` means that the model got stuck and repeated itself, so points can be missing.
+@derive(Copy, Eq, Show)
+pub enum NotesQuality { Complete, Repeated }
+
+/// A transcript segment as the model gets it.
+@derive(Eq)
+pub struct NoteSource { pub id: u64, pub speaker: str, pub text: str }
+
+@derive(Eq)
+pub enum NotesError {
+    NoTranscript
+    /// The model gave no point that the transcript supports.
+    NoUsableAnswer
+    Engine(moustache.SpeechError)
+}
+
+/// Bytes of transcript in one request: about 1500 tokens of English.
+pub const NOTES_REQUEST_BYTES: u64 = 5_000
+
+priv const CONDENSE_RULES: str = """
+    You condense part of a meeting transcript. Each line starts with its number in square brackets.
+    Write short bullet points with every topic, fact, number, decision and action item (with the speaker name) in this part.
+    End each bullet with the numbers of the lines that it comes from, for example [12] or [12, 14].
+    Use the language of the transcript. Use only facts from the transcript. No introduction.
+    """
+
+priv const FINAL_RULES: str = """
+    You write meeting notes. The numbers in square brackets are the transcript lines.
+    Rules:
+    1. Use the language of the transcript.
+    2. Start with the points of the user: for each point, in their order, write the matching details from the transcript. Do not copy the points themselves.
+    3. Then add the sections "## Decisions" and "## Action items" (owner and task, one per line) when the transcript has them. Leave a section out when it is empty.
+    4. Use only facts from the input. Never invent names, numbers or dates.
+    5. Use short Markdown bullet points. End each bullet with its line numbers, for example [12] or [12, 14].
+    6. No introduction, no closing sentence.
+    """
+
+/// Writes the notes of the model. A long transcript is condensed in parts first. No part is left out.
+pub fn write_notes(user: UserNotes, transcript: [NoteSource]) -> AiNotes
+    needs { moustache.Polisher } fails { NotesError } {
+    let lines = [source_line(s) for s in transcript if !s.text.trim_view().is_empty()]
+    if lines.is_empty() { fail .NoTranscript }
+    let material = chunk_lines(lines, NOTES_REQUEST_BYTES)
+    if material.len() > 1 {
+        let condensed: Vec<str> = []
+        for part in material {
+            let answer = ask(CONDENSE_RULES, part)?
+            for line in answer.lines() { condensed.push(line.clone()) }
+        }
+        material = chunk_lines(condensed, NOTES_REQUEST_BYTES * 2)
+    }
+    let answers: Vec<str> = []
+    for part in material { answers.push(ask(FINAL_RULES, final_request(user, part))?) }
+    let notes = read_notes(std.text.join(answers, "\n"), transcript)
+    if notes.sections.is_empty() { fail .NoUsableAnswer }
+    notes
+}
+
+/// The largest answer for one part of the notes.
+priv const NOTES_TOKENS: u64 = 1_024
+
+priv fn ask(rules: str, text: str) -> str needs { moustache.Polisher } fails { NotesError } {
+    let raw = moustache.Polisher.rewrite(rules, text, NOTES_TOKENS) catch { e => fail .Engine(e) }
+    let .Some(answer) = strip_thinking(raw) else { fail .NoUsableAnswer }
+    answer
+}
+
+pub fn final_request(user: UserNotes, material: str) -> str {
+    let notes = user.text.trim()
+    "User's notes:\n${if notes.is_empty() { "(none)" } else { notes }}\n\nTranscript:\n$material"
+}
+
+priv fn source_line(s: NoteSource) -> str { "[${s.id}] ${s.speaker}: ${s.text.trim()}" }
+
+/// Divides lines in parts of at most `most` bytes. A longer line is divided at a space, and each piece
+/// keeps the line number of the first piece.
+pub fn chunk_lines(lines: [str], most: u64) -> Vec<str> requires most >= 64 {
+    let out: Vec<str> = []
+    let open = ""
+    for line in lines {
+        for piece in line_pieces(line, most) {
+            if !open.is_empty() && open.len() + piece.len() + 1 > most { out.push(std.mem.take(mut open)) }
+            if !open.is_empty() { open.push("\n") }
+            open.push(piece)
+        }
+    }
+    if !open.trim_view().is_empty() { out.push(open) }
+    out
+}
+
+priv fn line_pieces(line: str, most: u64) -> Vec<str> {
+    if line.len() <= most { return [line.clone()] }
+    let first = words(line)[0]
+    let mark = if first.starts_with("[") && first.ends_with("]") && first.len() < 24 { "$first " } else { "" }
+    let out: Vec<str> = []
+    let open = ""
+    for word in words(line) {
+        for part in word_pieces(word, most - mark.len()) {
+            if !open.is_empty() && open.len() + part.len() + 1 > most { out.push(std.mem.replace(mut open, mark.trim())) }
+            if !open.is_empty() { open.push(" ") }
+            open.push(part)
+        }
+    }
+    out.push(open)
+    out
+}
+
+/// One word, or pieces of a word that is longer than a complete part. A character stays complete.
+priv fn word_pieces(word: view str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = ""
+    for c in word.chars() {
+        if open.len() + 5 > most { out.push(std.mem.take(mut open)) }
+        open.push_scalar(c)
+    }
+    out.push(open)
+    out
+}
+
+/// Reads the Markdown of the model. It removes double points, checks the sources, and removes each point
+/// that the transcript does not support. Sections with the same title become one section.
+pub fn read_notes(raw: str, transcript: [NoteSource]) -> AiNotes {
+    let out = AiNotes {}
+    let counts: Map<str, u64> = Map.new()
+    let title = ""
+    for line in raw.lines() {
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if text.starts_with("#") {
+            title = heading_text(text)
+            continue
+        }
+        let marked = bracket_numbers(text)
+        let point = without_brackets(bare_point(text))
+        let key = fold(point)
+        if key.trim_view().is_empty() { continue }
+        let count = (counts.get(key) ?? 0) + 1
+        counts.insert(key, count)
+        if count >= 3 { out.quality = .Repeated }
+        if count > 1 { continue }
+        let sources = [id for id in marked if transcript.any({ s => s.id == id })]
+        if sources.is_empty() {
+            if most_similar_source(point, transcript) is .Some(id) { sources.push(id) }
+        }
+        if sources.is_empty() {
+            out.removed += 1
+            continue
+        }
+        out.add(title, AiPoint { text: point, sources })
+    }
+    out
+}
+
+priv fn AiNotes.add(mut n: AiNotes, title: str, move point: AiPoint) {
+    match n.sections.find_index({ s => s.title == title }) {
+        .Some(i) => n.sections[i].points.push(point)
+        .None => n.sections.push(AiSection { title: title.clone(), points: [point] })
+    }
+}
+
+priv fn heading_text(line: str) -> str {
+    let at: u64 = 0
+    while at < line.len() && line.byte(at) == '#' { at += 1 }
+    std.text.trim(line[at..].clone())
+}
+
+/// The text of a point without its bullet or number.
+priv fn bare_point(line: str) -> str {
+    for bullet in ["- ", "* ", "\u{2022} "] {
+        if line.starts_with(bullet) { return std.text.trim(line[bullet.len()..].clone()) }
+    }
+    let digits: u64 = 0
+    while digits < line.len() && std.text.is_ascii_digit(line.byte(digits)) { digits += 1 }
+    let is_number = digits > 0 && digits < 3 && (line[digits..].starts_with(". ") || line[digits..].starts_with(") "))
+    if is_number { std.text.trim(line[digits + 1..].clone()) } else { line.clone() }
+}
+
+/// The place of the next bracket pair with only line numbers in it, such as "[12, 14]": start and end.
+priv fn next_brackets(text: str, from: u64) -> Option<(u64, u64)> {
+    let at = from
+    while std.text.find_sub_in(text, at, text.len(), "[") is .Some(start) {
+        let end = std.text.find_sub_in(text, start, text.len(), "]")?
+        let inside: view str = text[start + 1..end]
+        if is_number_list(inside) { return .Some((start, end + 1)) }
+        at = start + 1
+    }
+    .None
+}
+
+priv fn is_number_list(text: view str) -> bool {
+    for c in text.chars() {
+        if !(c >= '0' && c <= '9' || c == ',' || c == ' ') { return false }
+    }
+    has_digit(text)
+}
+
+priv fn bracket_numbers(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while next_brackets(text, at) is .Some((start, end)) {
+        let inside = text[start + 1..end - 1].clone()
+        for part in words(std.text.replace(inside, ",", " ")) {
+            // A number that is too large is not the number of a line.
+            let id = std.num.parse_u64(part) catch { std.Overflow { .. } => continue, std.Malformed { .. } => continue }
+            if !out.contains(id) { out.push(id) }
+        }
+        at = end
+    }
+    out
+}
+
+priv fn without_brackets(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while next_brackets(text, at) is .Some((start, end)) {
+        out.push(text[at..start].trim_end())
+        at = end
+    }
+    out.push(text[at..])
+    out.trim()
+}
+
+/// The segment that shares the most long words with a point: at least two, and half of the long words.
+priv fn most_similar_source(point: str, transcript: [NoteSource]) -> Option<u64> {
+    let wanted = long_words(point)
+    let best: Option<u64> = .None
+    let most = std.num.max(2, (wanted.len() + 1) / 2) - 1
+    for s in transcript {
+        let said = long_words(s.text)
+        let shared: u64 = 0
+        for word in wanted {
+            if said.contains(word) { shared += 1 }
+        }
+        if shared > most {
+            best = .Some(s.id)
+            most = shared
+        }
+    }
+    best
+}
+
+priv fn long_words(text: str) -> Vec<str> {
+    let out = folded_words(text)
+    out.retain { word => word.char_count() >= 4 }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Whether the user changed the notes of the model after the model wrote them.
+@derive(Copy, Eq, Show)
+pub enum AiNotesState { AsWritten, EditedByUser }
+
+@derive(Copy, Eq, Show)
+pub enum Consent { NotAsked, Given }
+
+/// The notes page of one meeting.
+@derive(Eq)
+pub struct MeetingNotes {
+    pub user: UserNotes = UserNotes {}
+    pub ai: Option<AiNotes> = .None
+    pub ai_state: AiNotesState = .AsWritten
+}
+
+@derive(Eq)
+pub enum AiNotesChange {
+    /// Keep `previous` for the undo.
+    Replaced { previous: Option<AiNotes> }
+    /// The user edited the notes. Ask first. `proposed` is the text that waits.
+    AskFirst { proposed: AiNotes }
+}
+
+/// Puts new notes of the model on the page. The notes of the user never change here.
+pub fn MeetingNotes.replace_ai(mut n: MeetingNotes, move proposed: AiNotes, consent: Consent) -> AiNotesChange {
+    if n.ai.is_some() && n.ai_state is .EditedByUser && consent is .NotAsked { return .AskFirst { proposed } }
+    n.ai_state = .AsWritten
+    .Replaced { previous: std.mem.replace(mut n.ai, .Some(proposed)) }
+}

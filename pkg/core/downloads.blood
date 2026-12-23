@@ -1,0 +1,32 @@
+/// The network and the hash for the model downloads. `pkg/platform` has the layers for Windows.
+namespace moustache
+
+@derive(Copy, Eq, Show)
+pub enum FetchError {
+    /// No connection to the server.
+    Offline
+    /// The server answered with this HTTP status.
+    Refused { status: u64 }
+    /// The connection stopped before the end.
+    Interrupted
+    Failed { code: i32 }
+}
+
+/// One download at a time.
+pub shareable service Fetch {
+    /// Asks for the bytes of `url` from position `from` (HTTP `Range`) and follows redirects to HTTPS addresses.
+    /// The answer is the position where the body starts: `from`, or 0 when the server sends the complete file.
+    fn open(url: str, from: u64) -> u64 fails { FetchError }
+    /// Adds the next bytes to `out` and gives their number. 0 means that the body is complete.
+    fn read(mut out: Vec<u8>) -> u64 fails { FetchError }
+    /// Ends the download, also when it is not complete. Safe to call without an open download.
+    fn close()
+}
+
+/// One hash at a time.
+pub shareable service Sha256 {
+    fn begin()
+    fn add(bytes: [u8])
+    /// The hash in small hexadecimal letters. Empty when the hash is not available.
+    fn finish() -> str
+}

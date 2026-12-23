@@ -1,0 +1,96 @@
+/// The rows of the long pages as data, so that scrolling and drawing agree on them.
+namespace moustache.ui
+
+/// The rows that a page draws from its first visible row. More rows do not fit in a window.
+pub const SHOWN_ROWS: u64 = 40
+
+@derive(Copy, Eq)
+pub enum NoteRow { MyHeading, Line(u64), Draft, AiHeading, AiState, Ai(u64) }
+
+/// The notes of the user come first.
+pub fn OpenMeeting.note_rows(m: OpenMeeting) -> Vec<NoteRow> {
+    let out: Vec<NoteRow> = [.MyHeading]
+    for i in 0..m.lines.len() { out.push(.Line(i)) }
+    out.push(.Draft)
+    if m.is_live() { return out }
+    out.push(.AiHeading)
+    if m.record.ai_notes.is_empty() || !(m.writing is .Idle) { out.push(.AiState) }
+    for i in 0..m.record.ai_notes.len() { out.push(.Ai(i)) }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum WordRow { AddTerm, Term(u64), AddSnippet, Snippet(u64), Tone(moustache.text.Activity), AddRule, Rule(u64), Empty }
+
+pub fn WordsPage.rows(w: WordsPage) -> Vec<WordRow> {
+    let out: Vec<WordRow> = []
+    match w.part {
+        .Terms => { out.push(.AddTerm); for i in 0..w.terms.len() { out.push(.Term(i)) } },
+        .Snippets => { out.push(.AddSnippet); for i in 0..w.snippets.len() { out.push(.Snippet(i)) } },
+        .Tone => { for a in ACTIVITIES { out.push(.Tone(a)) } },
+        .Applications => { out.push(.AddRule); for i in 0..w.rules.len() { out.push(.Rule(i)) } },
+    }
+    if out.len() == 1 { out.push(.Empty) }
+    out
+}
+
+pub const ACTIVITIES: [moustache.text.Activity; 5] = [.WorkChat, .Email, .Notes, .Code, .Other]
+pub const STYLES: [moustache.text.Style; 4] = [.Natural, .Formal, .Casual, .Concise]
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Setting {
+    Key, Microphone, Language, Fillers, Hold, DoublePress, ShortPress
+    Polish, PasteInto
+    BarStays, BarEdge
+    OfferOnCall, MeetingLanguage, StopWithCall, Echo, CheckAgain, CorrectTerms, StopAfterSilence
+    Voices, Models, Engine
+    Updates, Diagnostics, Report, DataFolder
+}
+
+@derive(Copy, Eq)
+pub enum SettingRow { Head(Section), One(Setting), More }
+
+/// The settings that a new user can need.
+pub fn Section.first(s: Section) -> Vec<Setting> {
+    match s {
+        .Dictation => [.Key, .Microphone, .Language, .Fillers],
+        .Writing => [.Polish, .PasteInto],
+        .Bar => [.BarStays, .BarEdge],
+        .Meetings => [.OfferOnCall, .MeetingLanguage, .StopWithCall],
+        .Voices => [.Voices],
+        .Models => [.Models],
+        .Help => [.Report, .Diagnostics, .Updates],
+    }
+}
+
+/// The settings behind "More options".
+pub fn Section.more(s: Section) -> Vec<Setting> {
+    match s {
+        .Dictation => [.Hold, .DoublePress, .ShortPress],
+        .Meetings => [.Echo, .CheckAgain, .CorrectTerms, .StopAfterSilence],
+        .Models => [.Engine],
+        .Help => [.DataFolder],
+        .Writing | .Bar | .Voices => [],
+    }
+}
+
+pub fn State.setting_rows(s: State) -> Vec<SettingRow> {
+    let page = s.settings_page
+    let out: Vec<SettingRow> = []
+    for section in Section.values() {
+        out.push(.Head(section))
+        if page.open != .Some(section) { continue }
+        for setting in section.first() { out.push(.One(setting)) }
+        let rest = section.more()
+        if rest.is_empty() { continue }
+        out.push(.More)
+        if page.more { for setting in rest { out.push(.One(setting)) } }
+    }
+    out
+}
+
+// The controls that an update gives the focus.
+fn detail_box() -> ui.Id { ui.key("main").child("body").child("timeline").child("detail") }
+pub fn draft_field() -> ui.Id { detail_box().child("notes").child("note draft") }
+pub fn line_field(at: u64) -> ui.Id { detail_box().child("notes").child("line").index(at).child("note line") }
+pub fn speaker_field() -> ui.Id { detail_box().child("naming").child("speaker name") }

@@ -1,0 +1,37 @@
+namespace moustache.speech
+
+test "each model file has a fixed address, a size and a complete SHA-256" {
+    for f in MODEL_FILES {
+        assert f.url.starts_with("https://")
+        assert !f.url.contains("/resolve/main/")
+        assert f.url.ends_with(f.name)
+        assert f.size > 0
+        assert f.sha256.len == 64 && std.enc.is_lower_hex(f.sha256)
+    }
+}
+
+test "each native archive has a complete SHA-256 and files" {
+    for a in native_archives() {
+        assert a.sha256.len == 64 && std.enc.is_lower_hex(a.sha256)
+        assert !a.files.is_empty()
+    }
+}
+
+test "the models keep the folders of Moustache 2" {
+    assert ModelId.Parakeet.folder() == "parakeet-tdt-v3-int8"
+    assert ModelId.Voiceprint.folder() == "campplus-speaker-id"
+    assert ModelId.Segmentation.folder() == "pyannote-segmentation-3-int8"
+}
+
+test "a model knows its files, size and paths" {
+    let files = ModelId.Parakeet.files()
+    assert files.len() == 4
+    assert ModelId.Parakeet.size() == 670_576_784
+    assert files[3].path("/m") == "/m/parakeet-tdt-v3-int8/tokens.txt"
+}
+
+test "the engines look for the files where the download puts them" {
+    assert GemmaConfig.from_root("/m", "/c").model == "/m/gemma-4-e2b-litert-lm/gemma-4-E2B-it.litertlm"
+    assert ParakeetConfig.from_root("/m", 8).folder == "/m/parakeet-tdt-v3-int8"
+    assert SpeakersConfig.from_root("/m", 8).segmentation == "/m/pyannote-segmentation-3-int8/model.int8.onnx"
+}

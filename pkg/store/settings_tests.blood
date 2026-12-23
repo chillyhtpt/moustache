@@ -1,0 +1,53 @@
+namespace moustache.store
+
+/// No field has its default, so a field that is not stored or not read makes a test fail.
+priv fn unusual_settings() -> Settings {
+    Settings {
+        setup: .FirstDictation
+        keys: KeySettings { key: .Insert, hold_ms: 300, double_press_ms: 500, short_press: .PassToWindows }
+        speech: SpeechSettings { microphone: .Some("Mic 1"), language: .Some("nl"), engine: .Parakeet, remove_fillers: false }
+        polish: PolishSettings {
+            enabled: false
+            styles: moustache.text.Styles { work_chat: .Formal, email: .Casual, notes: .Concise, code: .Formal, other: .Casual }
+        }
+        paste: PasteSettings { into: .CurrentWindow, restore_clipboard: false, restore_delay_ms: 400 }
+        bar: BarSettings { edge: .Left, anchor_permille: 250, stays: false }
+        meetings: MeetingSettings {
+            offer_on_call: false, remove_echo: false, follow_teams_mute: false, language: .Some("en"), check_again: false
+            correct_terms: false, stop_with_call: false, stop_after_silence_s: 90
+        }
+        check_for_updates: false
+    }
+}
+
+test "a new store has the default settings" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } { assert Store.settings()? == Settings {} }
+}
+
+test "every setting survives the file" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        Store.save_settings(unusual_settings())?
+        assert Store.settings()? == unusual_settings()
+        Store.save_settings(Settings {})?
+        assert Store.settings()? == Settings {}
+    }
+}
+
+test "every field of the unusual settings is unusual" {
+    let usual = setting_rows(Settings {})
+    let unusual = setting_rows(unusual_settings())
+    for i in 0..usual.len() { assert usual[i] != unusual[i] }
+}
+
+test "a value that cannot be read changes only its own field" {
+    let rows: Map<str, str> = Map.new()
+    for (name, value) in setting_rows(unusual_settings()) { rows.insert(name.clone(), value.clone()) }
+    rows.insert("keys.key", "Banana")
+    rows.insert("keys.hold_ms", "-1")
+    rows.insert("meetings.stop_after_silence_s", "5")
+    let s = settings_of(Fields { values: rows })
+    assert s.keys.key == .CapsLock
+    assert s.keys.hold_ms == 250
+    assert s.meetings.stop_after_silence_s == 15
+    assert s.keys.double_press_ms == 500
+}

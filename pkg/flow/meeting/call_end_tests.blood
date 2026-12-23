@@ -1,0 +1,215 @@
+/// The end of a call, with one fact each four seconds.
+namespace moustache.flow
+
+priv const TICK: u64 = 4
+
+priv fn sec(n: u64) -> std.time.Instant { std.time.Instant { ns: n * 1_000_000_000 } }
+
+priv fn call(silence: i64) -> CallEnd { CallEnd.new(sec(0), std.time.seconds(silence)) }
+
+priv fn tick(mut c: CallEnd, now: u64, remote_ms: i64, microphone_ms: i64) -> Option<CallEndStep> {
+    c.observe(sec(now), .Sound { remote: std.time.millis(remote_ms), microphone: std.time.millis(microphone_ms) })
+    c.poll(sec(now))
+}
+
+/// Runs until a step comes, and returns it with its time.
+priv fn run_ticks(mut c: CallEnd, from: u64, to: u64, remote_ms: (u64) -> i64) -> Option<(u64, CallEndStep)> {
+    let now = from + TICK
+    while now <= to {
+        if tick(mut c, now, remote_ms(now), 0) is .Some(step) { return .Some((now, step)) }
+        now += TICK
+    }
+    .None
+}
+
+priv fn warning(signal: EndSignal) -> CallEndStep { .Warn { signal, stops_after: STOP_NOTICE } }
+
+/// The signal of a call that used the microphone and then ended at `now`.
+priv fn use_and_leave(mut c: CallEnd, from: u64, now: u64) {
+    c.observe(sec(from), .Application(.UsesMicrophone))
+    c.observe(sec(now), .Application(.None))
+}
+
+test "pauses of ten seconds do not stop a call" {
+    let c = call(60)
+    assert run_ticks(mut c, 0, 1_800) { now => if now % 30 < 20 { 3_000 } else { 0 } } == .None
+}
+
+test "a call that ends in silence gets a notice and then a stop" {
+    let c = call(60)
+    let .Some((warned, step)) = run_ticks(mut c, 0, 600) { now => if now <= 120 { 3_000 } else { 0 } } else {
+        assert false
+        return
+    }
+    assert step == warning(.Silence)
+    assert warned >= 180 && warned <= 194
+    assert run_ticks(mut c, warned, 900) { _ => 0 } == .Some((warned + 16, .Stop(.Silence)))
+    assert c.poll(sec(warned + 200)) == .None
+}
+
+test "silence before the first remote voice does not stop the recording" {
+    let c = call(15)
+    assert run_ticks(mut c, 0, 300) { _ => 0 } == .None
+}
+
+test "the Teams status is stronger than the other signals" {
+    let c = call(60)
+    c.observe(sec(1), .TeamsInMeeting)
+    c.observe(sec(1), .Application(.UsesMicrophone))
+    c.observe(sec(1), .WindowOpen)
+    assert run_ticks(mut c, 0, 60) { _ => 3_000 } == .None
+    c.observe(sec(64), .TeamsNotInMeeting)
+    c.observe(sec(64), .Application(.None))
+    c.observe(sec(64), .WindowClosed)
+    assert tick(mut c, 64, 0, 0) == .Some(warning(.TeamsStatus))
+    assert run_ticks(mut c, 64, 200) { _ => 0 } == .Some((80, .Stop(.TeamsStatus)))
+}
+
+test "Teams without an earlier meeting does not stop the recording" {
+    let c = call(600)
+    c.observe(sec(1), .TeamsNotInMeeting)
+    assert c.poll(sec(1)) == .None
+}
+
+test "a short drop of the application audio does not count" {
+    let c = call(600)
+    use_and_leave(mut c, 4, 8)
+    assert c.poll(sec(20)) == .None
+    use_and_leave(mut c, 20, 24)
+    assert c.poll(sec(36)) == .None
+    assert c.poll(sec(40)) == .Some(warning(.ApplicationAudio))
+}
+
+test "an application that never uses the microphone is not a call" {
+    let c = call(600)
+    c.observe(sec(0), .Application(.PlaysOnly))
+    c.observe(sec(4), .Application(.None))
+    assert c.poll(sec(100)) == .None
+}
+
+test "a closed window counts only when nobody talks" {
+    let c = call(600)
+    c.observe(sec(4), .WindowClosed)
+    assert tick(mut c, 4, 3_000, 0) == .None
+    c.observe(sec(8), .WindowOpen)
+    c.observe(sec(12), .WindowClosed)
+    assert run_ticks(mut c, 8, 60) { _ => 3_000 } == .None
+    let .Some((warned, step)) = run_ticks(mut c, 60, 200) { _ => 0 } else {
+        assert false
+        return
+    }
+    assert step == warning(.MeetingWindow)
+    assert warned >= 90 && warned <= 100
+}
+
+test "a kept recording ignores the same signal and still sees the others" {
+    let c = call(60)
+    c.observe(sec(1), .TeamsInMeeting)
+    assert run_ticks(mut c, 0, 40) { _ => 3_000 } == .None
+    c.observe(sec(44), .TeamsNotInMeeting)
+    assert tick(mut c, 44, 3_000, 0) == .Some(warning(.TeamsStatus))
+    assert c.keep_recording(sec(50)) == .Some(.CloseNotice { signal: .TeamsStatus, reason: .User })
+    assert c.keep_recording(sec(51)) == .None
+    assert run_ticks(mut c, 48, 300) { _ => 3_000 } == .None
+    let later = run_ticks(mut c, 300, 600) { _ => 0 }
+    assert later is .Some((_, .Warn { signal: .Silence, .. }))
+}
+
+test "a kept recording starts a new silence count" {
+    let c = call(60)
+    assert run_ticks(mut c, 0, 20) { _ => 3_000 } == .None
+    let .Some((warned, _)) = run_ticks(mut c, 20, 200) { _ => 0 } else {
+        assert false
+        return
+    }
+    let kept = warned + 4
+    assert c.keep_recording(sec(kept)).is_some()
+    assert run_ticks(mut c, kept, 600) { _ => 0 } == .Some((kept + 60, warning(.Silence)))
+}
+
+test "notification sounds after the call do not keep it open" {
+    let c = call(60)
+    let first = run_ticks(mut c, 0, 900) { now => if now <= 300 { 3_500 } else if now % 8 == 0 { 400 } else { 0 } }
+    let .Some((warned, step)) = first else {
+        assert false
+        return
+    }
+    assert step == warning(.Silence)
+    assert warned <= 376
+    let last = run_ticks(mut c, warned, 1_000) { now => if now % 8 == 0 { 400 } else { 0 } }
+    assert last is .Some((_, .Stop(.Silence)))
+}
+
+test "a voice during the notice closes an estimate" {
+    let c = call(60)
+    assert run_ticks(mut c, 0, 20) { _ => 3_000 } == .None
+    let .Some((warned, _)) = run_ticks(mut c, 20, 200) { _ => 0 } else {
+        assert false
+        return
+    }
+    assert tick(mut c, warned + 4, 3_000, 0) == .Some(.CloseNotice { signal: .Silence, reason: .VoiceReturned })
+}
+
+test "a sound during the notice does not change a certain signal" {
+    let c = call(600)
+    use_and_leave(mut c, 0, 4)
+    assert c.poll(sec(20)) == .Some(warning(.ApplicationAudio))
+    assert tick(mut c, 24, 3_000, 0) == .None
+    assert tick(mut c, 36, 3_000, 0) == .Some(.Stop(.ApplicationAudio))
+}
+
+test "the voice of the user prevents a stop" {
+    let c = call(15)
+    assert tick(mut c, 4, 3_000, 0) == .None
+    for i in 2..60u64 { assert tick(mut c, i * 4, 0, 2_000) == .None }
+}
+
+test "the silence setting stays between 15 seconds and 10 minutes" {
+    assert silence_limit(std.time.seconds(1)) == std.time.seconds(15)
+    assert silence_limit(std.time.seconds(60)) == std.time.seconds(60)
+    assert silence_limit(std.time.seconds(10_000)) == std.time.seconds(600)
+}
+
+test "a stop always comes after a notice of 15 seconds" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let c = call(30)
+    let warned: Option<u64> = .None
+    let early_stops: u64 = 0
+    for i in 1..2_000u64 {
+        let now = i * TICK
+        match t.pick(12) {
+            0 => c.observe(sec(now), .TeamsInMeeting)
+            1 => c.observe(sec(now), .TeamsNotInMeeting)
+            2 => c.observe(sec(now), .WindowOpen)
+            3 => c.observe(sec(now), .WindowClosed)
+            4 => c.observe(sec(now), .Application(.UsesMicrophone))
+            5 => c.observe(sec(now), .Application(.None))
+            6 => if c.keep_recording(sec(now)).is_some() { warned = .None }
+            _ => {}
+        }
+        match tick(mut c, now, if t.bool() { 3_000 } else { 0 }, 0) {
+            .Some(.Warn { .. }) => warned = .Some(now)
+            .Some(.CloseNotice { .. }) => warned = .None
+            .Some(.Stop(_)) => {
+                if !(warned is .Some(at) && now >= at + 15) { early_stops += 1 }
+                break
+            }
+            .None => {}
+        }
+    }
+    assert early_stops == 0
+}
+
+test "a meeting without sound shows a warning" {
+    let w = SoundWatch.new(sec(0))
+    assert !w.observe(sec(19), 0.0, 0.0, .On)
+    assert w.observe(sec(20), 0.0, 0.0, .On)
+    assert !w.observe(sec(21), 0.0, 0.01, .On)
+}
+
+test "a quiet room or a mute shows no warning" {
+    let room = SoundWatch.new(sec(0))
+    assert !room.observe(sec(60), 0.0005, 0.0, .On)
+    let muted = SoundWatch.new(sec(0))
+    assert !muted.observe(sec(60), 0.0, 0.0, .Muted)
+}

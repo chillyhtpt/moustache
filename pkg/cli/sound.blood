@@ -1,0 +1,151 @@
+/// Sound files. WAV and FLAC are read in Blood. Each other format gives its name and what to do.
+namespace moustache.cli
+
+/// Decoded FLAC sound can use this much memory. It is 5 hours of stereo sound at 48 kHz.
+priv const MOST_FLAC_BYTES: u64 = 4_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Container { Wave, Flac }
+
+pub struct Sound {
+    pub container: Container
+    /// For example "pcm_s16le" or "flac".
+    pub codec: str
+    pub sample_rate: u32
+    /// The channels in the file.
+    pub channels: u64
+    /// The channels in `samples`: more than two channels in a WAV file become one.
+    pub interleaved: u64
+    pub samples: Vec<f32>
+}
+
+pub fn Sound.duration_ms(s: Sound) -> u64 {
+    s.samples.len() / s.interleaved * 1_000 / s.sample_rate.to_u64()
+}
+
+pub fn read_sound(path: str) -> Sound needs { std.sys.Fs } fails { Fault } { decode_sound(read_file(path)?)? }
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.read(path) catch { _ => fail .FileNotFound { path: path.clone() } }
+}
+
+pub fn decode_sound(file: [u8]) -> Sound fails { Fault } {
+    if has_at(file, 0, "RIFF") && has_at(file, 8, "WAVE") { return decode_wave(file)? }
+    if has_at(file, 0, "fLaC") { return decode_flac(file)? }
+    if known_format(file) is .Some(kind) { fail .UnsupportedSound { kind } }
+    fail .DamagedSound { detail: "the format is not known. Use a WAV or FLAC file." }
+}
+
+priv fn has_at(file: [u8], at: u64, mark: [u8]) -> bool {
+    at + mark.len() <= file.len() && file[at..at + mark.len()].eq(mark)
+}
+
+/// The name of a sound or video format that Moustache cannot read.
+priv fn known_format(file: [u8]) -> Option<str> {
+    if has_at(file, 0, "ID3") || (file.len() > 2 && file[0] == 0xFF && file[1] & 0xE6 == 0xE2) { return .Some("MP3") }
+    if file.len() > 2 && file[0] == 0xFF && file[1] & 0xF6 == 0xF0 { return .Some("AAC") }
+    if has_at(file, 4, "ftyp") { return .Some("M4A and MP4") }
+    if has_at(file, 0, "OggS") { return .Some("OGG and Opus") }
+    if has_at(file, 0, [0x1A, 0x45, 0xDF, 0xA3]) { return .Some("WebM and MKV") }
+    if has_at(file, 0, [0x30, 0x26, 0xB2, 0x75]) { return .Some("WMA and WMV") }
+    if has_at(file, 0, "FORM") { return .Some("AIFF") }
+    if has_at(file, 0, "caff") { return .Some("CAF") }
+    if has_at(file, 0, "#!AMR") { return .Some("AMR") }
+    if has_at(file, 0, "RF64") { return .Some("RF64") }
+    if has_at(file, 0, "RIFF") { return .Some("AVI") }
+    .None
+}
+
+@derive(Copy)
+priv struct WaveFormat { tag: u16, channels: u16, bits: u16 }
+
+/// The `fmt ` chunk. `audio` checks the file, but it does not tell the number of channels before it decodes.
+priv fn wave_format(file: [u8]) -> Option<WaveFormat> {
+    loop (at: u64 = 12) {
+        if at + 24 > file.len() { break .None }
+        if has_at(file, at, "fmt ") {
+            break .Some(WaveFormat {
+                tag: std.bytes.load_u16_le(file, at + 8), channels: std.bytes.load_u16_le(file, at + 10),
+                bits: std.bytes.load_u16_le(file, at + 22),
+            })
+        }
+        let size = std.bytes.load_u32_le(file, at + 4).to_u64()
+        continue(at + 8 + size + size % 2)
+    }
+}
+
+priv fn decode_wave(file: [u8]) -> Sound fails { Fault } {
+    let .Some(format) = wave_format(file) else { fail .DamagedSound { detail: "the WAV file has no format." } }
+    let channels = format.channels.to_u64()
+    let codec = wave_codec(format)
+    try {
+        if channels == 2 {
+            let stereo = audio.decode_wav(file)?
+            return Sound { container: .Wave, codec, sample_rate: stereo.sample_rate, channels, interleaved: 2, samples: stereo.samples }
+        }
+        let mono = audio.decode_wav_mono(file)?
+        Sound { container: .Wave, codec, sample_rate: mono.sample_rate, channels, interleaved: 1, samples: mono.samples }
+    } catch { audio.Error { detail } => fail .DamagedSound { detail } }
+}
+
+/// 65534 is the extensible format. Its samples are integers when they do not have 32 bits.
+priv fn wave_codec(f: WaveFormat) -> str {
+    if f.tag == 3 { return "pcm_f32le" }
+    if f.bits == 8 { "pcm_u8" } else { "pcm_s${f.bits}le" }
+}
+
+priv fn decode_flac(file: [u8]) -> Sound fails { Fault } {
+    let decoded = flac.decode(file, MOST_FLAC_BYTES) catch { e => fail .DamagedSound { detail: "FLAC error: $e" } }
+    let channels = decoded.format.channels.to_u64()
+    Sound {
+        container: .Flac, codec: "flac", sample_rate: decoded.format.sample_rate, channels, interleaved: channels,
+        samples: float_samples(decoded.pcm_le, decoded.format.bits_per_sample.to_u32()),
+    }
+}
+
+/// Signed little-endian integers of `bits` bits, in complete bytes.
+priv fn float_samples(pcm: [u8], bits: u32) -> Vec<f32> {
+    let size = ((bits + 7) / 8).to_u64()
+    let full: f64 = (1u64 << (bits - 1)).to_f64()
+    let out: Vec<f32> = Vec.with_capacity(pcm.len() / size)
+    for i in 0..pcm.len() / size {
+        let at = i * size
+        let value = match size {
+            1 => pcm[at].to_i8().to_i32(),
+            2 => std.bytes.load_i16_le(pcm, at).to_i32(),
+            3 => std.bytes.load_i24_le(pcm, at),
+            _ => std.bytes.load_i32_le(pcm, at),
+        }
+        out.push((value.to_f64() / full).to_f32())
+    }
+    out
+}
+
+/// Mono sound at `moustache.SAMPLE_RATE`, as the recognizers take it.
+pub fn Sound.for_speech(move s: Sound) -> Vec<f32> {
+    let Sound { sample_rate, interleaved, samples, .. } = move s
+    if interleaved > 1 { samples = one_channel(samples, interleaved) }
+    if sample_rate.to_u64() == moustache.SAMPLE_RATE { return samples }
+    resampled(samples, sample_rate)
+}
+
+priv fn one_channel(samples: [f32], channels: u64) -> Vec<f32> {
+    let share = 1.0 / channels.to_f32()
+    let out: Vec<f32> = Vec.with_capacity(samples.len() / channels)
+    for frame in 0..samples.len() / channels {
+        let sum: f32 = 0.0
+        for c in 0..channels { sum += samples[frame * channels + c] }
+        out.push(sum * share)
+    }
+    out
+}
+
+priv fn resampled(samples: [f32], from: u32) -> Vec<f32> {
+    let to = moustache.SAMPLE_RATE.to_u32()
+    let r = audio.MonoResampler.new(from, to)
+    let out: Vec<f32> = Vec.filled(audio.resampled_frames(samples.len(), from, to) + 1, 0.0)
+    let written = r.process(samples, mut out.slice_mut(0, out.len())).written
+    written += r.flush(mut out.slice_mut(written, out.len()))
+    out.truncate(written)
+    out
+}

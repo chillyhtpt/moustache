@@ -1,0 +1,213 @@
+/// Finds online calls. A call is reported only when another program records from a microphone, and that
+/// program is a call app or a browser with a call page. Media programs and media pages never count.
+namespace moustache.platform
+
+/// A process that records from a microphone now.
+@derive(Eq)
+pub struct MicrophoneUser {
+    pub process: u32
+    /// The file name of the program, for example `ms-teams.exe`.
+    pub executable: str
+    /// The titles of the visible windows of the same program.
+    pub titles: Vec<str> = []
+    /// The site in the window that has the focus, when that window is of this program.
+    pub domain: Option<str> = .None
+}
+
+priv struct CallApp { exe: str, name: str }
+priv const CALL_APPS: [CallApp; 8] = [
+    CallApp { exe: "zoom.exe", name: "Zoom" },
+    CallApp { exe: "ms-teams.exe", name: "Microsoft Teams" },
+    CallApp { exe: "teams.exe", name: "Microsoft Teams" },
+    CallApp { exe: "slack.exe", name: "Slack" },
+    CallApp { exe: "discord.exe", name: "Discord" },
+    CallApp { exe: "ciscocollabhost.exe", name: "Webex" },
+    CallApp { exe: "webexmta.exe", name: "Webex" },
+    CallApp { exe: "atmgr.exe", name: "Webex" },
+]
+
+priv const BROWSERS: [str; 7] = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"]
+priv const MEDIA_APPS: [str; 8] = ["spotify.exe", "vlc.exe", "wmplayer.exe", "music.ui.exe", "applemusic.exe", "itunes.exe", "obs64.exe", "audacity.exe"]
+priv const MEDIA_SITES: [str; 4] = ["youtube.com", "twitch.tv", "spotify.com", "netflix.com"]
+priv const MEDIA_WORDS: [str; 7] = ["youtube", "spotify", "twitch", "netflix", "soundcloud", "music", "podcast"]
+
+/// `title_word` must also be in a window title. An empty word is always there.
+priv struct CallSite { domain: str, title_word: str, name: str }
+priv const CALL_SITES: [CallSite; 6] = [
+    CallSite { domain: "meet.google.com", title_word: "", name: "Google Meet" },
+    CallSite { domain: "teams.microsoft.com", title_word: "", name: "Microsoft Teams" },
+    CallSite { domain: "teams.live.com", title_word: "", name: "Microsoft Teams" },
+    CallSite { domain: "zoom.us", title_word: "", name: "Zoom" },
+    CallSite { domain: "app.slack.com", title_word: "huddle", name: "Slack Huddle" },
+    CallSite { domain: "webex.com", title_word: "", name: "Webex" },
+]
+
+priv struct CallTitle { part: str, name: str }
+priv const CALL_TITLES: [CallTitle; 8] = [
+    CallTitle { part: "meet - ", name: "Google Meet" },
+    CallTitle { part: "google meet", name: "Google Meet" },
+    CallTitle { part: "| microsoft teams", name: "Microsoft Teams" },
+    CallTitle { part: "microsoft teams meeting", name: "Microsoft Teams" },
+    CallTitle { part: "zoom meeting", name: "Zoom" },
+    CallTitle { part: "zoom workplace", name: "Zoom" },
+    CallTitle { part: "huddle", name: "Slack Huddle" },
+    CallTitle { part: "webex meeting", name: "Webex" },
+]
+
+/// A Teams title that starts with one of these is the main window.
+priv const TEAMS_SECTIONS: [str; 12] = [
+    "activity |", "chat |", "teams |", "calendar |", "calls", "files |", "apps |", "onedrive |", "copilot |",
+    "people |", "communities |", "notifications |",
+]
+
+pub fn is_browser(executable: str) -> bool { any_is(BROWSERS, std.text.ascii_lower_str(executable)) }
+
+/// The name of the call app that uses the microphone, for example "Google Meet".
+pub fn active_call(users: [MicrophoneUser], own_process: u32) -> Option<str> {
+    for user in users {
+        let exe = std.text.ascii_lower_str(user.executable)
+        if user.process == own_process || any_is(MEDIA_APPS, exe) { continue }
+        for app in CALL_APPS { if app.exe == exe { return .Some(app.name.clone()) } }
+        if any_is(BROWSERS, exe) { if browser_call(user) is .Some(name) { return .Some(name.clone()) } }
+    }
+    .None
+}
+
+priv fn browser_call(user: MicrophoneUser) -> Option<str> {
+    let titles = user.titles.map() { t => std.text.ascii_lower_str(t) }
+    if user.domain is .Some(domain) {
+        if site_call(std.text.ascii_lower_str(domain), titles) is .Some(name) { return .Some(name.clone()) }
+    }
+    for title in titles {
+        if any_in(MEDIA_WORDS, title) { continue }
+        for rule in CALL_TITLES { if title.contains(rule.part) { return .Some(rule.name.clone()) } }
+    }
+    .None
+}
+
+priv fn site_call(domain: str, titles: [str]) -> Option<str> {
+    for site in MEDIA_SITES { if is_site(domain, site) { return .None } }
+    for rule in CALL_SITES {
+        if !is_site(domain, rule.domain) { continue }
+        if rule.title_word.is_empty() { return .Some(rule.name.clone()) }
+        for title in titles { if title.contains(rule.title_word) { return .Some(rule.name.clone()) } }
+    }
+    .None
+}
+
+priv fn is_site(domain: str, site: str) -> bool { domain == site || domain.ends_with(".$site") }
+
+priv fn any_is(list: [str], text: str) -> bool {
+    for item in list { if item == text { return true } }
+    false
+}
+
+priv fn any_in(list: [str], text: str) -> bool {
+    for item in list { if text.contains(item) { return true } }
+    false
+}
+
+/// The first call app in a list of a process and its parents. New Teams records from a `msedgewebview2.exe`
+/// that `ms-teams.exe` started.
+pub fn call_app_of(chain: [str]) -> Option<str> {
+    for exe in chain {
+        let lower = std.text.ascii_lower_str(exe)
+        for app in CALL_APPS { if app.exe == lower { return .Some(lower) } }
+    }
+    .None
+}
+
+/// Whether the call runs in a browser. The sound of a browser tells nothing about the call.
+pub fn is_web_only(app: str) -> bool {
+    for known in CALL_APPS { if known.name == app { return false } }
+    true
+}
+
+priv fn belongs_to(executable: str, app: str) -> bool {
+    for known in CALL_APPS { if known.name == app && known.exe == executable { return true } }
+    false
+}
+
+/// Whether a window title is of the meeting window of `app`. An unsure answer is `false`.
+pub fn is_meeting_window(app: str, title: str) -> bool {
+    let t = std.text.ascii_lower_str(title.trim())
+    if app == "Microsoft Teams" {
+        if !t.contains("microsoft teams") || !(t.contains("meeting") || t.contains("call")) { return false }
+        for section in TEAMS_SECTIONS { if t.starts_with(section) { return false } }
+        return true
+    }
+    if app == "Zoom" { return t.contains("zoom meeting") || t.contains("zoom webinar") }
+    if app == "Webex" {
+        return t.contains("webex") && t.contains("meeting") && t != "webex meetings" && t != "cisco webex meetings"
+    }
+    app == "Google Meet" && t.starts_with("meet - ")
+}
+
+@derive(Copy, Eq, Show)
+pub enum SoundDirection { Records, Plays }
+
+/// One active sound connection of a program.
+@derive(Eq)
+pub struct SoundSession {
+    /// The call app of the process or one of its parents, in small letters.
+    pub call_app: Option<str>
+    pub direction: SoundDirection
+}
+
+@derive(Copy, Eq, Show)
+pub enum CallSound { None, PlaysOnly, UsesMicrophone }
+
+@derive(Copy, Eq, Show)
+pub enum MeetingWindow { Open, Closed }
+
+/// What the computer shows about a call. `None` means that the app gives no such sign.
+@derive(Copy, Eq, Show)
+pub struct CallSigns { pub sound: Option<CallSound> = .None, pub window: Option<MeetingWindow> = .None }
+
+/// The signs of the call in `app`, for the rules that find the end of a call.
+pub fn call_signs(app: str, sessions: [SoundSession], titles: [str]) -> CallSigns {
+    let signs = CallSigns {}
+    if !is_web_only(app) { signs.sound = .Some(sound_of(app, sessions)) }
+    if app == "Microsoft Teams" || app == "Zoom" || app == "Webex" || app == "Google Meet" {
+        signs.window = .Some(.Closed)
+        for title in titles { if is_meeting_window(app, title) { signs.window = .Some(.Open) } }
+    }
+    signs
+}
+
+priv fn sound_of(app: str, sessions: [SoundSession]) -> CallSound {
+    let sound: CallSound = .None
+    for session in sessions {
+        let .Some(exe) = session.call_app else { continue }
+        if !belongs_to(exe, app) { continue }
+        if session.direction is .Records { return .UsesMicrophone }
+        sound = .PlaysOnly
+    }
+    sound
+}
+
+/// One row of the process list.
+@derive(Eq)
+pub struct ProcessRow { pub process: u32, pub parent: u32, pub executable: str }
+
+/// More parents than this are not followed. It also ends a circle after Windows used a number again.
+priv const MOST_PARENTS: u64 = 8
+
+/// The program of `process`, then those of its parents.
+pub fn process_chain(table: [ProcessRow], process: u32) -> Vec<str> {
+    let chain: Vec<str> = []
+    let current = process
+    while current != 0 && chain.len() < MOST_PARENTS {
+        let parent: Option<u32> = .None
+        for row in table {
+            if row.process == current {
+                chain.push(row.executable.clone())
+                parent = .Some(row.parent)
+                break
+            }
+        }
+        let .Some(next) = parent else { break }
+        current = next
+    }
+    chain
+}

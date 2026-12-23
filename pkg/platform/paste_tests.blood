@@ -1,0 +1,94 @@
+namespace moustache.platform
+
+test "the restore time has limits" {
+    assert restore_after(std.time.millis(0)) == std.time.millis(250)
+    assert restore_after(RESTORE_DELAY) == std.time.millis(280)
+    assert restore_after(std.time.seconds(9)) == std.time.seconds(1)
+}
+
+test "a normal window with the focus gets the text" { assert paste_way(.OnTarget, .Normal) == .Paste }
+
+test "an administrator window gets no keys, so the text stays on the clipboard" {
+    assert paste_way(.OnTarget, .Elevated) == .CopyOnly(.ElevatedTarget)
+}
+
+test "a window that is gone gets no keys" { assert paste_way(.Lost, .Normal) == .CopyOnly(.NoTarget) }
+
+test "a copy by the user after the paste stays" {
+    assert clipboard_is_ours(5, 5)
+    assert !clipboard_is_ours(5, 6)
+}
+
+test "a program that Windows does not describe gets no keys" {
+    assert privilege_from(.None) == .Elevated
+    assert privilege_from(.Some(1)) == .Elevated
+    assert privilege_from(.Some(0)) == .Normal
+}
+
+/// What goes wrong on the clipboard in a test.
+@derive(Copy, Eq)
+enum BoardTrouble { None, Read, Restore, Keys, UserCopies }
+
+/// The text on the clipboard, and the text that the other program got.
+struct Board { text: Vec<u16>, pasted: Vec<u16> = [], writes: u32 = 0 }
+
+shareable service BoardView { fn text() -> Vec<u16>; fn pasted() -> Vec<u16> }
+
+layer PasteBoard.InMemory(trouble: BoardTrouble): PasteBoard, BoardView {
+    let b: std.sync.Mutex<Board> = std.sync.Mutex.new(Board { text: [7, 0] })
+    fn read() -> Option<Vec<u16>> fails { moustache.DesktopError } {
+        if trouble is .Read { fail .ClipboardBusy }
+        .Some(b.with { s => s.text.clone() })
+    }
+    fn write(units: [u16]) -> u32 fails { moustache.DesktopError } {
+        b.with_try { mut s =>
+            if trouble is .Restore && s.writes > 0 { fail .ClipboardBusy }
+            s.text = units.to_vec()
+            s.writes += 1
+            s.writes
+        }
+    }
+    fn number() -> u32 { b.with { s => if trouble is .UserCopies { s.writes + 1 } else { s.writes } } }
+    fn press() fails { moustache.DesktopError } {
+        if trouble is .Keys { fail .Failed { code: 5 } }
+        b.with { mut s => s.pasted = s.text.clone() }
+    }
+    fn text() -> Vec<u16> { b.with { s => s.text.clone() } }
+    fn pasted() -> Vec<u16> { b.with { s => s.pasted.clone() } }
+}
+
+test "a paste gives the words to the program and brings the old text back" {
+    provide { std.sys.Clock.Test, PasteBoard.InMemory(.None) } {
+        assert (try paste_and_restore([1, 0])) is .Ok(_)
+        assert BoardView.pasted() == [1, 0]
+        assert BoardView.text() == [7, 0]
+    }
+}
+
+test "a clipboard that is busy after the paste does not make the paste fail" {
+    provide { std.sys.Clock.Test, PasteBoard.InMemory(.Restore) } {
+        assert (try paste_and_restore([1, 0])) is .Ok(_)
+        assert BoardView.pasted() == [1, 0]
+    }
+}
+
+test "an old text that Windows does not give does not stop the paste" {
+    provide { std.sys.Clock.Test, PasteBoard.InMemory(.Read) } {
+        assert (try paste_and_restore([1, 0])) is .Ok(_)
+        assert BoardView.pasted() == [1, 0]
+    }
+}
+
+test "words that got no keys stay on the clipboard" {
+    provide { std.sys.Clock.Test, PasteBoard.InMemory(.Keys) } {
+        assert (try paste_and_restore([1, 0])) is .Err(.Failed { .. })
+        assert BoardView.text() == [1, 0]
+    }
+}
+
+test "a text that the user copied after the paste is not replaced" {
+    provide { std.sys.Clock.Test, PasteBoard.InMemory(.UserCopies) } {
+        assert (try paste_and_restore([1, 0])) is .Ok(_)
+        assert BoardView.text() == [1, 0]
+    }
+}

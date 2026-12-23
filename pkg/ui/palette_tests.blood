@@ -1,0 +1,27 @@
+namespace moustache.ui
+
+priv fn too_weak(p: Palette) -> Vec<str> {
+    [t.name.clone() for t in p.touches() if ui.tokens.contrast_ratio(t.front, t.back) < t.least]
+}
+
+test "each light color pair has the contrast of WCAG AA" { assert too_weak(LIGHT).is_empty() }
+
+test "each dark color pair has the contrast of WCAG AA" { assert too_weak(DARK).is_empty() }
+
+test "AI text and the text of the user have different colors" {
+    assert LIGHT.assistant != LIGHT.text
+    assert DARK.assistant != DARK.text
+}
+
+test "the contrast check of the pages finds a weak color" {
+    let s = stage(ready([]), .Main)
+    let _ = s.scene.step_with(s.host, mut s.shell, ui.OutlineText {}, draw_weak)
+    s.scene.invalidate()
+    let _ = s.scene.step_with(s.host, mut s.shell, ui.OutlineText {}, draw_weak)
+    assert !s.weak_contrast().is_empty()
+}
+
+priv fn draw_weak(_h: Host, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { bg: paint(LIGHT.surface) })
+    v.col("main", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v => line(mut v, "weak", "Weak text", LIGHT.line, inter(14.0)) }
+}

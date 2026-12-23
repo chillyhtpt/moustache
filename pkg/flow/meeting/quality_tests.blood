@@ -1,0 +1,146 @@
+/// Transcript checks and corrections with real recognition mistakes.
+namespace moustache.flow
+
+priv fn segment(id: u64, speaker: u64, start_ms: u64, end_ms: u64, said: [(str, u64)]) -> MeetingSegment {
+    let texts: Vec<str> = []
+    let timed: Vec<moustache.Word> = []
+    for i in 0..said.len() {
+        let (text, at) = said[i].clone()
+        let next = if i + 1 < said.len() { said[i + 1].1 } else { end_ms }
+        texts.push(text.clone())
+        timed.push(moustache.Word { text, start_ms: at, end_ms: next })
+    }
+    MeetingSegment { id, speaker: .Some(speaker), start_ms, end_ms, text: std.text.join(texts, " "), words: timed }
+}
+
+test "a short text in another language is suspect" {
+    assert suspicion("quiero hary human", .None, "nl") == .Some(.ShortForeign)
+    assert suspicion("I don't", .None, "nl") == .Some(.ShortForeign)
+    assert suspicion("Yo, well there", .None, "nl") == .Some(.ShortForeign)
+}
+
+test "mixed languages and low confidence are suspect" {
+    assert suspicion("Is interesting... ATRlogging zit in the splunkdata", .None, "nl") == .Some(.MixedLanguage)
+    assert suspicion("Snapchat", .Some(-2.0), "nl") == .Some(.LowConfidence)
+}
+
+test "correct Dutch and a full English sentence are not suspect" {
+    assert suspicion("Ja, dat klopt, ik kijk even in Splunk.", .None, "nl") == .None
+    assert suspicion("I think that the lane should be empty before we start the test", .None, "nl") == .None
+}
+
+test "a second text is accepted only when it is less foreign" {
+    assert accepts_second_text("I don't", "ik niet", "nl")
+    assert !accepts_second_text("ik kijk even", "I look", "nl")
+    assert !accepts_second_text("toch", "", "nl")
+}
+
+test "the setting gives the main language before the words do" {
+    assert main_language(.Some("en-US"), ["ik kijk even"]) == "en"
+    assert main_language(.Some("auto"), ["I think that it does", "ja"]) == "en"
+    assert main_language(.None, []) == "nl"
+}
+
+test "noise at the start is hidden and real speech is not" {
+    let segments = [
+        segment(1, 1, 0, 1_800, [("quiero", 100), ("hary", 600), ("human", 1_000)]),
+        segment(2, 2, 2_500, 4_000, [("Hoi", 2_600), ("Emiel", 3_000)]),
+        segment(3, 1, 9_000, 10_000, [("I", 9_100), ("don't", 9_400)]),
+    ]
+    assert early_noise(segments, "nl") == [1]
+}
+
+test "a short question divides the long segment around it" {
+    let answer = segment(10, 2, 120_000, 140_000, [
+        ("dus", 120_100), ("dat", 121_000), ("werkt", 125_000), ("ja", 135_600), ("precies", 136_000),
+    ])
+    let question = segment(11, 1, 134_800, 135_400, [("Toch?", 134_900)])
+    let splits = split_at_interjections([answer, question])
+    assert splits.len() == 1
+    assert splits[0].id == 10
+    assert [p.text.clone() for p in splits[0].pieces] == ["dus dat werkt", "ja precies"]
+    assert splits[0].pieces[1].start_ms == 135_600
+    assert splits[0].pieces[1].end_ms == 140_000
+}
+
+test "blocks join one speaker until another speaker talks or a long pause comes" {
+    let none: Vec<(str, u64)> = []
+    let segments = [
+        segment(2, 1, 2_000, 3_000, none), segment(1, 1, 0, 1_500, none), segment(3, 2, 3_100, 3_500, none),
+        segment(4, 1, 3_600, 4_000, none), segment(5, 1, 9_000, 9_500, none),
+    ]
+    assert [b.segments.clone() for b in transcript_blocks(segments)] == [[1, 2], [3], [4], [5]]
+}
+
+test "only terms and spelling corrections pass" {
+    let passages = [
+        Passage { id: 1, text: "dat zit in de plunkdata van de ITR" },
+        Passage { id: 2, text: "Hoi Nik, en éu ook" },
+        Passage { id: 3, text: "Snapchat het niet helemaal" },
+    ]
+    let raw = """
+        {"replacements":[
+            {"id":1,"old":"plunkdata","new":"Splunkdata"},
+            {"id":1,"old":"ITR","new":"ATR"},
+            {"id":2,"old":"Nik","new":"Nick"},
+            {"id":2,"old":"Hoi Nik, en éu ook","new":"Hallo Nick en Emiel, goedemorgen allemaal"},
+            {"id":3,"old":"Snapchat","new":"Snap ik"},
+            {"id":3,"old":"helemaal","new":"compleet"},
+            {"id":9,"old":"x","new":"y"},
+            {"id":1,"old":"lane","new":"lane"}
+        ]}
+        """
+    let checked = check_replacements(raw, passages, ["Splunk", "lane", "ATR", "Emiel", "Nick"])?
+    assert [r.new.clone() for r in checked.accepted] == ["Splunkdata", "ATR", "Nick", "Snap ik"]
+    assert [r.reason for r in checked.rejected]
+        == [.TooManyWords, .NotATermOrSpellingFix, .UnknownSegment, .OldTextNotFound]
+}
+
+test "a translation is not a correction" {
+    let raw = "{\"replacements\":[{\"id\":1,\"old\":\"I don't\",\"new\":\"ik niet\"}]}"
+    assert check_replacements(raw, [Passage { id: 1, text: "I don't" }], [])?.accepted.is_empty()
+}
+
+test "free text and loops are rejected completely" {
+    assert (try check_replacements("Here is the corrected transcript: ...", [], [])) is .Err(.NotJson)
+    let loop_text = "de lane de lane de lane de lane de lane de lane de lane de lane"
+    assert (try check_replacements(loop_text, [], [])) is .Err(.Loop)
+    let one = "{\"id\":1,\"old\":\"a\",\"new\":\"b\"}"
+    assert (try read_replacements("{\"replacements\":[$one,$one,$one,$one]}")) is .Err(.Loop)
+}
+
+test "an answer in a code fence is read" {
+    assert read_replacements("```json\n{\"replacements\":[]}\n```")?.is_empty()
+}
+
+test "a phrase matches complete words only" {
+    assert find_phrase("de planet en de plan", "plan") == .Some(16)
+    assert find_phrase("éplan", "plan") == .None
+    assert find_phrase("text", " ") == .None
+}
+
+test "an undo of a replacement gives the first text" {
+    let changed = apply_replacement("de leen is leeg", "leen", "lane") ?? ""
+    assert changed == "de lane is leeg"
+    assert apply_replacement(changed, "lane", "leen") == .Some("de leen is leeg")
+    assert apply_replacement("de leen", "lane", "x") == .None
+}
+
+test "requests stay below the size and lose no segment" {
+    let passages = [Passage { id: i, text: "x".repeat(40) } for i in 0..5u64]
+    assert [c.len() for c in chunk_passages(passages, 100)] == [2, 2, 1]
+}
+
+test "a correction request is JSON" {
+    let request = CorrectionRequest {
+        title: "Lane \"A\"", attendees: ["Nick"], dictionary: [], segments: [Passage { id: 4, text: "hoi" }],
+    }
+    assert request.text()
+        == "{\"title\":\"Lane \\\"A\\\"\",\"attendees\":[\"Nick\"],\"dictionary\":[],\"segments\":[{\"id\":4,\"text\":\"hoi\"}]}"
+}
+
+test "the word error rate counts wrong words" {
+    assert word_error_rate("de lane is leeg", "de leen is leeg") == 0.25
+    assert word_error_rate("De lane.", "de lane") == 0.0
+    assert word_error_rate("", "de") == 1.0
+}

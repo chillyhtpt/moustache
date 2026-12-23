@@ -1,0 +1,248 @@
+/// Complete dictations, from the key to the store.
+namespace moustache.app
+
+test "a dictation goes from the key to the window, the store and the timeline" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["um hello world"])
+        let r = open_rig(EVERY_MODEL)?
+        r.dictate(1_000)
+        assert Computer.pasted() == ["Hello world."]
+        assert r.state.bar == .Done(.Pasted)
+        let saved = dictations()?
+        assert saved.len() == 1
+        assert saved[0].heard == "um hello world"
+        assert saved[0].written == "Hello world."
+        assert saved[0].app == "notes.exe"
+        assert saved[0].polish == .Some(.Applied)
+        assert saved[0].delivery == .Some(.Pasted)
+        assert saved[0].audio_ms == 1_000
+        assert r.state.timeline.entries.len() == 1
+        // The sound stays as a recent recording, and not as lost sound.
+        assert moustache.platform.find_lost_recording("/m/recovery", []) == .None
+        r.wait(3_000)
+        assert r.state.bar == .Resting
+    }
+}
+
+test "the bar shows the sound while the user speaks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.key(.Down)
+        assert r.state.bar == .Opening
+        Computer.speak(voice(200))
+        r.wait(200)
+        assert r.state.bar is .Listening { trigger: .Hold, .. }
+    }
+}
+
+test "a second dictation during the first one waits for its turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["the first text", "the second text"])
+        let r = open_rig(EVERY_MODEL)?
+        r.slow = true
+        r.dictate(1_000)
+        assert r.state.bar == .Working { waiting: 0 }
+        r.dictate(1_000)
+        assert r.state.bar == .Working { waiting: 1 }
+        r.slow = false
+        r.finish_engines()
+        assert Computer.pasted() == ["the first text.", "the second text."]
+        assert dictations()?.len() == 2
+        assert moustache.platform.find_lost_recording("/m/recovery", []) == .None
+    }
+}
+
+test "Esc cancels a recording, and Undo brings its words back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["keep this text"])
+        let r = open_rig(EVERY_MODEL)?
+        r.key(.Down)
+        Computer.speak(voice(1_000))
+        r.wait(500)
+        r.key(.Escape)
+        assert r.state.bar == .Cancelled
+        assert Computer.pasted().is_empty()
+        r.press(.BarRecover)
+        assert Computer.pasted() == ["keep this text."]
+    }
+}
+
+test "Esc during the recognition stops the engine, and the late answer has no effect" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["not this time"])
+        let r = open_rig(EVERY_MODEL)?
+        r.slow = true
+        r.dictate(1_000)
+        r.key(.Escape)
+        assert r.state.bar == .Cancelled
+        r.slow = false
+        r.finish_engines()
+        assert Computer.pasted().is_empty()
+        assert Computer.heard().is_empty()
+        r.press(.BarRecover)
+        assert Computer.pasted() == ["not this time."]
+    }
+}
+
+test "words for a window with administrator rights stay on the clipboard" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["restart the service"])
+        Computer.change(.Paste(.Some(.ElevatedTarget)))
+        let r = open_rig(EVERY_MODEL)?
+        r.dictate(1_000)
+        assert r.state.bar == .Done(.CopiedOnly)
+        assert Computer.clipboard() == "restart the service."
+        assert dictations()?[0].delivery == .Some(.CopiedOnly)
+    }
+}
+
+test "a polish that takes too long gives the plain words" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["send the plan today"])
+        let r = open_rig(EVERY_MODEL)?
+        r.slow = true
+        r.dictate(1_000)
+        // Only the recognition answers.
+        while !(r.waiting[0] is .Recognize { .. }) { let _ = r.waiting.try_remove(0) }
+        let .Some(job) = r.waiting.try_remove(0) else { assert false; return }
+        r.take_all(do_speech(move job))
+        r.finish_work()
+        assert Computer.pasted().is_empty()
+        r.wait(4_100)
+        assert Computer.pasted() == ["send the plan today"]
+        assert dictations()?[0].polish == .Some(.Skipped(.TooSlow))
+        r.finish_engines()
+        assert Computer.pasted().len() == 1
+    }
+}
+
+test "without any model the user gets the problem, and the sound is not lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.change(.Break(.Gemma))
+        Computer.change(.Break(.Parakeet))
+        let r = open_rig(Models {})?
+        r.dictate(1_000)
+        assert r.state.bar is .Problem { .. }
+        assert Computer.pasted().is_empty()
+        assert dictations()?.is_empty()
+        r.wait(12_000)
+        assert r.state.bar == .Resting
+        assert moustache.platform.find_lost_recording("/m/recovery", []) is .Some(_)
+        assert r.state.banners.contains(.SavedAudio)
+    }
+}
+
+test "Parakeet does the work while Gemma is not here, and the words stay plain" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["fast words"])
+        let r = open_rig(Models { parakeet: true })?
+        r.dictate(1_000)
+        assert Computer.pasted() == ["fast words"]
+        assert dictations()?[0].engine == .Some(.Parakeet)
+        assert dictations()?[0].polish == .Some(.Skipped(.StillLoading))
+    }
+}
+
+test "when Gemma fails, Parakeet writes the words" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["still fine"])
+        Computer.change(.Break(.Gemma))
+        let r = open_rig(EVERY_MODEL)?
+        r.dictate(1_000)
+        assert Computer.pasted() == ["still fine."]
+        assert dictations()?[0].engine == .Some(.Parakeet)
+    }
+}
+
+test "a long dictation gets words while the user still speaks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["the first part", "the last part"])
+        let r = open_rig(EVERY_MODEL)?
+        r.key(.Down)
+        for _ in 0..4 {
+            Computer.speak(voice(9_500))
+            Computer.speak(quiet(500))
+            r.wait(10_000)
+        }
+        assert Computer.heard().len() == 1
+        assert Computer.pasted().is_empty()
+        r.key(.Up)
+        assert Computer.heard().len() == 2
+        assert Computer.pasted() == ["the first part the last part."]
+    }
+}
+
+test "a microphone that Windows blocks gives a problem with the settings" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.change(.Microphone(.Some(.AccessDenied)))
+        let r = open_rig(EVERY_MODEL)?
+        r.key(.Down)
+        assert r.state.bar is .Problem { next: .OpenSettings, .. }
+    }
+}
+
+test "the sound of a crash comes back as a dictation in the timeline" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["words before the crash"])
+        let first = open_rig(EVERY_MODEL)?
+        first.key(.Down)
+        for _ in 0..3 {
+            Computer.speak(voice(1_000))
+            first.wait(1_000)
+        }
+        // The first program stops here. Nothing closes the recording.
+        let r = open_rig(EVERY_MODEL)?
+        assert r.state.banners == [.SavedAudio]
+        r.press(.AcceptBanner)
+        assert dictations()?[0].heard == "words before the crash"
+        assert dictations()?[0].app == "notes.exe"
+        assert dictations()?[0].audio_ms == 3_000
+        assert Computer.pasted().is_empty()
+        assert r.state.timeline.entries.len() == 1
+        let again = open_rig(EVERY_MODEL)?
+        assert again.state.banners.is_empty()
+    }
+}
+
+test "a rule of the user can press Enter after the paste" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        moustache.store.Store.save_rule(moustache.text.AppRule { id: "r", kind: .Executable, pattern: "notes.exe", cleanup: .AsHeard, after_paste: .PressEnter })?
+        Computer.will_hear(["send it"])
+        let r = open_rig(EVERY_MODEL)?
+        r.dictate(1_000)
+        assert Computer.pasted() == ["send it"]
+        assert Computer.enters() == 1
+    }
+}
+
+test "the tray opens the window and ends the program" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.CloseMain)
+        r.send(.Tray(.Open))
+        assert r.state.main_open
+        assert !r.has_quit
+        r.send(.Tray(.Chosen { id: MenuChoice.Quit.id() }))
+        assert r.has_quit
+    }
+}
+
+test "diagnostics hold no words of the user" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["a private secret"])
+        let r = open_rig(EVERY_MODEL)?
+        r.dictate(1_000)
+        assert !r.app.diagnostics().contains("secret")
+        assert !r.app.diagnostics().contains("notes.exe")
+    }
+}
+
+/// No program can start here.
+layer std.sys.Process.None: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOENT, "") }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOENT, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}

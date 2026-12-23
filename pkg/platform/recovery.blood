@@ -1,0 +1,216 @@
+/// The dictation on the disk while the user speaks. After a crash or a power failure at most one second is lost.
+/// The names and the format are those of version 2: 16 kHz mono, 16 bits.
+namespace moustache.platform
+
+priv const ACTIVE: str = "active_dictation"
+priv const ORPHAN: str = "orphaned_"
+priv const RECENT: str = "recent"
+priv const RECENT_ITEM: str = "dictation_"
+/// Bytes of one second.
+priv const SECOND_BYTES: u64 = 32_000
+/// 300 ms. A shorter recording has no words.
+pub const LEAST_BYTES: u64 = 9_600
+pub const MOST_RECENT: u64 = 5
+pub const RECENT_AGE: std.time.Duration = std.time.seconds(604_800)
+
+/// What the app must know to finish a dictation later.
+@derive(Eq, std.Json)
+pub struct RecordingNote {
+    /// Empty means automatic.
+    pub language: str = ""
+    pub app_name: str = ""
+    pub started_ms: i64 = 0
+}
+
+@derive(Eq)
+pub struct LostRecording {
+    pub path: str
+    pub note: RecordingNote
+    pub samples: u64
+}
+
+pub fn LostRecording.length(r: LostRecording) -> std.time.Duration {
+    std.time.millis((r.samples * 1_000 / moustache.SAMPLE_RATE).to_i64())
+}
+
+/// The file of the dictation that is open now.
+pub struct Spill {
+    pub path: str
+    priv waiting: Vec<u8>
+}
+
+/// Starts the file. A file that a crash left behind gets another name first.
+pub fn Spill.start(folder: str, note: RecordingNote) -> Spill needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    keep_orphan(folder)?
+    let path = "$folder/$ACTIVE.pcm"
+    std.sys.Fs.write_atomic(note_path(path), std.bytes.of_str(std.json.encode(note)))?
+    std.sys.Fs.write_atomic(path, [])?
+    Spill { path, waiting: [] }
+}
+
+/// Adds samples. Each full second goes to the disk immediately.
+pub fn Spill.add(mut s: Spill, samples: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for sample in samples { push_sample(mut s.waiting, sample) }
+    if s.waiting.len() >= SECOND_BYTES { s.flush()? }
+}
+
+pub fn Spill.flush(mut s: Spill) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.waiting.is_empty() { return }
+    let file = std.sys.Fs.open(s.path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, s.waiting)?
+    std.sys.Fs.sync(file, .Ordered)?
+    s.waiting.clear()
+}
+
+/// Ends the file and gives it its own name, so the next dictation does not take its place. The answer is the new
+/// path, for `keep_recent` or `delete_recording`. A crash before one of these leaves a lost recording.
+pub fn Spill.finish(move s: Spill, folder: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    s.flush()?
+    let path = next_name(folder, ORPHAN)
+    move_recording(s.path, path)?
+    path
+}
+
+/// Gives the recording of a crash its own name. Call it one time at the start, before the first dictation.
+pub fn name_lost_recording(folder: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$folder/$ACTIVE.pcm")? { keep_orphan(folder)? }
+}
+
+priv fn keep_orphan(folder: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "$folder/$ACTIVE.pcm"
+    if file_length(path) < LEAST_BYTES {
+        delete_recording(path)?
+        return
+    }
+    move_recording(path, next_name(folder, ORPHAN))?
+}
+
+/// The newest recording that has no text yet, if any. `busy` has the files that a dictation still uses.
+pub fn find_lost_recording(folder: str, busy: Vec<str>) -> Option<LostRecording> needs { std.sys.Fs } {
+    let active = "$folder/$ACTIVE.pcm"
+    if !busy.contains(active) && file_length(active) >= LEAST_BYTES { return .Some(lost_recording(active)) }
+    let names = recordings(folder, ORPHAN)
+    let at = names.len()
+    while at > 0 {
+        at -= 1
+        let path = "$folder/$ORPHAN${names[at]}.pcm"
+        if !busy.contains(path) && file_length(path) >= LEAST_BYTES { return .Some(lost_recording(path)) }
+    }
+    .None
+}
+
+priv fn lost_recording(path: str) -> LostRecording needs { std.sys.Fs } {
+    LostRecording { note: read_note(path), samples: file_length(path) / 2, path: path.clone() }
+}
+
+/// A damaged note is no reason to lose the sound.
+priv fn read_note(path: str) -> RecordingNote needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(note_path(path)) catch { std.sys.IoError { .. } => return RecordingNote {}, std.Malformed => return RecordingNote {} }
+    std.json.decode<RecordingNote>(text) catch { std.json.Bad { .. } => RecordingNote {} }
+}
+
+/// Deletes a recording and its note. A file that is gone is fine.
+pub fn delete_recording(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in [path.clone(), note_path(path)] { if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? } }
+}
+
+/// Keeps the sound for a while after the text is safe. Only the newest five items of the last seven days stay.
+pub fn keep_recent(folder: str, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let recent = "$folder/$RECENT"
+    std.sys.Fs.make_dir_all(recent)?
+    move_recording(path, next_name(recent, RECENT_ITEM))?
+    let stamps = recordings(recent, RECENT_ITEM)
+    let oldest = std.time.wall_ns() / 1_000_000 - RECENT_AGE.ns / 1_000_000
+    for i in 0..stamps.len() {
+        if i + MOST_RECENT < stamps.len() || stamps[i] < oldest { delete_recording("$recent/$RECENT_ITEM${stamps[i]}.pcm")? }
+    }
+}
+
+priv fn move_recording(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(from, to)?
+    if std.sys.Fs.exists(note_path(from))? { std.sys.Fs.rename(note_path(from), note_path(to))? }
+}
+
+/// The name has the time in milliseconds. It is always later than the other names, also when the clock of the
+/// computer goes back.
+priv fn next_name(folder: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let stamps = recordings(folder, prefix)
+    let now = std.time.wall_ns() / 1_000_000
+    let stamp = if stamps.is_empty() { now } else { std.num.max(now, stamps[stamps.len() - 1] + 1) }
+    "$folder/$prefix$stamp.pcm"
+}
+
+/// The times in the names of the recordings, oldest first.
+priv fn recordings(folder: str, prefix: str) -> Vec<i64> needs { std.sys.Fs } {
+    let stamps: Vec<i64> = []
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return stamps }
+    for entry in entries {
+        if !entry.name.starts_with(prefix) || !entry.name.ends_with(".pcm") { continue }
+        let stamp = std.num.parse_i64(entry.name[prefix.len()..entry.name.len() - 4]) catch { std.Malformed => continue, std.Overflow => continue }
+        stamps.push(stamp)
+    }
+    stamps.sort()
+    stamps
+}
+
+priv fn note_path(path: str) -> str { "${path[0..path.len() - 4]}.json" }
+
+/// 0 when the file is not there.
+priv fn file_length(path: str) -> u64 needs { std.sys.Fs } {
+    match move (try std.sys.Fs.stat(path)) { .Ok(stat) => stat.len, .Err(_) => 0 }
+}
+
+/// Adds samples of a recording to `out`, from sample `start`, and returns their number. A last half sample is
+/// ignored.
+pub fn read_recording(path: str, start: u64, count: u64, mut out: Vec<f32>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let raw = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(file, start * 2, count * 2, mut raw)? / 2
+    let bytes = raw.view_of()
+    for i in 0..got { out.push(sample_at(bytes, i * 2)) }
+    got
+}
+
+/// 1 MB.
+priv const COPY_BYTES: u64 = 1_048_576
+/// The size fields of a WAV file have 32 bits.
+priv const MOST_WAV_BYTES: u64 = 4_294_967_000
+
+/// Writes a recording as a WAV file that other programs can play.
+pub fn save_wav(recording: str, wav: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = std.sys.Fs.open(recording, .Read)?
+    defer std.sys.Fs.close_quiet(move from)
+    let size = std.num.min(std.sys.Fs.size(from)? / 2 * 2, MOST_WAV_BYTES)
+    let to = std.sys.Fs.open(wav, .Truncate)?
+    defer std.sys.Fs.close_quiet(move to)
+    std.sys.Fs.write_all(to, wav_header(size.to_u32()))?
+    let piece = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < size {
+        piece.clear()
+        let got = std.sys.Fs.read_at(from, at, std.num.min(COPY_BYTES, size - at), mut piece)?
+        if got == 0 { break }
+        std.sys.Fs.write_all(to, piece.view_of())?
+        at += got
+    }
+}
+
+/// The 44 bytes before 16 kHz mono sound of 16 bits.
+pub fn wav_header(bytes: u32) -> Vec<u8> {
+    let h = std.bytes.of_str("RIFF")
+    h.push_u32_le(bytes + 36)
+    h.push_str("WAVEfmt ")
+    h.push_u32_le(16)
+    h.push_u16_le(1)
+    h.push_u16_le(1)
+    h.push_u32_le(16_000)
+    h.push_u32_le(32_000)
+    h.push_u16_le(2)
+    h.push_u16_le(16)
+    h.push_str("data")
+    h.push_u32_le(bytes)
+    h
+}

@@ -1,0 +1,76 @@
+namespace moustache.platform
+
+/// A stereo tone with the same signal on both sides.
+priv fn tone(hertz: f64, frames: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..frames {
+        let v = ((i.to_f64() * hertz * 2.0 * PI / 48_000.0).sin() * 0.5).to_f32()
+        push_sample(mut out, v)
+        push_sample(mut out, v)
+    }
+    out
+}
+
+priv fn run_all(packet: [u8]) -> Vec<f32> {
+    let d = Downsampler.new()
+    let out: Vec<f32> = []
+    d.add(packet, mut out)
+    d.finish(mut out)
+    out
+}
+
+/// The loudest sample, without the edges of the recording.
+priv fn loudest(samples: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for s in samples[100..samples.len() - 100] { top = top.max(s.abs()) }
+    top
+}
+
+test "a tenth of a second gives 1600 samples" { assert run_all(tone(440.0, 4_800)).len() == 1_600 }
+
+test "a voice tone keeps its level" {
+    let level = loudest(run_all(tone(1_000.0, 9_600)))
+    assert (level - 0.5).abs() < 0.01
+}
+
+test "a tone above 8 kHz does not come back as a lower tone" { assert loudest(run_all(tone(10_000.0, 9_600))) < 0.002 }
+
+test "the size of the packets makes no difference" {
+    let packet = tone(700.0, 4_800)
+    let d = Downsampler.new()
+    let parts: Vec<f32> = []
+    let at: u64 = 0
+    while at < packet.len() {
+        let end = std.num.min(at + 148, packet.len())
+        d.add(packet[at..end], mut parts)
+        at = end
+    }
+    d.finish(mut parts)
+    assert parts == run_all(packet)
+}
+
+test "silence keeps the clock" {
+    let d = Downsampler.new()
+    let out: Vec<f32> = []
+    d.add_silence(4_800, mut out)
+    d.finish(mut out)
+    assert out == Vec.filled<f32>(1_600, 0.0)
+}
+
+test "samples are read from bytes at an odd position" {
+    let raw: [u8; 6] = [0x99, 0x00, 0x40, 0xFF, 0x7F, 0x01]
+    assert sample_at(raw, 1) == 0.5
+    assert (sample_at(raw, 3) - 0.99997).abs() < 0.0001
+}
+
+test "a negative sample survives the trip to bytes" {
+    let bytes: Vec<u8> = []
+    push_sample(mut bytes, -0.25)
+    assert (sample_at(bytes, 0) + 0.25).abs() < 0.0001
+}
+
+test "a sample that is too loud stays at the limit" {
+    let bytes: Vec<u8> = []
+    push_sample(mut bytes, 3.0)
+    assert bytes == [0xFFu8, 0x7Fu8]
+}

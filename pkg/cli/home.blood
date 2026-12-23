@@ -1,0 +1,28 @@
+/// The folder with the models and the data of Moustache.
+namespace moustache.cli
+
+@derive(Eq)
+pub struct Home { pub root: str }
+
+/// The folder of the desktop app, or the folder that the user asks for. Windows gives its folder in `LOCALAPPDATA`.
+pub fn find_home(wanted: Option<str>) -> Home needs { std.sys.Env } fails { Fault } {
+    if wanted is .Some(root) { return Home { root: root.clone() } }
+    if std.sys.Env.var("MOUSTACHE_DATA_DIR") is .Some(root) && !root.is_empty() { return Home { root } }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) && !local.is_empty() {
+        return Home { root: moustache.platform.Folders.under(local).root }
+    }
+    if std.sys.Env.var("HOME") is .Some(user) && !user.is_empty() {
+        return Home { root: "$user/.local/share/${moustache.platform.APP_ID}" }
+    }
+    fail .NoDataFolder
+}
+
+pub fn Home.models(h: Home) -> str { "${h.root}/models" }
+pub fn Home.data_file(h: Home) -> str { "${h.root}/data/moustache3.db" }
+
+/// Where to read. Without a file there is nothing to read, and the desktop app must make the file, because it
+/// also brings the data of version 2.
+pub fn Home.place(h: Home) -> moustache.store.Place needs { std.sys.Fs } {
+    let file = h.data_file()
+    if std.sys.Fs.exists(file) ?? false { .File(file) } else { .Memory }
+}

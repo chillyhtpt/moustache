@@ -1,0 +1,74 @@
+# Checks and tests Moustache 3 on Linux, where Blood has a finished compiler. It publishes nothing.
+name: Moustache 3 on Linux
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "pkg/**"
+      - "workspace.blood"
+      - "package.lock"
+      - ".github/workflows/v3-linux.yml"
+  pull_request:
+    paths:
+      - "pkg/**"
+      - "workspace.blood"
+      - "package.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v3-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_LINUX_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out Moustache
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-18 lld-18 llvm-18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_LINUX_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)" >> "$GITHUB_PATH"
+
+      # Addresses and SHA-256 values: `native_archives` in pkg/speech/catalog.blood.
+      - name: Get the native libraries
+        run: python3 .github/scripts/v3_native.py
+
+      - name: Check
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          for p in core text flow platform speech store ui app cli; do blood check "pkg/$p"; blood lint "pkg/$p"; done
+
+      - name: Test
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/pkg/speech/native/linux/lib
+        run: |
+          set -uo pipefail
+          failed=()
+          for p in text flow platform speech store ui app cli; do
+            echo "== $p"
+            blood test "pkg/$p" || failed+=("$p")
+          done
+          if [ ${#failed[@]} -gt 0 ]; then echo "::error::Failed: ${failed[*]}"; exit 1; fi

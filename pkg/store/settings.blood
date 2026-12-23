@@ -1,0 +1,227 @@
+/// The settings of the user as one typed record.
+///
+/// Each field is one row, so a value that this version cannot read changes only its own field to the
+/// default.
+namespace moustache.store
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum TriggerKey { CapsLock, RightCtrl, ScrollLock, Insert }
+
+/// What a press that is too short for a dictation does.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum ShortPress { Ignore, PassToWindows }
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum BarEdge { Bottom, Left, Right }
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum PasteInto {
+    /// The window that had the focus when the user pressed the key.
+    FirstWindow
+    /// The window that has the focus when the words are ready.
+    CurrentWindow
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum SetupStep { Microphone, Key, FirstDictation, Finished }
+
+@derive(Copy, Eq)
+pub struct KeySettings {
+    pub key: TriggerKey = .CapsLock
+    pub hold_ms: u64 = 250
+    pub double_press_ms: u64 = 420
+    pub short_press: ShortPress = .Ignore
+}
+
+@derive(Eq)
+pub struct SpeechSettings {
+    /// `.None` follows the default microphone of Windows.
+    pub microphone: Option<str> = .None
+    /// `.None` lets the recognizer find the language.
+    pub language: Option<str> = .None
+    pub engine: moustache.Engine = .Gemma
+    pub remove_fillers: bool = true
+}
+
+@derive(Copy, Eq)
+pub struct PolishSettings {
+    pub enabled: bool = true
+    pub styles: moustache.text.Styles = moustache.text.Styles {}
+}
+
+@derive(Copy, Eq)
+pub struct PasteSettings {
+    pub into: PasteInto = .FirstWindow
+    pub restore_clipboard: bool = true
+    pub restore_delay_ms: u64 = 280
+}
+
+@derive(Copy, Eq)
+pub struct BarSettings {
+    pub edge: BarEdge = .Bottom
+    /// The place along the edge, in thousandths.
+    pub anchor_permille: u64 = 500
+    /// Whether the bar stays visible between dictations.
+    pub stays: bool = true
+}
+
+@derive(Eq)
+pub struct MeetingSettings {
+    pub offer_on_call: bool = true
+    pub remove_echo: bool = true
+    pub follow_teams_mute: bool = true
+    /// `.None` finds the language of each meeting.
+    pub language: Option<str> = .None
+    /// Recognize short parts in another language or with low confidence a second time.
+    pub check_again: bool = true
+    pub correct_terms: bool = true
+    pub stop_with_call: bool = true
+    /// From 15 to 600.
+    pub stop_after_silence_s: u64 = 60
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub setup: SetupStep = .Microphone
+    pub keys: KeySettings = KeySettings {}
+    pub speech: SpeechSettings = SpeechSettings {}
+    pub polish: PolishSettings = PolishSettings {}
+    pub paste: PasteSettings = PasteSettings {}
+    pub bar: BarSettings = BarSettings {}
+    pub meetings: MeetingSettings = MeetingSettings {}
+    pub check_for_updates: bool = true
+}
+
+/// The stored value of each field.
+priv struct Fields { values: Map<str, str> }
+
+priv fn Fields.one_of<T: std.Show + Copy>(f: Fields, name: str, all: [T], fallback: T) -> T {
+    let .Some(stored) = f.values.get_view(name) else { return fallback }
+    one_of(stored, all) ?? fallback
+}
+
+priv fn Fields.flag(f: Fields, name: str, fallback: bool) -> bool {
+    match f.values.get_cloned(name) { .Some("true") => true, .Some("false") => false, _ => fallback }
+}
+
+priv fn Fields.number(f: Fields, name: str, fallback: u64) -> u64 {
+    let .Some(stored) = f.values.get_view(name) else { return fallback }
+    std.num.parse_u64(stored) ?? fallback
+}
+
+/// An empty value is `.None`.
+priv fn Fields.text(f: Fields, name: str) -> Option<str> {
+    let stored = f.values.get_cloned(name)?
+    if stored.is_empty() { .None } else { .Some(stored) }
+}
+
+priv fn load_settings(mut c: Connection) -> Settings needs { std.sys.Fs } fails { Error } {
+    let f = Fields { values: Map.new() }
+    for row in query(mut c, "SELECT name, value FROM settings", [])? {
+        let cells = cells_of(row)
+        let name = cells.text()?
+        f.values.insert(move name, cells.text()?)
+    }
+    settings_of(f)
+}
+
+priv fn settings_of(f: Fields) -> Settings {
+    let d = Settings {}
+    let styles = d.polish.styles
+    Settings {
+        setup: f.one_of("setup", SetupStep.values(), d.setup)
+        keys: KeySettings {
+            key: f.one_of("keys.key", TriggerKey.values(), d.keys.key)
+            hold_ms: f.number("keys.hold_ms", d.keys.hold_ms)
+            double_press_ms: f.number("keys.double_press_ms", d.keys.double_press_ms)
+            short_press: f.one_of("keys.short_press", ShortPress.values(), d.keys.short_press)
+        }
+        speech: SpeechSettings {
+            microphone: f.text("speech.microphone")
+            language: f.text("speech.language")
+            engine: f.one_of("speech.engine", moustache.Engine.values(), d.speech.engine)
+            remove_fillers: f.flag("speech.remove_fillers", d.speech.remove_fillers)
+        }
+        polish: PolishSettings {
+            enabled: f.flag("polish.enabled", d.polish.enabled)
+            styles: moustache.text.Styles {
+                work_chat: f.one_of("polish.work_chat", moustache.text.Style.values(), styles.work_chat)
+                email: f.one_of("polish.email", moustache.text.Style.values(), styles.email)
+                notes: f.one_of("polish.notes", moustache.text.Style.values(), styles.notes)
+                code: f.one_of("polish.code", moustache.text.Style.values(), styles.code)
+                other: f.one_of("polish.other", moustache.text.Style.values(), styles.other)
+            }
+        }
+        paste: PasteSettings {
+            into: f.one_of("paste.into", PasteInto.values(), d.paste.into)
+            restore_clipboard: f.flag("paste.restore_clipboard", d.paste.restore_clipboard)
+            restore_delay_ms: f.number("paste.restore_delay_ms", d.paste.restore_delay_ms)
+        }
+        bar: BarSettings {
+            edge: f.one_of("bar.edge", BarEdge.values(), d.bar.edge)
+            anchor_permille: std.num.min(f.number("bar.anchor_permille", d.bar.anchor_permille), 1_000)
+            stays: f.flag("bar.stays", d.bar.stays)
+        }
+        meetings: MeetingSettings {
+            offer_on_call: f.flag("meetings.offer_on_call", d.meetings.offer_on_call)
+            remove_echo: f.flag("meetings.remove_echo", d.meetings.remove_echo)
+            follow_teams_mute: f.flag("meetings.follow_teams_mute", d.meetings.follow_teams_mute)
+            language: f.text("meetings.language")
+            check_again: f.flag("meetings.check_again", d.meetings.check_again)
+            correct_terms: f.flag("meetings.correct_terms", d.meetings.correct_terms)
+            stop_with_call: f.flag("meetings.stop_with_call", d.meetings.stop_with_call)
+            stop_after_silence_s:
+                std.num.clamp(f.number("meetings.stop_after_silence_s", d.meetings.stop_after_silence_s), 15, 600)
+        }
+        check_for_updates: f.flag("check_for_updates", d.check_for_updates)
+    }
+}
+
+/// The rows of `s`. `settings_of` reads the same names; a test compares the two.
+priv fn setting_rows(s: Settings) -> Vec<(str, str)> {
+    let styles = s.polish.styles
+    [
+        ("setup", name_of(s.setup)),
+        ("keys.key", name_of(s.keys.key)),
+        ("keys.hold_ms", "${s.keys.hold_ms}"),
+        ("keys.double_press_ms", "${s.keys.double_press_ms}"),
+        ("keys.short_press", name_of(s.keys.short_press)),
+        ("speech.microphone", s.speech.microphone.clone() ?? ""),
+        ("speech.language", s.speech.language.clone() ?? ""),
+        ("speech.engine", name_of(s.speech.engine)),
+        ("speech.remove_fillers", "${s.speech.remove_fillers}"),
+        ("polish.enabled", "${s.polish.enabled}"),
+        ("polish.work_chat", name_of(styles.work_chat)),
+        ("polish.email", name_of(styles.email)),
+        ("polish.notes", name_of(styles.notes)),
+        ("polish.code", name_of(styles.code)),
+        ("polish.other", name_of(styles.other)),
+        ("paste.into", name_of(s.paste.into)),
+        ("paste.restore_clipboard", "${s.paste.restore_clipboard}"),
+        ("paste.restore_delay_ms", "${s.paste.restore_delay_ms}"),
+        ("bar.edge", name_of(s.bar.edge)),
+        ("bar.anchor_permille", "${s.bar.anchor_permille}"),
+        ("bar.stays", "${s.bar.stays}"),
+        ("meetings.offer_on_call", "${s.meetings.offer_on_call}"),
+        ("meetings.remove_echo", "${s.meetings.remove_echo}"),
+        ("meetings.follow_teams_mute", "${s.meetings.follow_teams_mute}"),
+        ("meetings.language", s.meetings.language.clone() ?? ""),
+        ("meetings.check_again", "${s.meetings.check_again}"),
+        ("meetings.correct_terms", "${s.meetings.correct_terms}"),
+        ("meetings.stop_with_call", "${s.meetings.stop_with_call}"),
+        ("meetings.stop_after_silence_s", "${s.meetings.stop_after_silence_s}"),
+        ("check_for_updates", "${s.check_for_updates}"),
+    ]
+}
+
+priv fn save_settings(mut c: Connection, s: Settings) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c => write_settings(mut c, s)? }?
+}
+
+priv fn write_settings(mut c: Connection, s: Settings) needs { std.sys.Fs } fails { Error } {
+    for (name, value) in setting_rows(s) {
+        let _ = change(mut c, """
+            INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value
+            """, [text(name), text(value)])?
+    }
+}

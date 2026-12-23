@@ -1,0 +1,52 @@
+namespace moustache.speech
+
+priv fn sample_pieces() -> Pieces {
+    Pieces.from_tokens("""
+        <unk> 0
+        <blk> 1
+        ▁A 10
+        ▁Av 11
+        ▁v 12
+        b 20
+        re 21
+        sch 22
+        an 23
+        con 24
+        nij 25
+        ders 26
+        er 32
+        ▁Da 27
+        isu 28
+        gi 29
+        ▁S 30
+        SL 31
+        """)
+}
+
+test "a name is spelled with the fewest pieces" {
+    let pieces = sample_pieces()
+    assert pieces.spell("Abresch") == .Some("▁A b re sch")
+    assert pieces.spell("Avancon") == .Some("▁Av an con")
+    assert pieces.spell("Snijders") == .Some("▁S nij ders")
+}
+
+test "a word with an unknown capital is spelled in small letters" {
+    assert sample_pieces().spell("Vaner") == .Some("▁v an er")
+}
+
+test "each word of a phrase starts with the word mark" {
+    assert sample_pieces().spell("Daisugi SSL") == .Some("▁Da isu gi ▁S SL")
+}
+
+test "a phrase that the pieces cannot spell is skipped" {
+    let pieces = sample_pieces()
+    assert pieces.spell_all(["Abresch", "Zyzzyva", "Avancon", "Snijders"])
+        == .Some("▁A b re sch\n▁Av an con\n▁S nij ders")
+    assert pieces.spell_all(["Zyzzyva"]) == .None
+    assert pieces.spell_all(["", "  "]) == .None
+}
+
+test "special pieces are never used" {
+    assert Pieces.from_tokens("<unk> 0\n▁< 1\nunk 2\n> 3\n").spell("<unk>") == .Some("▁< unk >")
+    assert Pieces.from_tokens("").spell("a") == .None
+}

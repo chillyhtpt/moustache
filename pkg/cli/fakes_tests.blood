@@ -1,0 +1,85 @@
+/// Services in memory for the tests of complete commands.
+namespace moustache.cli
+
+/// Gives the texts one after the other, and then the last one again. `broken` is an engine that always fails.
+layer Recognizer.Scripted(texts: Vec<str>, broken: Option<moustache.Engine>): moustache.Recognizer {
+    let next: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn transcribe(engine: moustache.Engine, _samples: [f32], _language: Option<str>, _hints: [str]) -> moustache.Heard fails { moustache.SpeechError } {
+        if broken == .Some(engine) { fail .Engine { detail: "no memory" } }
+        let at = next.with { mut n =>
+            let now = n
+            n += 1
+            now
+        }
+        moustache.Heard { text: texts[std.num.min(at, texts.len() - 1)].clone() }
+    }
+}
+
+/// Repeats the last line of the transcript as one note with its source.
+layer Polisher.LastLine: moustache.Polisher {
+    fn rewrite(_instructions: str, text: str, _most_tokens: u64) -> str fails { moustache.SpeechError } {
+        let last = ""
+        for line in text.lines() { last = line.clone() }
+        let end = std.text.find_sub_in(last, 0, last.len(), "]") ?? 0
+        "## Decisions\n- ${last[end + 1..]} ${last[..end + 1]}"
+    }
+}
+
+/// Fixed turns. The voiceprint is [1, 0] for sound that starts above zero, and [0, 1] for other sound.
+layer Speakers.Scripted(turns_of_file: Vec<moustache.speech.SpeakerTurn>): moustache.speech.Speakers {
+    fn turns(_samples: [f32], _count: moustache.speech.SpeakerCount) -> Vec<moustache.speech.SpeakerTurn> fails { moustache.SpeechError } { turns_of_file.clone() }
+    fn voiceprint(samples: [f32]) -> Option<Vec<f32>> fails { moustache.SpeechError } {
+        if samples.is_empty() { return .None }
+        .Some(if samples[0] > 0.0 { [1.0, 0.0] } else { [0.0, 1.0] })
+    }
+    fn unload_if_idle() -> moustache.speech.EngineState { .Unloaded }
+    fn unload() {}
+}
+
+layer Engines.Ready: Engines {
+    fn prepare(_engine: moustache.Engine) fails { moustache.SpeechError } {}
+    fn processor(_engine: moustache.Engine) -> str { "cpu" }
+    fn release() {}
+}
+
+/// Answers each child of `bench` with this exit status.
+layer Process.Exits(status: u8): std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: std.sys.Exit.Code { code: status }, stdout: "", stderr: "a reason", elapsed_ms: 1_500 }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/opt/moustache-cli" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv const EVERY_MODEL: [moustache.speech.ModelId; 4] = [.Gemma, .Parakeet, .Segmentation, .Voiceprint]
+
+priv fn test_home() -> Home { Home { root: "/home/moustache" } }
+
+/// Two seconds of sound above zero and then two seconds below zero, at 16 kHz.
+priv fn write_two_voices(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let samples: Vec<f32> = [(if i < 32_000 { 0.2 } else { -0.2 }) for i in 0..64_000u64]
+    std.sys.Fs.write(path, wave_file(16_000, 1, samples))?
+}
+
+priv fn two_turns() -> Vec<moustache.speech.SpeakerTurn> {
+    [moustache.speech.SpeakerTurn { start_ms: 0, end_ms: 2_000, voice: 0 }, moustache.speech.SpeakerTurn { start_ms: 2_000, end_ms: 4_000, voice: 1 }]
+}
+
+/// Runs a command line as `main` does.
+priv fn run_words(args: Vec<str>) -> u8 needs { Tools } {
+    match move (try parse_line(args)) { .Ok(line) => run(line, test_home()), .Err(usage) => cli.report(usage) }
+}
+
+/// A computer without a network.
+layer moustache.Fetch.None: moustache.Fetch {
+    fn open(_url: str, _from: u64) -> u64 fails { moustache.FetchError } { fail .Offline }
+    fn read(mut out: Vec<u8>) -> u64 fails { moustache.FetchError } {
+        let _ = out.len()
+        fail .Offline
+    }
+    fn close() {}
+}

@@ -1,0 +1,33 @@
+namespace moustache.text
+
+priv const NOON: Moment = Moment { year: 2026, month: 3, day: 9, hour: 7, minute: 5 }
+
+priv fn expanded(spoken: str, trigger: str, expansion: str, clipboard: str) -> str {
+    let snippets = [Snippet { trigger: trigger.clone(), expansion: expansion.clone() }]
+    expand_snippet(spoken, snippets, NOON, clipboard) ?? "(none)"
+}
+
+test "a snippet fills in the date, the time and the clipboard" {
+    assert expanded("Clip Note", "clip note", "[{{date}} {{time}}] {{clipboard}}", "hello world")
+        == "[2026-03-09 07:05] hello world"
+}
+
+test "a trigger works with the period of the recognizer" {
+    assert expanded(" Clip note. ", "clip note", "ok", "") == "ok"
+}
+
+test "a trigger with accents works in any case" {
+    assert expanded("COÖRDINAAT ÉÉN", "coördinaat één", "52.3, 4.7", "") == "52.3, 4.7"
+}
+
+test "a trigger inside a longer sentence does nothing" {
+    assert expanded("please clip note this", "clip note", "x", "") == "(none)"
+}
+
+test "an empty phrase and an empty trigger do nothing" {
+    assert expanded("...", "", "x", "") == "(none)"
+}
+
+test "clipboard text is not expanded again" {
+    assert expanded("go", "go", "{{clipboard}}", "{{date}}") == "{{date}}"
+}

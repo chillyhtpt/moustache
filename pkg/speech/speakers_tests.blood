@@ -1,0 +1,29 @@
+namespace moustache.speech
+
+test "the number of speakers is fixed only when it is known" {
+    assert cluster_settings(.Unknown).num_clusters == -1
+    assert cluster_settings(.Exactly(0)).num_clusters == -1
+    assert cluster_settings(.Exactly(3)).num_clusters == 3
+    assert cluster_settings(.Unknown).threshold == 0.5
+}
+
+test "a voiceprint gets the length 1" {
+    let v: Vec<f32> = [3.0, 4.0]
+    assert make_unit_length(mut v)
+    assert (v[0] - 0.6).abs() < 0.000001
+    assert (v[1] - 0.8).abs() < 0.000001
+}
+
+test "a voiceprint without a length is refused" {
+    let zeros: Vec<f32> = [0.0, 0.0]
+    assert !make_unit_length(mut zeros)
+    let broken: Vec<f32> = [std.f32.NAN, 1.0]
+    assert !make_unit_length(mut broken)
+    let endless: Vec<f32> = [std.f32.INFINITY, 1.0]
+    assert !make_unit_length(mut endless)
+}
+
+test "a turn is given in milliseconds" {
+    assert turn_of(SpeakerSegment { start: 1.25, end: 2.5, speaker: 1, confidence: 0.0 })
+        == SpeakerTurn { start_ms: 1_250, end_ms: 2_500, voice: 1 }
+}

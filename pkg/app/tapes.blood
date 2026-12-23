@@ -1,0 +1,113 @@
+/// The sound of each dictation in memory, and the parts of it that already have words.
+///
+/// The recorder adds samples. The speech worker takes the parts that are complete, also while the user still speaks,
+/// so a long dictation has little work left at its end.
+namespace moustache.app
+
+/// One part that needs words.
+pub struct Part { pub at: u64, pub samples: Vec<f32>, pub start_ms: u64 }
+
+priv struct Tape {
+    id: u64
+    samples: Vec<f32> = []
+    windower: moustache.flow.Windower
+    /// The samples that the windower saw.
+    framed: u64 = 0
+    windows: Vec<moustache.flow.Window> = []
+    /// The words of the first windows, in order.
+    heard: Vec<moustache.Heard> = []
+}
+
+/// Whether the recorder found a new part.
+@derive(Copy, Eq, Show)
+pub enum Parts { Same, More }
+
+pub shareable service Tapes {
+    /// `engine` decides how long a part can be.
+    fn open(id: u64, engine: moustache.Engine)
+    fn add(id: u64, samples: [f32]) -> Parts
+    /// Makes the last part, and gives the length of the recording.
+    fn finish(id: u64) -> std.time.Duration
+    /// The first part without words. `None` when each part has words.
+    fn next_part(id: u64) -> Option<Part>
+    fn keep_words(id: u64, part: u64, heard: moustache.Heard)
+    /// The words of the complete recording.
+    fn words(id: u64) -> moustache.Heard
+    fn drop(id: u64)
+}
+
+pub layer Tapes.InMemory: Tapes {
+    let tapes: std.sync.Mutex<Vec<Tape>> = std.sync.Mutex.new([])
+
+    fn open(id: u64, engine: moustache.Engine) {
+        tapes.with { mut all => all.push(Tape { id, windower: moustache.flow.Windower.new(moustache.flow.WindowLimits.of(engine)) }) }
+    }
+    fn add(id: u64, samples: [f32]) -> Parts {
+        tapes.with { mut all => if place_of(all, id) is .Some(i) { all[i].add(samples) } else { Parts.Same } }
+    }
+    fn finish(id: u64) -> std.time.Duration {
+        tapes.with { mut all => if place_of(all, id) is .Some(i) { all[i].finish() } else { std.time.millis(0) } }
+    }
+    fn next_part(id: u64) -> Option<Part> {
+        tapes.with { mut all => if place_of(all, id) is .Some(i) { all[i].next_part() } else { Option<Part>.None } }
+    }
+    fn keep_words(id: u64, part: u64, heard: moustache.Heard) {
+        tapes.with { mut all =>
+            // A stopped job can answer late, after another job did the same part.
+            if place_of(all, id) is .Some(i) && all[i].heard.len() == part { all[i].heard.push(heard.clone()) }
+        }
+    }
+    fn words(id: u64) -> moustache.Heard {
+        tapes.with { mut all => if place_of(all, id) is .Some(i) { all[i].words() } else { moustache.Heard { text: "" } } }
+    }
+    fn drop(id: u64) { tapes.with { mut all => all.retain { tape => tape.id != id } } }
+}
+
+priv fn place_of(tapes: [Tape], id: u64) -> Option<u64> { tapes.find_index { tape => tape.id == id } }
+
+priv fn Tape.add(mut t: Tape, samples: [f32]) -> Parts {
+    let before = t.windows.len()
+    for sample in samples { t.samples.push(sample) }
+    while t.framed + moustache.flow.FRAME <= t.samples.len() { t.push_frame(t.framed + moustache.flow.FRAME) }
+    if t.windows.len() > before { .More } else { .Same }
+}
+
+priv fn Tape.push_frame(mut t: Tape, end: u64) {
+    let frame = t.samples[t.framed..end].to_vec()
+    t.framed = end
+    if t.windower.push(frame, moustache.flow.voice_of(frame)) is .Some(window) { t.windows.push(window) }
+}
+
+priv fn Tape.finish(mut t: Tape) -> std.time.Duration {
+    if t.framed < t.samples.len() { t.push_frame(t.samples.len()) }
+    if t.windower.finish() is .Some(window) { t.windows.push(window) }
+    std.time.millis(ms_of(t.samples.len()).to_i64())
+}
+
+priv fn Tape.next_part(t: Tape) -> Option<Part> {
+    let at = t.heard.len()
+    if at >= t.windows.len() { return .None }
+    let window = t.windows[at]
+    .Some(Part { at, samples: t.samples[window.start..window.end].to_vec(), start_ms: ms_of(window.start) })
+}
+
+/// Two parts share some sound, so words at a cut can be there twice.
+priv fn Tape.words(t: Tape) -> moustache.Heard {
+    let out = moustache.Heard { text: "" }
+    let texts: Vec<moustache.text.Window> = []
+    for i in 0..t.heard.len() {
+        let heard = t.heard[i].clone()
+        let offset = ms_of(t.windows[i].start)
+        let known_until = if out.words.is_empty() { 0 } else { out.words[out.words.len() - 1].end_ms }
+        for word in heard.words {
+            if word.start_ms + offset < known_until { continue }
+            out.words.push(moustache.Word { text: word.text.clone(), start_ms: word.start_ms + offset, end_ms: word.end_ms + offset })
+        }
+        if out.language.is_none() { out.language = heard.language.clone() }
+        texts.push(moustache.text.Window { text: heard.text.clone(), end: t.windows[i].cut })
+    }
+    out.text = moustache.text.join_windows(texts)
+    out
+}
+
+pub fn ms_of(samples: u64) -> u64 { samples * 1_000 / moustache.SAMPLE_RATE }

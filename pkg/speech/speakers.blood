@@ -1,0 +1,168 @@
+/// Who speaks when, and what a voice looks like: pyannote segmentation and CAM++ through sherpa-onnx.
+/// `moustache.flow` joins short turns, merges voices and finds the names.
+namespace moustache.speech
+
+@derive(Copy, Eq, Show)
+pub enum SpeakerCount { Unknown, Exactly(i32) }
+
+/// One turn as the model gives it. `voice` is a number inside one recording.
+@derive(Copy, Eq, Show)
+pub struct SpeakerTurn { pub start_ms: u64, pub end_ms: u64, pub voice: u64 }
+
+@derive(Eq)
+pub struct SpeakersConfig {
+    /// Path of the pyannote segmentation model.
+    pub segmentation: str
+    /// Path of the CAM++ voiceprint model.
+    pub voiceprint: str
+    /// Processor threads. See `recognition_threads`.
+    pub threads: i32 = 2
+    /// The models leave the memory after this time without a request.
+    pub idle_ns: u64 = 420_000_000_000
+}
+
+pub shareable service Speakers {
+    /// The turns in order of time. No sound gives no turns.
+    fn turns(samples: [f32], count: SpeakerCount) -> Vec<SpeakerTurn> fails { moustache.SpeechError }
+    /// A vector of length 1 for the voice in `samples`. `None` when the sound is too short.
+    fn voiceprint(samples: [f32]) -> Option<Vec<f32>> fails { moustache.SpeechError }
+    /// Call it from time to time. It unloads models that were idle for `SpeakersConfig.idle_ns`.
+    fn unload_if_idle() -> EngineState
+    fn unload()
+}
+
+@derive(Copy)
+priv struct SpeakersSlot { diarizer: Option<Handle> = .None, extractor: Option<Handle> = .None, used_ns: u64 = 0 }
+
+pub layer Speakers.Live(config: SpeakersConfig): Speakers needs { Sherpa, std.sys.Fs, std.sys.Clock } {
+    let slot: std.sync.Mutex<SpeakersSlot> = std.sync.Mutex.new(SpeakersSlot {})
+    defer release_speakers(slot)
+
+    fn turns(samples: [f32], count: SpeakerCount) -> Vec<SpeakerTurn> fails { moustache.SpeechError } {
+        if samples.is_empty() { return [] }
+        slot.with_try { mut s =>
+            s.used_ns = std.sys.Clock.now()
+            defer s.used_ns = std.sys.Clock.now()
+            find_turns(ready_diarizer(mut s, config)?, config, samples, count)?
+        }
+    }
+    fn voiceprint(samples: [f32]) -> Option<Vec<f32>> fails { moustache.SpeechError } {
+        if samples.is_empty() { return .None }
+        slot.with_try { mut s =>
+            s.used_ns = std.sys.Clock.now()
+            defer s.used_ns = std.sys.Clock.now()
+            print_voice(ready_extractor(mut s, config)?, samples)?
+        }
+    }
+    fn unload_if_idle() -> EngineState {
+        slot.with { mut s =>
+            if is_idle(s.used_ns, std.sys.Clock.now(), config.idle_ns) { delete_speakers(mut s) }
+            if s.diarizer is .None && s.extractor is .None { EngineState.Unloaded } else { EngineState.Loaded }
+        }
+    }
+    fn unload() { slot.with { mut s => delete_speakers(mut s) } }
+}
+
+priv fn release_speakers(slot: std.sync.Mutex<SpeakersSlot>) needs { Sherpa } { slot.with { mut s => delete_speakers(mut s) } }
+
+priv fn delete_speakers(mut slot: SpeakersSlot) needs { Sherpa } {
+    if slot.diarizer is .Some(d) { Sherpa.diarizer_delete(d) }
+    if slot.extractor is .Some(e) { Sherpa.voiceprint_delete(e) }
+    slot.diarizer = .None
+    slot.extractor = .None
+}
+
+priv fn cluster_settings(count: SpeakerCount) -> ClusterSettings {
+    let fixed = match count { .Exactly(n) if n > 0 => n, _ => -1 }
+    ClusterSettings { num_clusters: fixed, threshold: 0.5, compute_confidence: 0 }
+}
+
+priv fn voiceprint_model(model: CText, threads: i32) -> VoiceprintModel {
+    VoiceprintModel { model, num_threads: threads, debug: 0, provider: CText.of(c"cpu") }
+}
+
+priv fn diarization_settings(segmentation: CText, voiceprint: CText, threads: i32, count: SpeakerCount) -> DiarizationSettings {
+    DiarizationSettings {
+        segmentation: SegmentationModel {
+            pyannote: PyannoteModel { model: segmentation, window_shift_ratio: 0.0 },
+            num_threads: threads, debug: 0, provider: CText.of(c"cpu"),
+        },
+        embedding: voiceprint_model(voiceprint, threads),
+        clustering: cluster_settings(count),
+        min_duration_on: 0.25,
+        min_duration_off: 0.3,
+    }
+}
+
+priv fn ready_diarizer(mut slot: SpeakersSlot, config: SpeakersConfig) -> Handle
+    needs { Sherpa, std.sys.Fs } fails { moustache.SpeechError } {
+    if slot.diarizer is .Some(d) { return d }
+    require_filled(config.segmentation)?
+    require_filled(config.voiceprint)?
+    let made = provide { std.mem.Arena } {
+        Sherpa.diarizer_create(diarization_settings(c_field(config.segmentation)?, c_field(config.voiceprint)?, config.threads, .Unknown))
+    }
+    let diarizer = made ?? { fail .Engine { detail: "sherpa-onnx cannot open the speaker models" } }
+    if Sherpa.diarizer_sample_rate(diarizer) != moustache.SAMPLE_RATE.to_i32() {
+        Sherpa.diarizer_delete(diarizer)
+        fail .Engine { detail: "the speaker model has a different sample rate" }
+    }
+    slot.diarizer = .Some(diarizer)
+    diarizer
+}
+
+priv fn ready_extractor(mut slot: SpeakersSlot, config: SpeakersConfig) -> Handle
+    needs { Sherpa, std.sys.Fs } fails { moustache.SpeechError } {
+    if slot.extractor is .Some(e) { return e }
+    require_filled(config.voiceprint)?
+    let made = provide { std.mem.Arena } {
+        Sherpa.voiceprint_create(voiceprint_model(c_field(config.voiceprint)?, std.num.min(config.threads, 2)))
+    }
+    let extractor = made ?? { fail .Engine { detail: "sherpa-onnx cannot open the voiceprint model" } }
+    slot.extractor = .Some(extractor)
+    extractor
+}
+
+priv fn find_turns(diarizer: Handle, config: SpeakersConfig, samples: [f32], count: SpeakerCount) -> Vec<SpeakerTurn>
+    needs { Sherpa } fails { moustache.SpeechError } {
+    // The library reads only the cluster settings here.
+    Sherpa.diarizer_configure(diarizer, diarization_settings(CText {}, CText {}, config.threads, count))
+    let result = Sherpa.diarizer_process(diarizer, samples, samples.len().to_i32()) ?? {
+        fail .Engine { detail: "sherpa-onnx cannot find the speakers" }
+    }
+    defer Sherpa.diarized_delete(result)
+    let found = std.num.max(Sherpa.diarized_count(result), 0).to_u64()
+    if found == 0 { return [] }
+    let sorted = Sherpa.diarized_sorted(result) ?? { return [] }
+    defer Sherpa.diarized_segments_delete(sorted)
+    let segments = [SpeakerSegment { start: 0.0, end: 0.0, speaker: 0, confidence: 0.0 } for _ in 0..found]
+    let _ = Sherpa.copy_segments(mut segments, sorted, std.ffi.CSize.from_u64(found * std.mem.size_of<SpeakerSegment>()))
+    [turn_of(s) for s in segments]
+}
+
+priv fn turn_of(s: SpeakerSegment) -> SpeakerTurn {
+    SpeakerTurn { start_ms: to_ms(s.start.to_f64()), end_ms: to_ms(s.end.to_f64()), voice: std.num.max(s.speaker, 0).to_u64() }
+}
+
+priv fn print_voice(extractor: Handle, samples: [f32]) -> Option<Vec<f32>> needs { Sherpa } fails { moustache.SpeechError } {
+    let stream = Sherpa.voiceprint_stream(extractor) ?? { fail .Engine { detail: "sherpa-onnx cannot start a voiceprint" } }
+    defer Sherpa.online_delete(stream)
+    Sherpa.online_accept(stream, moustache.SAMPLE_RATE.to_i32(), samples, samples.len().to_i32())
+    Sherpa.online_finish(stream)
+    if Sherpa.voiceprint_ready(extractor, stream) == 0 { return .None }
+    let values = Sherpa.voiceprint_compute(extractor, stream) ?? { fail .Engine { detail: "sherpa-onnx cannot make the voiceprint" } }
+    defer Sherpa.voiceprint_free(values)
+    let print = floats_of(values, std.num.max(Sherpa.voiceprint_dim(extractor), 0).to_u64())
+    if !make_unit_length(mut print) { fail .Engine { detail: "the voiceprint is empty" } }
+    .Some(print)
+}
+
+/// Gives the vector the length 1. False when its length is zero or not a number.
+priv fn make_unit_length(mut v: [f32]) -> bool {
+    let sum: f64 = 0.0
+    for x in v { sum += x.to_f64() * x.to_f64() }
+    let length = sum.sqrt()
+    if !(length > 0.0) || length.is_infinite() { return false }
+    for x in mut v { x = (x.to_f64() / length).to_f32() }
+    true
+}

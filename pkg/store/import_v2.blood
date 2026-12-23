@@ -1,0 +1,382 @@
+/// The one-time import from version 2.
+///
+/// The engine here can read a version 2 file but not write it, so version 3 has its own file. The import
+/// reads a private copy. The original is never open for writing, and the user can go back to version 2.
+/// All rows and the mark "import done" are one transaction: after a crash the next start does it again.
+namespace moustache.store
+
+@derive(Copy, Eq)
+pub enum ImportResult {
+    Imported(ImportReport)
+    /// An earlier start did the import.
+    AlreadyDone
+    /// There is no version 2 file. A later start looks again.
+    NoFile
+}
+
+/// What the import added. Data that version 3 already has stays, and is not in these numbers.
+@derive(Copy, Eq, Show)
+pub struct ImportReport {
+    pub dictations: u64 = 0
+    pub meetings: u64 = 0
+    pub segments: u64 = 0
+    pub voices: u64 = 0
+    pub terms: u64 = 0
+    pub snippets: u64 = 0
+    pub rules: u64 = 0
+    /// Words that version 2 noticed but did not learn yet. They are not imported.
+    pub open_suggestions: u64 = 0
+}
+
+/// Moustache 2.4.9, the last version 2, applied this number of schema steps.
+priv const V2_SCHEMA: u64 = 7
+priv const V2_SOURCE: str = "v2"
+
+priv fn import_v2(mut c: Connection, path: str, now: std.time.Timestamp) -> ImportResult needs { std.sys.Fs } fails { Error } {
+    let copy = match c.place { .File(own) => "$own.import", .Memory => "$path.import" }
+    // A crash in an earlier import can leave a copy. It holds private text.
+    remove_copy(copy)?
+    if query(mut c, "SELECT source FROM imports WHERE source = ?", [text(V2_SOURCE)])?.len() > 0 { return .AlreadyDone }
+    if !(try { std.sys.Fs.exists(path)? } catch { _ => fail .Disk }) { return .NoFile }
+    defer { let _ = try remove_copy(copy) }
+    copy_database(path, copy)?
+    let v2 = try { bsqlite.Database.open(copy)? } catch { e => fail error_of(e) }
+    defer bsqlite.Database.close(move v2)
+    require_v2_schema(mut v2)?
+    let report = in_transaction(mut c) { mut c =>
+        let done = import_all(mut c, mut v2, now)?
+        let _ = change(mut c, "INSERT INTO imports (source, at_ms) VALUES (?, ?)", [text(V2_SOURCE), time(now)])?
+        done
+    }?
+    .Imported(report)
+}
+
+/// Copies the file and its write-ahead log. The log can hold the last dictations when version 2 did not
+/// close correctly. The `-shm` file is only an index, and the reader makes its own.
+priv fn copy_database(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    let unchanged = try {
+        let before = database_stats(from)?
+        let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+        if before.len() == 2 { let _ = std.sys.Fs.copy_file_with("$from-wal", "$to-wal", std.sys.CopyOptions {})? }
+        database_stats(from)? == before
+    } catch { _ => fail .Disk }
+    // Version 2 wrote during the copy, so the copy can be a mix of two states.
+    if !unchanged { fail .Busy }
+}
+
+/// The database file, and its log when there is one.
+priv fn database_stats(path: str) -> Vec<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stats = [std.sys.Fs.stat(path)?]
+    if std.sys.Fs.exists("$path-wal")? { stats.push(std.sys.Fs.stat("$path-wal")?) }
+    stats
+}
+
+priv fn remove_copy(copy: str) needs { std.sys.Fs } fails { Error } {
+    for file in [copy.clone(), "$copy-wal", "$copy-shm"] {
+        try { if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? } } catch { _ => fail .Disk }
+    }
+}
+
+priv fn read_v2(mut v2: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { Error } {
+    try {
+        let bsqlite.RowSet { rows, .. } = v2.query_params(sql, params)?
+        rows
+    } catch { e => fail error_of(e) }
+}
+
+priv fn require_v2_schema(mut v2: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let found = user_version(mut v2)?
+    if found < V2_SCHEMA { fail .OlderVersion }
+    if found > V2_SCHEMA { fail .NewerVersion }
+}
+
+priv fn import_all(mut c: Connection, mut v2: bsqlite.Database, now: std.time.Timestamp) -> ImportReport needs { std.sys.Fs } fails { Error } {
+    import_settings(mut c, mut v2)?
+    let terms = import_terms(mut c, mut v2)?
+    let snippets = import_snippets(mut c, mut v2)?
+    let rules = import_rules(mut c, mut v2)?
+    let dictations = import_dictations(mut c, mut v2)?
+    let voices_before = load_voices(mut c)?.len()
+    let voice_ids = import_voices(mut c, mut v2, now)?
+    let voices = load_voices(mut c)?.len() - voices_before
+    let meetings: u64 = 0
+    let segments: u64 = 0
+    for row in read_v2(mut v2, "SELECT id FROM meetings ORDER BY created_at, id", [])? {
+        let cells = cells_of(row)
+        segments += import_meeting(mut c, mut v2, cells.int()?, voice_ids)?
+        meetings += 1
+    }
+    let open_suggestions = read_v2(mut v2, "SELECT id FROM learned_candidates WHERE promoted = 0", [])?.len()
+    ImportReport { dictations, meetings, segments, voices, terms, snippets, rules, open_suggestions }
+}
+
+/// Version 2 stored seconds.
+fn Cells.maybe_seconds(mut c: Cells) -> Option<std.time.Timestamp> fails { Error } {
+    let .Some(s) = c.maybe_int()? else { return .None }
+    if s > std.i64.MAX / 1_000_000_000 || s < std.i64.MIN / 1_000_000_000 { fail .Damaged }
+    .Some(std.time.Timestamp { ns: s * 1_000_000_000 })
+}
+
+fn Cells.seconds(mut c: Cells) -> std.time.Timestamp fails { Error } {
+    let .Some(t) = c.maybe_seconds()? else { fail .Damaged }
+    t
+}
+
+/// The oldest dictation first, a part at a time, because the history has no limit.
+priv const PAGE: u64 = 500
+
+priv fn import_dictations(mut c: Connection, mut v2: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let done: u64 = 0
+    let last = std.i64.MIN
+    while true {
+        let rows = read_v2(mut v2, """
+            SELECT id, created_at, app_name, bundle_or_exe, browser_domain, mode, stt_provider, language, raw_text, final_text,
+                   polish_note, llm_provider, audio_ms, stt_ms, llm_ms, paste_ms
+            FROM history WHERE id > ? ORDER BY id LIMIT ?
+            """, [int(last), count(PAGE)])?
+        for row in rows {
+            let cells = cells_of(row)
+            last = cells.int()?
+            let at = cells.seconds()?
+            let _ = insert_dictation(mut c, at, read_v2_dictation(mut cells)?)?
+            done += 1
+        }
+        if rows.len() < PAGE { break }
+    }
+    done
+}
+
+priv fn read_v2_dictation(mut cells: Cells) -> Dictation fails { Error } {
+    let app_name = cells.text()?
+    let executable = cells.text()?
+    Dictation {
+        app: if executable.is_empty() { app_name } else { executable }
+        domain: cells.maybe_text()?
+        started_by: if cells.text()? == "hands_free" { .HandsFree } else { .Hold }
+        engine: if cells.text()?.starts_with("parakeet") { .Some(.Parakeet) } else { .None }
+        language: known_language(cells.maybe_text()?)
+        heard: cells.text()?, written: cells.text()?
+        polish: .Some(v2_polish(cells.maybe_text()?, cells.maybe_text()?))
+        delivery: .None
+        audio_ms: cells.count()?, recognize_ms: cells.count()?, polish_ms: cells.count()?, paste_ms: cells.count()?
+    }
+}
+
+/// `note` is the sentence that version 2 showed when the AI step did not run.
+priv fn v2_polish(note: Option<str>, provider: Option<str>) -> moustache.Polish {
+    let .Some(why) = note else { return if provider is .Some(_) { .Applied } else { .Skipped(.TurnedOff) } }
+    if why.contains("still loading") { return .Skipped(.StillLoading) }
+    if why.contains("timeout") { return .Skipped(.TooSlow) }
+    .Skipped(.EngineFailed)
+}
+
+/// A term that version 3 already has stays as it is.
+priv fn import_terms(mut c: Connection, mut v2: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let done: u64 = 0
+    for row in read_v2(mut v2, "SELECT term, misspelling, pinned, uses FROM dictionary ORDER BY id", [])? {
+        let cells = cells_of(row)
+        let term = tidy_term(moustache.text.Term {
+            text: cells.text()?, misheard: cells.maybe_text()?, pinned: cells.flag()?, uses: cells.count()?,
+        })
+        if term.text.is_empty() || find_term(mut c, term.text, term.misheard)? is .Some(_) { continue }
+        let _ = insert_term(mut c, term)?
+        done += 1
+    }
+    for row in read_v2(mut v2, "SELECT term FROM dictionary_rejected", [])? {
+        let cells = cells_of(row)
+        let _ = change(mut c, "INSERT OR IGNORE INTO refused_terms (text) VALUES (?)", [text(cells.text()?)])?
+    }
+    done
+}
+
+priv fn import_snippets(mut c: Connection, mut v2: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let done: i64 = 0
+    for row in read_v2(mut v2, "SELECT trigger, expansion FROM snippets ORDER BY id", [])? {
+        let cells = cells_of(row)
+        done += change(mut c, "INSERT OR IGNORE INTO snippets (phrase, expansion) VALUES (?, ?)", [
+            text(cells.text()?), text(cells.text()?),
+        ])?
+    }
+    done.to_u64()
+}
+
+/// Version 3 has one engine for the AI step, so a rule keeps only whether the step runs.
+priv fn import_rules(mut c: Connection, mut v2: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let before = load_rules(mut c)?.len()
+    for row in read_v2(mut v2, """
+        SELECT id, match_kind, pattern, tone, cleanup_level = 'none' OR IFNULL(llm_preset_override, '') = 'off',
+               custom_prompt, vocabulary_boost, auto_enter, enabled, priority
+        FROM app_rules ORDER BY priority, id
+        """, [])? {
+        let cells = cells_of(row)
+        insert_rule(mut c, moustache.text.AppRule {
+            id: cells.text()?
+            kind: v2_rule_kind(cells.text()?)?
+            pattern: cells.text()?
+            style: moustache.text.Style.from_tone(cells.text()?)
+            cleanup: if cells.flag()? { .AsHeard } else { .Polish }
+            instructions: cells.text()?
+            vocabulary: list_or_empty(cells.text()?)
+            after_paste: if cells.flag()? { .PressEnter } else { .Nothing }
+            enabled: cells.flag()?
+            priority: cells.int()?
+        })?
+    }
+    load_rules(mut c)?.len() - before
+}
+
+/// Version 2 also ignored a list that it could not read.
+priv fn list_or_empty(json: str) -> Vec<str> { std.json.decode<Vec<str>>(json) catch { std.json.Bad { .. } => [] } }
+
+priv fn v2_rule_kind(name: str) -> moustache.text.RuleKind fails { Error } {
+    match name {
+        "domain" => .Domain
+        "bundle_or_exe" => .Executable
+        "app_name" => .AppName
+        _ => fail .Damaged
+    }
+}
+
+/// Returns the new id of each version 2 voice. A voice that version 3 already has keeps its own samples.
+priv fn import_voices(mut c: Connection, mut v2: bsqlite.Database, now: std.time.Timestamp) -> Map<i64, VoiceId> needs { std.sys.Fs } fails { Error } {
+    let ids: Map<i64, VoiceId> = Map.new()
+    let known = load_voices(mut c)?
+    for row in read_v2(mut v2, "SELECT id, name, is_self, embedding FROM speaker_profiles ORDER BY id", [])? {
+        let cells = cells_of(row)
+        let old = cells.int()?
+        let name = cells.text()?
+        let owner = owner_of(cells.flag()?)
+        let same = known.find_index { v => v.name.eq_ignore_ascii_case(name) || (owner is .Me && v.owner is .Me) }
+        if same is .Some(i) {
+            ids.insert(old, known[i].id)
+            continue
+        }
+        let id = VoiceId { raw: insert(mut c, "INSERT INTO voices (name, is_me, voiceprint, samples, changed_ms) VALUES (?, ?, ?, 0, ?)", [
+            text(name), flag(owner is .Me), floats(cells.floats()?), time(now),
+        ])? }
+        for sample in read_v2(mut v2, "SELECT embedding, duration_ms, created_at FROM speaker_samples WHERE profile_id = ? ORDER BY id", [int(old)])? {
+            let values = cells_of(sample)
+            add_sample(mut c, id, values.floats()?, values.count()?, values.seconds()?)?
+        }
+        ids.insert(old, id)
+    }
+    ids
+}
+
+/// Returns the number of segments.
+priv fn import_meeting(mut c: Connection, mut v2: bsqlite.Database, old: i64, voices: Map<i64, VoiceId>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows = read_v2(mut v2, """
+        SELECT created_at, user_notes, ai_notes, title, mode, status, source_kind, source_file, source_app, language, ended_at, duration_ms
+        FROM meetings WHERE id = ?
+        """, [int(old)])?
+    if rows.is_empty() { fail .Damaged }
+    let cells = cells_of(rows[0])
+    let at = cells.seconds()?
+    let user_notes = cells.text()?
+    let ai_notes = cells.maybe_text()? ?? ""
+    let id = insert_meeting(mut c, at, read_v2_meeting(mut cells, at)?, user_notes)?
+    let speakers = import_speakers(mut c, mut v2, old, id, voices)?
+    let segments = import_segments(mut c, mut v2, old, id, speakers)?
+    import_corrections(mut c, mut v2, old, segments)?
+    let notes = notes_from_markdown(ai_notes)
+    if notes.len() > 0 { write_ai_notes(mut c, id, notes)? }
+    segments.len()
+}
+
+/// Version 2 is not running now, so a meeting that it still records is a meeting that it lost.
+priv fn read_v2_meeting(mut cells: Cells, at: std.time.Timestamp) -> MeetingSummary fails { Error } {
+    let title = cells.text()?
+    let mode: MeetingMode = if cells.text()? == "in_person" { .InPerson } else { .OnlineCall }
+    let stage: Stage = if cells.text()? == "failed" { .Failed } else { .Ready }
+    let from_file = cells.text()? == "imported_file"
+    let file = cells.maybe_text()? ?? ""
+    let origin: Origin = if from_file { .File(file) } else { .Live }
+    let app = cells.maybe_text()?
+    let language = known_language(cells.maybe_text()?)
+    let ended_at = cells.maybe_seconds()?
+    let stored_ms = cells.maybe_int()?
+    let duration_ms = match (stored_ms, ended_at) {
+        (.Some(ms), _) => Option<u64>.Some(std.num.max(ms, 0).to_u64())
+        (.None, .Some(end)) => Option<u64>.Some(std.num.max(to_ms(end) - to_ms(at), 0).to_u64())
+        (.None, .None) => Option<u64>.None
+    }
+    MeetingSummary { title, mode, stage, origin, app, language, ended_at, duration_ms }
+}
+
+priv fn import_speakers(mut c: Connection, mut v2: bsqlite.Database, old: i64, id: EntryId, voices: Map<i64, VoiceId>) -> Map<i64, SpeakerId> needs { std.sys.Fs } fails { Error } {
+    let ids: Map<i64, SpeakerId> = Map.new()
+    for row in read_v2(mut v2, """
+        SELECT id, label, is_self, profile_id, match_confidence, embedding FROM meeting_speakers WHERE meeting_id = ? ORDER BY id
+        """, [int(old)])? {
+        let cells = cells_of(row)
+        let speaker = cells.int()?
+        let label = cells.text()?
+        let is_me = cells.flag()?
+        let voice = voices.get_cloned(cells.maybe_int()? ?? 0)
+        let person: Person = if is_me { .Me } else if voice is .Some(v) { .Known(v) } else { .Unknown }
+        let certainty: Certainty = if cells.text()? == "low" { .Low } else { .High }
+        ids.insert(speaker, add_speaker(mut c, id, NewSpeaker { label, person, certainty, voiceprint: cells.floats()? })?)
+    }
+    ids
+}
+
+priv fn import_segments(mut c: Connection, mut v2: bsqlite.Database, old: i64, id: EntryId, speakers: Map<i64, SpeakerId>) -> Map<i64, SegmentId> needs { std.sys.Fs } fails { Error } {
+    let ids: Map<i64, SegmentId> = Map.new()
+    for row in read_v2(mut v2, """
+        SELECT id, speaker_id, channel, start_ms, end_ms, IFNULL(raw_text, text), words_json, text, hidden
+        FROM meeting_segments WHERE meeting_id = ? ORDER BY id
+        """, [int(old)])? {
+        let cells = cells_of(row)
+        let segment = cells.int()?
+        let new = add_segment(mut c, id, NewSegment {
+            speaker: speakers.get_cloned(cells.maybe_int()? ?? 0)
+            channel: v2_channel(cells.maybe_text()?)
+            start_ms: cells.count()?, end_ms: cells.count()?, text: cells.text()?
+            words: read_words(cells.maybe_text()?)?
+        })?
+        change_one(mut c, "UPDATE segments SET text = ?, hidden = ? WHERE id = ?", [text(cells.text()?), flag(cells.flag()?), int(new.raw)])?
+        ids.insert(segment, new)
+    }
+    ids
+}
+
+priv fn v2_channel(name: Option<str>) -> Option<Channel> {
+    match name { .Some("mic") => .Some(.Microphone), .Some("remote") => .Some(.Call), _ => .None }
+}
+
+priv fn import_corrections(mut c: Connection, mut v2: bsqlite.Database, old: i64, segments: Map<i64, SegmentId>) needs { std.sys.Fs } fails { Error } {
+    for row in read_v2(mut v2, """
+        SELECT segment_id, old_text, new_text, source, applied FROM meeting_corrections WHERE meeting_id = ? ORDER BY id
+        """, [int(old)])? {
+        let cells = cells_of(row)
+        let .Some(segment) = segments.get_cloned(cells.int()?) else { continue }
+        let heard = cells.text()?
+        let written = cells.text()?
+        let source: CorrectionSource = match cells.text()? {
+            "llm" => .LanguageModel
+            "redecode" => .SecondRecognition
+            _ => .Terms
+        }
+        let _ = insert(mut c, "INSERT INTO corrections (segment_id, heard, written, source, applied) VALUES (?, ?, ?, ?, ?)", [
+            int(segment.raw), text(heard), text(written), text(name_of(source)), flag(cells.flag()?),
+        ])?
+    }
+}
+
+/// Version 2 stored its AI notes as short Markdown: headings, points and plain lines.
+priv fn notes_from_markdown(markdown: str) -> Vec<AiNote> {
+    let out: Vec<AiNote> = []
+    for line in std.text.lines(markdown) {
+        let plain = line.trim()
+        let mark = plain[0..plain.find(" ") ?? plain.len()].clone()
+        if mark.starts_with("#") && mark.replace("#", "").is_empty() {
+            let title = plain[mark.len()..plain.len()].trim()
+            if title.len() > 0 { out.push(AiNote { kind: .Heading, text: title }) }
+        } else if plain.starts_with("- ") || plain.starts_with("* ") {
+            out.push(AiNote { kind: .Point, text: plain[2..plain.len()].trim() })
+        } else if plain.len() > 0 {
+            out.push(AiNote { kind: .Paragraph, text: plain })
+        }
+    }
+    out
+}

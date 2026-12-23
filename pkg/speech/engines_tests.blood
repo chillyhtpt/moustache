@@ -1,0 +1,63 @@
+namespace moustache.speech
+
+/// Answers with the length of the message, so a test sees that the sound arrived.
+layer Gemma.Echo(reply: str): Gemma {
+    fn prewarm() fails { moustache.SpeechError } {}
+    fn answer(message: str, _most_tokens: i32) -> str fails { moustache.SpeechError } {
+        if message.contains("\"type\":\"audio\"") { "sound: $reply" } else { reply.clone() }
+    }
+    fn unload_if_idle() -> GemmaState { .Unloaded }
+    fn unload() {}
+}
+
+layer Parakeet.Echo: Parakeet {
+    fn prewarm() fails { moustache.SpeechError } {}
+    fn transcribe(_samples: [f32], language: Option<str>, _hints: [str]) -> moustache.Heard fails { moustache.SpeechError } {
+        moustache.Heard { text: "parakeet", language: language.clone() }
+    }
+    fn unload_if_idle() -> EngineState { .Unloaded }
+    fn unload() {}
+}
+
+priv fn silence(count: u64) -> Vec<f32> { [0.0 for _ in 0..count] }
+
+test "Gemma gets the sound and its answer becomes one line" {
+    provide { Gemma.Echo(" one\ntwo ") } {
+        provide { moustache.Recognizer.Live, Parakeet.Echo } {
+            let heard = moustache.Recognizer.transcribe(.Gemma, silence(160), .Some("nl"), [])?
+            assert heard.text == "sound: one two"
+            assert heard.language == .Some("nl")
+        }
+    }
+}
+
+test "the fallback engine is Parakeet" {
+    provide { Gemma.Echo(""), Parakeet.Echo } {
+        provide { moustache.Recognizer.Live } {
+            assert moustache.Recognizer.transcribe(.Parakeet, silence(160), .None, [])?.text == "parakeet"
+        }
+    }
+}
+
+test "Gemma refuses more than 30 seconds" {
+    provide { Gemma.Echo(""), Parakeet.Echo } {
+        provide { moustache.Recognizer.Live } {
+            assert (try moustache.Recognizer.transcribe(.Gemma, silence(480_001), .None, [])) is .Err(.AudioTooLong { limit_ms: 30_000 })
+            assert (try moustache.Recognizer.transcribe(.Gemma, silence(480_000), .None, [])) is .Ok(_)
+        }
+    }
+}
+
+test "no sound gives no words and no engine call" {
+    provide { Gemma.Echo("x"), Parakeet.Echo } {
+        provide { moustache.Recognizer.Live } {
+            assert moustache.Recognizer.transcribe(.Gemma, [], .None, [])?.text == ""
+        }
+    }
+}
+
+test "a rewrite comes back without spaces around it" {
+    provide { Gemma.Echo(" Hello.\n") } {
+        provide { moustache.Polisher.Live } { assert moustache.Polisher.rewrite("Clean.", "hello", 64)? == "Hello." }
+    }
+}

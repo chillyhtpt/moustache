@@ -1,0 +1,76 @@
+/// The floating bar. Its window never takes the focus, so every action here is for the mouse, and the
+/// key and Esc do the same without it.
+namespace moustache.ui
+
+pub fn draw_bar(s: State, mut v: ui.View<Msg>) {
+    let p = Palette.of(s.theme)
+    match s.bar_face() {
+        .Hidden => v.spacer("hidden", .Fill, .Fill)
+        .Mark => draw_mark(mut v, p)
+        .Says { mood, text, clock, level, actions } => {
+            v.row("bar", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, style: v.style(ui.Style {
+                bg: paint(p.surface), border: paint(p.edge), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(12.0, 5.0)
+            }) }) { mut v =>
+                draw_dot(mut v, mood.ink(p))
+                para(mut v, "text", text, p.text, inter(13.0, ui.FACE_MEDIUM))
+                v.on_drag(drag_message)
+                if level is .Some(heard) { draw_level(mut v, p, heard, s.motion) }
+                if !clock.is_empty() { line(mut v, "clock", clock, p.muted, inter(13.0, ui.FACE_TABULAR_MONO)) }
+                for i in 0..actions.len() {
+                    let look: Look = if i == 0 { .Quiet } else { .Bare }
+                    button(mut v, p, actions[i].label(), actions[i].label(), look, actions[i].message())
+                }
+            }
+        }
+    }
+}
+
+fn Mood.ink(m: Mood, p: Palette) -> u32 {
+    match m { .Calm => p.muted, .Live => p.live, .Busy => p.accent, .Good => p.good, .Trouble => p.warn }
+}
+
+fn draw_mark(mut v: ui.View<Msg>, p: Palette) {
+    let shape = v.style(ui.Style { corners: .Capsule, bg: paint(p.accent) })
+    v.stack("mark", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let area = v.style(named_only(ui.Style {
+            bg: paint(p.surface), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken), border: paint(p.edge), border_w: 1.0, corners: .Capsule
+        }))
+        v.button_box("start", BarAction.Start.label(), .Fill, .Fill, area, .BarStart)
+        v.on_drag(drag_message)
+        v.col("over", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.rect("shape", ui.Box { w: .Fixed(24.0), h: .Fixed(4.0), style: shape })
+        }
+    }
+}
+
+fn drag_message(e: ui.DragEvent) -> Option<Msg> {
+    match e.kind {
+        .Start => .None
+        .Move => .Some(.BarDrag { dx: e.dx, dy: e.dy })
+        .End => .Some(.BarDrop)
+        .Cancel => .Some(.BarDragCancelled)
+    }
+}
+
+fn draw_dot(mut v: ui.View<Msg>, ink: u32) {
+    let dot = v.style(ui.Style { corners: .Circle, bg: paint(ink) })
+    v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
+}
+
+const LEVEL_SHAPE: [f32; 5] = [0.5, 0.8, 1.0, 0.7, 0.4]
+
+/// The sound that arrives now. With reduced motion the bars have one height, and only their number changes.
+fn draw_level(mut v: ui.View<Msg>, p: Palette, level: f32, motion: ui.MotionPref) {
+    let heard = if std.f32.is_finite(level) { std.num.max(0.0, std.num.min(level, 1.0)) } else { 0.0 }
+    let on = v.style(ui.Style { corners: .Capsule, bg: paint(p.live) })
+    let off = v.style(ui.Style { corners: .Capsule, bg: paint(p.line) })
+    v.row("level", ui.Box { w: .Fixed(32.0), h: .Fixed(20.0), gap: 3.0, align: .Center }) { mut v =>
+        for i in 0..LEVEL_SHAPE.len() {
+            let is_on = motion is .Full || heard * 5.0 > i.to_f32()
+            let h: f32 = if motion is .Full { 4.0 + 16.0 * heard * LEVEL_SHAPE[i] } else { 8.0 }
+            v.col_ix(i, ui.Box { w: .Fixed(4.0), h: .Fixed(h), style: if is_on { on } else { off } }) { mut _v => }
+        }
+    }
+    v.decorative()
+}

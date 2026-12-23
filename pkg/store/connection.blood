@@ -1,0 +1,126 @@
+/// One open database, and the statements that every other file here uses.
+namespace moustache.store
+
+/// Where the data is.
+@derive(Eq)
+pub enum Place {
+    File(str)
+    /// Nothing reaches the disk. For tests.
+    Memory
+}
+
+@derive(Copy, Eq)
+priv enum Work { Single, Transaction }
+
+/// `open` holds one database, or none after a failed attempt to open the file again.
+priv linear struct Connection {
+    priv place: Place
+    priv work: Work = .Single
+    priv open: Vec<bsqlite.Database>
+}
+
+priv fn connect(place: Place) -> std.sync.Mutex<Connection> needs { std.sys.Fs } fails { Error } {
+    std.sync.Mutex.new(open_connection(place)?)
+}
+
+priv fn open_connection(place: Place) -> Connection needs { std.sys.Fs } fails { Error } {
+    let c = Connection { place: place.clone(), open: Vec.new_linear<bsqlite.Database>() }
+    errdefer close_connection(move c)
+    reopen(mut c)?
+    upgrade_schema(mut c)?
+    move c
+}
+
+priv fn disconnect(move guarded: std.sync.Mutex<Connection>) needs { std.sys.Fs } {
+    close_connection(std.sync.Mutex.into_inner(move guarded))
+}
+
+priv fn close_connection(move c: Connection) needs { std.sys.Fs } {
+    let Connection { open, .. } = move c
+    Vec.drain_with(move open) { move db => bsqlite.Database.close(move db) }
+}
+
+/// Replaces the database handle. The engine refuses all work after a failed commit, for example on a
+/// full disk. Without a new handle, each later dictation would be lost until the next start.
+priv fn reopen(mut c: Connection) needs { std.sys.Fs } fails { Error } {
+    while !c.open.is_empty_linear() {
+        match move (try c.open.pop_linear()) {
+            .Ok(db) => bsqlite.Database.close(move db)
+            .Err(_) => ()
+        }
+    }
+    let db = open_database(c.place)?
+    c.open.push_linear(move db)
+}
+
+/// The default rollback journal stays. On Windows a writer locks the file for itself in each journal
+/// mode, and each commit reaches the disk before the user sees "saved".
+priv fn open_database(place: Place) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    try {
+        let db = match place {
+            .File(path) => bsqlite.Database.open_rw(path)?
+            .Memory => bsqlite.Database.open_memory_rw()?
+        }
+        errdefer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.seconds(5))
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+        move db
+    } catch { e => fail error_of(e) }
+}
+
+/// A transaction must not continue on a new handle, because its first statements would be missing.
+priv fn ready(mut c: Connection) needs { std.sys.Fs } fails { Error } {
+    let usable = !c.open.is_empty_linear() && !c.open[0].is_poisoned()
+    if usable { return }
+    if c.work is .Transaction { fail .Disk }
+    reopen(mut c)?
+}
+
+priv fn query(mut c: Connection, sql: str, params: [bsqlite.OwnedVal]) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { Error } {
+    ready(mut c)?
+    try {
+        let bsqlite.RowSet { rows, .. } = c.open[0].query_params(sql, params)?
+        rows
+    } catch { e => fail error_of(e) }
+}
+
+/// Runs one statement and returns the number of changed rows.
+priv fn change(mut c: Connection, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    ready(mut c)?
+    try { c.open[0].exec_params(sql, params)? } catch { e => fail error_of(e) }
+}
+
+/// `change` for a statement that must find its row.
+priv fn change_one(mut c: Connection, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    if change(mut c, sql, params)? == 0 { fail .NotFound }
+}
+
+/// Runs one INSERT and returns the id of the new row.
+priv fn insert(mut c: Connection, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    let _ = change(mut c, sql, params)?
+    c.open[0].last_insert_rowid()
+}
+
+/// Runs statements that have no values.
+priv fn run_script(mut c: Connection, sql: str) needs { std.sys.Fs } fails { Error } {
+    ready(mut c)?
+    try { let _ = c.open[0].exec(sql)? } catch { e => fail error_of(e) }
+}
+
+/// Runs `body` completely or not at all. Do not nest.
+@inline
+priv fn in_transaction<T>(mut c: Connection, body: |mut Connection| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { Error, E } {
+    run_script(mut c, "BEGIN IMMEDIATE")?
+    c.work = .Transaction
+    let committed = false
+    defer {
+        // The first failure is the one to report. A failed rollback leaves an unusable handle, and
+        // `ready` replaces it.
+        if !committed { let _ = try run_script(mut c, "ROLLBACK") }
+        c.work = .Single
+    }
+    let value = body(mut c)?
+    run_script(mut c, "COMMIT")?
+    committed = true
+    value
+}

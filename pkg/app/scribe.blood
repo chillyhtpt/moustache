@@ -1,0 +1,220 @@
+/// The transcript and the notes of a meeting. It works behind the recording, on its own task.
+namespace moustache.app
+
+pub enum ScribeJob {
+    Begin { id: moustache.store.EntryId, mode: moustache.store.MeetingMode, recipe: Recipe, settings: moustache.store.MeetingSettings }
+    Hear { channel: moustache.store.Channel, speech: moustache.flow.SpeechSegment }
+    /// `recording` is the sound of the other persons, when it is there.
+    Finish { recording: Option<str> }
+    /// The user asks for new notes.
+    WriteNotes { id: moustache.store.EntryId, models: Models }
+}
+
+/// A speaker of the live transcript and its row in the store.
+@derive(Copy)
+priv struct KnownSpeaker { live: u64, stored: moustache.store.SpeakerId }
+
+priv struct Minutes {
+    id: moustache.store.EntryId
+    mode: moustache.store.MeetingMode
+    recipe: Recipe
+    settings: moustache.store.MeetingSettings
+    dictionary: moustache.text.Dictionary
+    enrolled: Vec<moustache.flow.EnrolledVoice>
+    book: moustache.flow.SpeakerBook = moustache.flow.SpeakerBook.new()
+    speakers: Vec<KnownSpeaker> = []
+    texts: Vec<str> = []
+    /// Whether the user knows that a part has no words.
+    told_failure: bool = false
+}
+
+pub struct Scribe { priv minutes: Option<Minutes> = .None }
+
+pub bundle Writing = { moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, moustache.store.Store, std.sys.Fs, std.sys.Clock }
+
+pub fn Scribe.work(mut s: Scribe, move job: ScribeJob) -> Vec<News> needs { Writing } {
+    let out: Vec<News> = []
+    let failure: Option<moustache.store.Error> = match move job {
+        .Begin { id, mode, recipe, settings } => { s.begin(id, mode, move recipe, move settings); .None },
+        .Hear { channel, speech } => match std.mem.take(mut s.minutes) {
+            .Some(open) => {
+                let minutes = move open
+                let result = try minutes.hear(channel, speech, mut out)
+                s.minutes = .Some(minutes)
+                result.err()
+            },
+            .None => .None,
+        },
+        .Finish(recording) => match std.mem.take(mut s.minutes) {
+            .Some(minutes) => (try finish(move minutes, move recording, mut out)).err(),
+            .None => .None,
+        },
+        .WriteNotes { id, models } => (try add_notes(id, models, mut out)).err(),
+    }
+    if failure is .Some(error) { out.push(.Tell(.SaveFailed(error))) }
+    out
+}
+
+priv fn Scribe.begin(
+    mut s: Scribe, id: moustache.store.EntryId, mode: moustache.store.MeetingMode, move recipe: Recipe, move settings: moustache.store.MeetingSettings,
+) needs { moustache.store.Store } {
+    let enrolled = [
+        moustache.flow.EnrolledVoice {
+            profile: v.voice.raw.to_u64(), name: v.name.clone(), owner: if v.owner is .Me { .User } else { .Other }, print: v.values.clone(),
+        }
+        for v in moustache.store.Store.voiceprints() ?? []
+    ]
+    let dictionary = moustache.text.Dictionary.new(recipe.vocabulary.terms.clone())
+    s.minutes = .Some(Minutes { id, mode, recipe, settings, dictionary, enrolled })
+}
+
+/// Writes one piece of speech.
+priv fn Minutes.hear(mut m: Minutes, channel: moustache.store.Channel, speech: moustache.flow.SpeechSegment, mut out: Vec<News>)
+    needs { Writing } fails { moustache.store.Error } {
+    let heard = match move (try m.recognize(speech.samples)) {
+        .Ok(heard) => heard,
+        .Err(_) => {
+            if !m.told_failure { out.push(.Tell(.Said("Moustache could not write a part of the meeting."))) }
+            m.told_failure = true
+            return
+        },
+    }
+    let text = if m.recipe.remove_fillers { moustache.text.clean_fillers(heard.text) } else { heard.text.clone() }
+    if text.trim_view().is_empty() { return }
+    m.texts.push(text.clone())
+    let speaker = m.speaker_of(channel, speech.samples, mut out)?
+    let words = [
+        moustache.Word { text: w.text.clone(), start_ms: speech.start_ms + w.start_ms, end_ms: speech.start_ms + w.end_ms } for w in heard.words
+    ]
+    let new = moustache.store.NewSegment {
+        speaker: .Some(speaker), channel: .Some(channel), start_ms: speech.start_ms, end_ms: speech.end_ms, text: text.clone(), words,
+    }
+    let id = moustache.store.Store.add_segment(m.id, new)?
+    let written = text.clone()
+    if m.settings.correct_terms {
+        for change in m.dictionary.respellings(text) {
+            if moustache.store.Store.correct_segment(id, change, .Terms)? is .Some(_) { written = moustache.text.replace_phrase(written, change) ?? written }
+        }
+    }
+    out.push(.Tell(.SegmentAdded {
+        id: m.id,
+        segment: moustache.store.Segment {
+            id, speaker: new.speaker, channel: new.channel, start_ms: new.start_ms, end_ms: new.end_ms, heard: text, text: written, words: new.words.clone(),
+        },
+    }))
+}
+
+/// A short piece in the wrong language gets a second recognition in the language of the meeting.
+priv fn Minutes.recognize(m: Minutes, samples: [f32]) -> moustache.Heard needs { moustache.Recognizer } fails { moustache.SpeechError } {
+    let sound = moustache.flow.pad_edges(samples)
+    let _ = moustache.flow.normalize_gain(mut sound)
+    let (_, heard) = hear(m.recipe.engines, sound, m.settings.language, m.recipe.hints)?
+    if !m.settings.check_again { return heard }
+    let main = moustache.flow.main_language(m.settings.language, m.texts)
+    if moustache.flow.suspicion(heard.text, .None, main) is .None { return heard }
+    let .Ok((_, second)) = (try hear(m.recipe.engines, sound, .Some(main.clone()), m.recipe.hints)) else { return heard }
+    if moustache.flow.accepts_second_text(heard.text, second.text, main) { second } else { heard }
+}
+
+/// The row of the person who talks. A new person gets a new row.
+priv fn Minutes.speaker_of(mut m: Minutes, channel: moustache.store.Channel, samples: [f32], mut out: Vec<News>) -> moustache.store.SpeakerId
+    needs { moustache.speech.Speakers, moustache.store.Store } fails { moustache.store.Error } {
+    let voice: Option<Vec<f32>> = if m.recipe.models.speakers { moustache.speech.Speakers.voiceprint(samples) ?? .None } else { .None }
+    let live = match (m.mode, channel) {
+        (.InPerson, _) => m.book.in_room(voice, samples.len(), m.enrolled),
+        (.OnlineCall, .Microphone) => m.book.on_microphone(voice, m.enrolled),
+        (.OnlineCall, .Call) => m.book.on_remote(voice, samples.len(), m.enrolled),
+    }
+    if m.speakers.find_index({ s => s.live == live }) is .Some(i) { return m.speakers[i].stored }
+    let people = m.book.speakers()
+    let new = match people.find_index({ p => p.id == live }) {
+        .Some(i) => stored_speaker(people[i], voice ?? []),
+        .None => moustache.store.NewSpeaker { label: "Speaker" },
+    }
+    let stored = moustache.store.Store.add_speaker(m.id, new)?
+    m.speakers.push(KnownSpeaker { live, stored })
+    // The window gets the name before the first line of this person.
+    out.push(load_entry(m.id))
+    stored
+}
+
+priv fn stored_speaker(s: moustache.flow.MeetingSpeaker, move voiceprint: Vec<f32>) -> moustache.store.NewSpeaker {
+    moustache.store.NewSpeaker {
+        label: s.label.clone(), voiceprint,
+        person: match s.identity {
+            .User => .Me,
+            .Person(profile) => .Known(moustache.store.VoiceId { raw: profile.to_i64() }),
+            .Unnamed => .Unknown,
+        },
+        certainty: match s.certainty { .Sure => .High, .Unsure => .Low },
+    }
+}
+
+/// The work after the call: better speakers, no noise, and the notes.
+priv fn finish(move m: Minutes, move recording: Option<str>, mut out: Vec<News>) needs { Writing } fails { moustache.store.Error } {
+    if recording is .Some(path) {
+        // A failure here keeps the speakers of the live transcript.
+        let _ = try refine_speakers(m.id, m.mode, path)
+        // The sound of a call must not stay without the knowledge of the user.
+        if (try moustache.platform.delete_recording(path)) is .Err(_) { out.push(.Tell(.Said("Moustache could not delete the sound of this meeting. Delete the file $path"))) }
+    }
+    let segments = flow_segments(moustache.store.Store.meeting(m.id)?)
+    let texts = [s.text.clone() for s in segments]
+    let main = moustache.flow.main_language(m.settings.language, texts)
+    let noise = moustache.flow.early_noise(segments, main)
+    let hidden = [moustache.store.SegmentId { raw: id.to_i64() } for id in noise]
+    moustache.store.Store.hide_segments(hidden)?
+    moustache.store.Store.remove_silent_speakers(m.id)?
+    let has_notes = m.recipe.models.gemma && noise.len() < segments.len()
+    let failure: Option<moustache.store.Error> = if has_notes { (try add_notes(m.id, m.recipe.models, mut out)).err() } else { .None }
+    // The meeting is ready without notes too.
+    moustache.store.Store.set_stage(m.id, .Ready, std.sys.Clock.wall())?
+    out.push(load_entry(m.id))
+    out.push(.Tell(.TimelineChanged))
+    if failure is .Some(error) { fail error }
+}
+
+pub fn flow_segments(meeting: moustache.store.Meeting) -> Vec<moustache.flow.MeetingSegment> {
+    [
+        moustache.flow.MeetingSegment {
+            id: s.id.raw.to_u64(), speaker: if s.speaker is .Some(id) { .Some(id.raw.to_u64()) } else { .None },
+            start_ms: s.start_ms, end_ms: s.end_ms, text: s.text.clone(), words: s.words.clone(),
+        }
+        for s in meeting.segments
+    ]
+}
+
+/// Writes the notes. The notes of the user never change.
+priv fn add_notes(id: moustache.store.EntryId, models: Models, mut out: Vec<News>)
+    needs { moustache.Polisher, moustache.store.Store } fails { moustache.store.Error } {
+    if !models.gemma {
+        out.push(.Tell(.NotesFailed(id)))
+        out.push(.Tell(.Said("The model for notes is not ready. Download the models first.")))
+        return
+    }
+    let meeting = moustache.store.Store.meeting(id)?
+    let sources = [
+        moustache.flow.NoteSource { id: s.id.raw.to_u64(), speaker: label_of(meeting.speakers, s.speaker), text: s.text.clone() } for s in meeting.segments
+    ]
+    let notes = match move (try moustache.flow.write_notes(moustache.flow.UserNotes { text: meeting.user_notes.clone() }, sources)) {
+        .Ok(notes) => notes,
+        .Err(_) => {
+            out.push(.Tell(.NotesFailed(id)))
+            return
+        },
+    }
+    let rows: Vec<moustache.store.AiNote> = []
+    for section in notes.sections {
+        if !section.title.is_empty() { rows.push(moustache.store.AiNote { kind: .Heading, text: section.title.clone() }) }
+        for p in section.points {
+            rows.push(moustache.store.AiNote { kind: .Point, text: p.text.clone(), sources: [moustache.store.SegmentId { raw: at.to_i64() } for at in p.sources] })
+        }
+    }
+    moustache.store.Store.replace_ai_notes(id, rows)?
+    out.push(.Tell(.NotesWritten { id, notes: rows }))
+}
+
+priv fn label_of(speakers: [moustache.store.Speaker], id: Option<moustache.store.SpeakerId>) -> str {
+    for s in speakers { if id == .Some(s.id) { return s.label.clone() } }
+    "Speaker"
+}

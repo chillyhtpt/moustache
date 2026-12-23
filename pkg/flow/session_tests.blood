@@ -1,0 +1,336 @@
+/// The dictation session, event by event.
+namespace moustache.flow
+
+priv fn ms(n: u64) -> std.time.Instant { std.time.Instant { ns: n * 1_000_000 } }
+
+priv fn notes_window() -> moustache.Target { moustache.Target { window: 7, executable: "notes.exe", title: "Notes" } }
+
+priv fn session() -> Session { Session.new(GestureOptions {}, 1) }
+
+/// Holds the key, speaks for a second and releases the key.
+priv fn speak(mut s: Session, id: u64) {
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(5), .Opened { id, target: .Some(notes_window()) })
+    let _ = s.step(ms(40), .Samples { id, level: 0.5 })
+    let _ = s.step(ms(1_000), .Key(.Up))
+}
+
+priv fn hear(mut s: Session, id: u64, text: str, polish: PolishPlan) -> Vec<Effect> {
+    let heard = moustache.Heard { text: text.clone() }
+    s.step(ms(1_500), .Recognized { id, heard, text: text.clone(), polish })
+}
+
+/// A dictation whose text waits for the paste confirmation.
+priv fn speak_until_paste(mut s: Session, id: u64, text: str) -> Vec<Effect> {
+    speak(mut s, id)
+    let _ = s.step(ms(1_200), .Closed { id, length: std.time.seconds(1) })
+    hear(mut s, id, text, .Keep(.TurnedOff))
+}
+
+/// The timer of the last `Arm` effect for a notice.
+priv fn notice_timer(effects: Vec<Effect>) -> Timer {
+    let found: Timer = .Notice(0)
+    for effect in effects {
+        if effect is .Arm { timer, .. } && timer is .Notice(_) { found = timer }
+    }
+    found
+}
+
+test "the bar shows listening only after a sample arrives" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    assert s.bar() == .Opening
+    let _ = s.step(ms(5), .Opened { id: 1, target: .None })
+    assert s.bar() == .Opening
+    let _ = s.step(ms(40), .Samples { id: 1, level: 0.5 })
+    assert s.bar() == .Listening { trigger: .Hold, level: 0.5, elapsed_ms: 40 }
+}
+
+test "a microphone that sends nothing gives a problem and not a listening bar" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(3_000), .Elapsed(.Opening(1)))
+    assert s.bar() == .Problem { message: "No sound comes from the microphone.", next: .OpenSettings }
+}
+
+test "a double press changes the bar to hands-free" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(80), .Key(.Up))
+    let _ = s.step(ms(200), .Key(.Down))
+    let _ = s.step(ms(260), .Samples { id: 1, level: 0.25 })
+    assert s.bar() == .Listening { trigger: .HandsFree, level: 0.25, elapsed_ms: 260 }
+}
+
+test "one short press drops its recording and can go to Windows" {
+    let s = Session.new(GestureOptions { short_press: .PassToWindows }, 1)
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(80), .Key(.Up))
+    let effects = s.step(ms(500), .Elapsed(.DoublePress(1)))
+    assert effects.contains(.Drop(1))
+    assert effects.contains(.PassKey)
+    assert s.bar() == .Resting
+}
+
+test "a dictation is pasted in the window that had focus" {
+    let s = session()
+    let effects = speak_until_paste(mut s, 1, "hello")
+    assert effects.contains(.Paste { id: 1, target: notes_window(), text: "hello" })
+    assert s.bar() == .Working { waiting: 0 }
+    let done = s.step(ms(1_600), .Pasted(1))
+    assert done.contains(.SaveResult { id: 1, text: "hello", polish: .Skipped(.TurnedOff), delivery: .Pasted })
+    assert done.contains(.Archive(1))
+    assert s.bar() == .Done(.Pasted)
+    let _ = s.step(ms(3_200), .Elapsed(notice_timer(done)))
+    assert s.bar() == .Resting
+}
+
+test "the words are saved before the paste" {
+    let s = session()
+    let effects = speak_until_paste(mut s, 1, "hello")
+    let saved = effects.find_index { e => e is .SaveWords { .. } }
+    let pasted = effects.find_index { e => e is .Paste { .. } }
+    assert saved == .Some(0)
+    assert pasted == .Some(1)
+}
+
+test "text without a target window is copied and the bar says copied" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(1_000), .Key(.Up))
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    assert hear(mut s, 1, "hello", .Keep(.TurnedOff)).contains(.Copy { id: 1, text: "hello" })
+    let _ = s.step(ms(1_600), .Copied(1))
+    assert s.bar() == .Done(.CopiedOnly)
+}
+
+test "a paste to an elevated window says copied" {
+    let s = session()
+    let _ = speak_until_paste(mut s, 1, "hello")
+    let _ = s.step(ms(1_600), .PasteFailed { id: 1, error: .ElevatedTarget })
+    assert s.bar() == .Done(.CopiedOnly)
+}
+
+test "a failed paste copies the text" {
+    let s = session()
+    let _ = speak_until_paste(mut s, 1, "hello")
+    assert s.step(ms(1_600), .PasteFailed { id: 1, error: .NoTarget }).contains(.Copy { id: 1, text: "hello" })
+}
+
+test "a failed copy keeps the text for a retry" {
+    let s = session()
+    let _ = speak_until_paste(mut s, 1, "hello")
+    let _ = s.step(ms(1_600), .PasteFailed { id: 1, error: .ClipboardBusy })
+    let _ = s.step(ms(1_700), .CopyFailed(1))
+    assert s.bar() == .Problem { message: "The clipboard is busy. The text is safe.", next: .Retry }
+    assert s.step(ms(1_800), .Recover).contains(.Paste { id: 1, target: notes_window(), text: "hello" })
+}
+
+test "a new dictation waits while an earlier one runs" {
+    let s = session()
+    speak(mut s, 1)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    speak(mut s, 2)
+    assert s.bar() == .Working { waiting: 1 }
+    let _ = s.step(ms(1_300), .Closed { id: 2, length: std.time.seconds(1) })
+    let _ = hear(mut s, 1, "first", .Keep(.TurnedOff))
+    assert s.step(ms(1_600), .Pasted(1)).contains(.Recognize(2))
+}
+
+test "Esc while listening keeps the audio and a recover writes the words" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(40), .Samples { id: 1, level: 0.5 })
+    let effects = s.step(ms(900), .Cancel)
+    assert effects.contains(.Close(1))
+    assert !effects.contains(.Drop(1))
+    assert s.bar() == .Cancelled
+    let _ = s.step(ms(950), .Closed { id: 1, length: std.time.seconds(1) })
+    assert s.step(ms(2_000), .Recover).contains(.Recognize(1))
+}
+
+test "a recover before the microphone closes waits for the last samples" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(900), .Cancel)
+    assert !s.step(ms(910), .Recover).contains(.Recognize(1))
+    assert s.step(ms(950), .Closed { id: 1, length: std.time.seconds(1) }).contains(.Recognize(1))
+}
+
+test "Esc stops work in each stage and a recover continues it" {
+    for stage in 0..4u64 {
+        let s = session()
+        speak(mut s, 1)
+        if stage > 0 { let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) }) }
+        if stage > 1 { let _ = hear(mut s, 1, "hello there", .Rewrite) }
+        if stage > 2 { let _ = s.step(ms(1_700), .Rewritten { id: 1, part: 0, answer: "Hello there." }) }
+        assert s.step(ms(1_800), .Cancel).contains(.Abort(1))
+        assert s.bar() == .Cancelled
+        let _ = s.step(ms(1_900), .Recover)
+        assert s.bar() == .Working { waiting: 0 }
+    }
+}
+
+test "Esc with a queue stops all dictations and one recover returns them in order" {
+    let s = session()
+    speak(mut s, 1)
+    speak(mut s, 2)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    let _ = s.step(ms(1_200), .Closed { id: 2, length: std.time.seconds(1) })
+    let _ = s.step(ms(1_300), .Cancel)
+    assert s.bar() == .Cancelled
+    assert s.step(ms(1_400), .Recover).contains(.Recognize(1))
+    assert s.bar() == .Working { waiting: 1 }
+}
+
+test "a cancelled dictation goes to the recent recordings when its message ends" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let effects = s.step(ms(900), .Cancel)
+    assert s.step(ms(11_000), .Elapsed(notice_timer(effects))) == [.Archive(1)]
+    assert s.bar() == .Resting
+}
+
+test "a second Esc closes the message and keeps the audio" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(900), .Cancel)
+    assert s.step(ms(1_000), .Cancel) == [.Archive(1)]
+    assert !s.takes_cancel()
+}
+
+test "a paste that finishes after Esc shows pasted" {
+    let s = session()
+    let _ = speak_until_paste(mut s, 1, "hello")
+    let _ = s.step(ms(1_600), .Cancel)
+    let _ = s.step(ms(1_650), .Pasted(1))
+    assert s.bar() == .Done(.Pasted)
+}
+
+test "a recording that is too short is dropped without a message" {
+    let s = session()
+    speak(mut s, 1)
+    assert s.step(ms(1_200), .Closed { id: 1, length: std.time.millis(99) }) == [.Drop(1)]
+    assert s.bar() == .Resting
+}
+
+test "a lost microphone writes the words that arrived" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(40), .Samples { id: 1, level: 0.5 })
+    let _ = s.step(ms(5_000), .MicrophoneFailed { id: 1, error: .DeviceLost })
+    assert s.bar() == .Problem { message: "The microphone disconnected.", next: .OpenSettings }
+    assert s.step(ms(5_100), .Closed { id: 1, length: std.time.seconds(5) }).contains(.Recognize(1))
+}
+
+test "the key works immediately after a microphone failure" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    let _ = s.step(ms(50), .MicrophoneFailed { id: 1, error: .NoDevice })
+    let _ = s.step(ms(900), .Key(.Up))
+    assert s.step(ms(1_000), .Key(.Down)).contains(.Open(2))
+}
+
+test "failed recognition keeps the audio for a retry" {
+    let s = session()
+    speak(mut s, 1)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    let _ = s.step(ms(1_500), .RecognitionFailed { id: 1, error: .Engine { detail: "x" } })
+    assert s.bar() == .Problem { message: "Speech recognition failed.", next: .Retry }
+    assert s.step(ms(1_600), .Recover).contains(.Recognize(1))
+}
+
+test "speech that no engine wrote goes back to the user when its message ends" {
+    let s = session()
+    speak(mut s, 1)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    let effects = s.step(ms(1_500), .RecognitionFailed { id: 1, error: .ModelMissing })
+    assert s.step(ms(20_000), .Elapsed(notice_timer(effects))) == [.Release(1)]
+}
+
+test "a recording without words says so and keeps its audio" {
+    let s = session()
+    speak(mut s, 1)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    let effects = hear(mut s, 1, "  ", .Rewrite)
+    assert s.bar() == .Problem { message: "No speech was found in the recording.", next: .Retry }
+    assert s.step(ms(20_000), .Elapsed(notice_timer(effects))) == [.Archive(1)]
+}
+
+test "polished text is pasted when the answer passes the checks" {
+    let s = session()
+    speak(mut s, 1)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    assert hear(mut s, 1, "um hello there", .Rewrite).contains(.Rewrite { id: 1, part: 0, text: "um hello there" })
+    let effects = s.step(ms(1_700), .Rewritten { id: 1, part: 0, answer: "Hello there." })
+    assert effects.contains(.Paste { id: 1, target: notes_window(), text: "Hello there." })
+}
+
+test "a rejected answer gives the plain words and the reason" {
+    let s = session()
+    speak(mut s, 1)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    let _ = hear(mut s, 1, "is the lane empty", .Rewrite)
+    let effects = s.step(ms(1_700), .Rewritten { id: 1, part: 0, answer: "Yes, the lane is empty." })
+    assert effects.contains(.Paste { id: 1, target: notes_window(), text: "is the lane empty" })
+    let done = s.step(ms(1_800), .Pasted(1))
+    assert done.contains(
+        .SaveResult { id: 1, text: "is the lane empty", polish: .Skipped(.RejectedAnswer), delivery: .Pasted },
+    )
+}
+
+test "the plain words are pasted when polish takes more than four seconds" {
+    let s = session()
+    speak(mut s, 1)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    let asked = hear(mut s, 1, "hello there", .Rewrite)
+    let timer: Timer = .Job { id: 1, turn: 3 }
+    assert asked.contains(.Arm { timer, after: std.time.seconds(4) })
+    let effects = s.step(ms(5_500), .Elapsed(timer))
+    assert effects.contains(.Abort(1))
+    assert effects.contains(.Paste { id: 1, target: notes_window(), text: "hello there" })
+    let done = s.step(ms(5_600), .Pasted(1))
+    assert done.contains(.SaveResult { id: 1, text: "hello there", polish: .Skipped(.TooSlow), delivery: .Pasted })
+}
+
+test "a late polish answer does not change a paste that started" {
+    let s = session()
+    speak(mut s, 1)
+    let _ = s.step(ms(1_200), .Closed { id: 1, length: std.time.seconds(1) })
+    let _ = hear(mut s, 1, "hello there", .Rewrite)
+    let _ = s.step(ms(5_500), .Elapsed(.Job { id: 1, turn: 3 }))
+    assert s.step(ms(5_600), .Rewritten { id: 1, part: 0, answer: "Hello there." }).is_empty()
+}
+
+test "a learned word is shown and a recover forgets it" {
+    let s = session()
+    let _ = s.step(ms(0), .Learned { word: "Splunk" })
+    assert s.bar() == .Learned { word: "Splunk" }
+    assert s.step(ms(900), .Recover) == [.Forget { word: "Splunk" }]
+    assert s.bar() == .Resting
+}
+
+test "a learned word waits until the user can see it" {
+    let s = session()
+    let _ = s.step(ms(0), .Key(.Down))
+    assert s.step(ms(10), .Learned { word: "Splunk" }).is_empty()
+    let _ = s.step(ms(900), .Key(.Up))
+    assert s.bar() == .Learned { word: "Splunk" }
+}
+
+test "the meeting stays in the bar after a dictation" {
+    let s = session()
+    let status = MeetingStatus { elapsed: std.time.seconds(61), muted: false, silent: true }
+    let _ = s.step(ms(0), .Meeting(.Some(status)))
+    assert s.bar() == .Meeting { elapsed_ms: 61_000, muted: false, silent: true }
+    let _ = s.step(ms(10), .Key(.Down))
+    assert s.bar() == .Opening
+}
+
+test "a hidden bar still shows a dictation" {
+    let s = session()
+    let _ = s.step(ms(0), .Rest(.Hidden))
+    assert s.bar() == .Hidden
+    let _ = s.step(ms(10), .Key(.Down))
+    assert s.bar() == .Opening
+}

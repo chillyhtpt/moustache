@@ -1,0 +1,222 @@
+/// The tables of `moustache3.db`.
+///
+/// A dictation and a meeting share one id space and one row in `timeline`. That row holds the date and
+/// the trash state, so a list, a delete and a restore are the same for both.
+namespace moustache.store
+
+/// `user_version` counts the applied steps. Add a step at the end. Never change a released step.
+priv const SCHEMA_STEPS: [str; 1] = [
+    """
+    CREATE TABLE timeline (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind       TEXT NOT NULL CHECK (kind IN ('dictation', 'meeting')),
+        at_ms      INTEGER NOT NULL,
+        trashed_ms INTEGER
+    );
+    CREATE INDEX timeline_order ON timeline(at_ms, id);
+
+    CREATE TABLE dictations (
+        id           INTEGER PRIMARY KEY REFERENCES timeline(id) ON DELETE CASCADE,
+        app          TEXT NOT NULL,
+        domain       TEXT,
+        started_by   TEXT NOT NULL,
+        engine       TEXT,
+        language     TEXT,
+        heard        TEXT NOT NULL,
+        written      TEXT NOT NULL,
+        words        INTEGER NOT NULL,
+        polish       TEXT,
+        delivery     TEXT,
+        audio_ms     INTEGER NOT NULL,
+        recognize_ms INTEGER NOT NULL,
+        polish_ms    INTEGER NOT NULL DEFAULT 0,
+        paste_ms     INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE VIRTUAL TABLE dictations_fts USING fts5(app, heard, written, content='dictations', content_rowid='id');
+    CREATE TRIGGER dictations_added AFTER INSERT ON dictations BEGIN
+        INSERT INTO dictations_fts(rowid, app, heard, written) VALUES (new.id, new.app, new.heard, new.written);
+    END;
+    CREATE TRIGGER dictations_deleted AFTER DELETE ON dictations BEGIN
+        INSERT INTO dictations_fts(dictations_fts, rowid, app, heard, written)
+        VALUES ('delete', old.id, old.app, old.heard, old.written);
+    END;
+    CREATE TRIGGER dictations_changed AFTER UPDATE ON dictations BEGIN
+        INSERT INTO dictations_fts(dictations_fts, rowid, app, heard, written)
+        VALUES ('delete', old.id, old.app, old.heard, old.written);
+        INSERT INTO dictations_fts(rowid, app, heard, written) VALUES (new.id, new.app, new.heard, new.written);
+    END;
+
+    CREATE TABLE meetings (
+        id             INTEGER PRIMARY KEY REFERENCES timeline(id) ON DELETE CASCADE,
+        title          TEXT NOT NULL,
+        mode           TEXT NOT NULL,
+        stage          TEXT NOT NULL,
+        app            TEXT,
+        source_file    TEXT,
+        language       TEXT,
+        ended_ms       INTEGER,
+        duration_ms    INTEGER,
+        user_notes     TEXT NOT NULL DEFAULT '',
+        notes_revision INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE VIRTUAL TABLE meetings_fts USING fts5(title, user_notes, content='meetings', content_rowid='id');
+    CREATE TRIGGER meetings_added AFTER INSERT ON meetings BEGIN
+        INSERT INTO meetings_fts(rowid, title, user_notes) VALUES (new.id, new.title, new.user_notes);
+    END;
+    CREATE TRIGGER meetings_deleted AFTER DELETE ON meetings BEGIN
+        INSERT INTO meetings_fts(meetings_fts, rowid, title, user_notes)
+        VALUES ('delete', old.id, old.title, old.user_notes);
+    END;
+    CREATE TRIGGER meetings_changed AFTER UPDATE ON meetings BEGIN
+        INSERT INTO meetings_fts(meetings_fts, rowid, title, user_notes)
+        VALUES ('delete', old.id, old.title, old.user_notes);
+        INSERT INTO meetings_fts(rowid, title, user_notes) VALUES (new.id, new.title, new.user_notes);
+    END;
+
+    CREATE TABLE voices (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        is_me      INTEGER NOT NULL,
+        voiceprint BLOB NOT NULL,
+        samples    INTEGER NOT NULL,
+        changed_ms INTEGER NOT NULL
+    );
+    CREATE TABLE voice_samples (
+        id          INTEGER PRIMARY KEY,
+        voice_id    INTEGER NOT NULL REFERENCES voices(id) ON DELETE CASCADE,
+        voiceprint  BLOB NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        at_ms       INTEGER NOT NULL
+    );
+    CREATE INDEX voice_samples_voice ON voice_samples(voice_id);
+
+    CREATE TABLE speakers (
+        id         INTEGER PRIMARY KEY,
+        meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        label      TEXT NOT NULL,
+        is_me      INTEGER NOT NULL,
+        voice_id   INTEGER REFERENCES voices(id) ON DELETE SET NULL,
+        certainty  TEXT NOT NULL,
+        voiceprint BLOB
+    );
+    CREATE INDEX speakers_meeting ON speakers(meeting_id);
+    CREATE INDEX speakers_voice ON speakers(voice_id);
+
+    CREATE TABLE segments (
+        id         INTEGER PRIMARY KEY,
+        meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        speaker_id INTEGER REFERENCES speakers(id) ON DELETE SET NULL,
+        channel    TEXT,
+        start_ms   INTEGER NOT NULL,
+        end_ms     INTEGER NOT NULL,
+        heard      TEXT NOT NULL,
+        text       TEXT NOT NULL,
+        words      TEXT,
+        hidden     INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX segments_meeting ON segments(meeting_id, start_ms);
+    CREATE INDEX segments_speaker ON segments(speaker_id);
+    CREATE VIRTUAL TABLE segments_fts USING fts5(text, content='segments', content_rowid='id');
+    CREATE TRIGGER segments_added AFTER INSERT ON segments BEGIN
+        INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER segments_deleted AFTER DELETE ON segments BEGIN
+        INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;
+    CREATE TRIGGER segments_changed AFTER UPDATE ON segments BEGIN
+        INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+
+    CREATE TABLE corrections (
+        id         INTEGER PRIMARY KEY,
+        segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+        heard      TEXT NOT NULL,
+        written    TEXT NOT NULL,
+        source     TEXT NOT NULL,
+        applied    INTEGER NOT NULL
+    );
+    CREATE INDEX corrections_segment ON corrections(segment_id);
+
+    CREATE TABLE ai_notes (
+        id         INTEGER PRIMARY KEY,
+        meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        revision   INTEGER NOT NULL,
+        kind       TEXT NOT NULL,
+        text       TEXT NOT NULL
+    );
+    CREATE INDEX ai_notes_meeting ON ai_notes(meeting_id, revision);
+    CREATE VIRTUAL TABLE ai_notes_fts USING fts5(text, content='ai_notes', content_rowid='id');
+    CREATE TRIGGER ai_notes_added AFTER INSERT ON ai_notes BEGIN
+        INSERT INTO ai_notes_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER ai_notes_deleted AFTER DELETE ON ai_notes BEGIN
+        INSERT INTO ai_notes_fts(ai_notes_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;
+    CREATE TABLE ai_note_sources (
+        id         INTEGER PRIMARY KEY,
+        note_id    INTEGER NOT NULL REFERENCES ai_notes(id) ON DELETE CASCADE,
+        segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE
+    );
+    CREATE INDEX ai_note_sources_note ON ai_note_sources(note_id);
+    CREATE INDEX ai_note_sources_segment ON ai_note_sources(segment_id);
+
+    CREATE TABLE terms (
+        id       INTEGER PRIMARY KEY,
+        text     TEXT NOT NULL,
+        misheard TEXT,
+        pinned   INTEGER NOT NULL,
+        uses     INTEGER NOT NULL
+    );
+    CREATE TABLE refused_terms (id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE COLLATE NOCASE);
+    CREATE TABLE snippets (
+        id        INTEGER PRIMARY KEY,
+        phrase    TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        expansion TEXT NOT NULL
+    );
+    CREATE TABLE app_rules (
+        id           TEXT PRIMARY KEY,
+        kind         TEXT NOT NULL,
+        pattern      TEXT NOT NULL COLLATE NOCASE,
+        style        TEXT NOT NULL,
+        cleanup      TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        vocabulary   TEXT NOT NULL,
+        after_paste  TEXT NOT NULL,
+        enabled      INTEGER NOT NULL,
+        priority     INTEGER NOT NULL,
+        UNIQUE (kind, pattern)
+    );
+    CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE imports (source TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
+    """,
+]
+
+/// Applies the missing steps in one transaction, so a crash leaves the old schema or the new one.
+priv fn upgrade_schema(mut c: Connection) needs { std.sys.Fs } fails { Error } {
+    let known = SCHEMA_STEPS.len()
+    let applied = schema_version(mut c)?
+    if applied > known { fail .NewerVersion }
+    if applied == known { return }
+    in_transaction(mut c) { mut c =>
+        for i in applied..known { run_script(mut c, SCHEMA_STEPS[i])? }
+        run_script(mut c, "PRAGMA user_version = $known")?
+    }?
+}
+
+priv fn schema_version(mut c: Connection) -> u64 needs { std.sys.Fs } fails { Error } {
+    ready(mut c)?
+    user_version(mut c.open[0])?
+}
+
+/// The number that the owner of a file stored in its header.
+priv fn user_version(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    // `query` of the engine takes only SELECT.
+    let rows = try {
+        let bsqlite.RowSet { rows, .. } = db.returning("PRAGMA user_version")?
+        rows
+    } catch { e => fail error_of(e) }
+    if rows.is_empty() { fail .Damaged }
+    let cells = cells_of(rows[0])
+    cells.count()?
+}

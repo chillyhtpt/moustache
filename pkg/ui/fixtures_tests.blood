@@ -1,0 +1,169 @@
+namespace moustache.ui
+
+/// The state with the requests that it gave.
+struct Host { state: State, sent: Vec<Request> = [] }
+
+fn on(mut h: Host, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let c = move cmds
+    for r in move h.state.apply(move msg, mut c) { h.sent.push(move r) }
+    c
+}
+
+fn draw_host_main(h: Host, mut v: ui.View<Msg>) { draw_main(h.state, mut v) }
+fn draw_host_bar(h: Host, mut v: ui.View<Msg>) { draw_bar(h.state, mut v) }
+
+/// One window without a screen.
+struct Stage { host: Host, window: Window, scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+fn stage(move state: State, window: Window) -> Stage {
+    let size = match window { .Main => Extent { w: 1_040.0, h: 720.0 }, .Bar => state.bar_extent() }
+    sized_stage(move state, window, size)
+}
+
+fn sized_stage(move state: State, window: Window, size: Extent) -> Stage {
+    let s = Stage { host: Host { state }, window, scene: ui.Scene.open<Msg>(1_024, size.w, size.h), shell: ui.FakeShell {} }
+    s.scene.prefer(.Instant)
+    s.step()
+    s
+}
+
+fn Stage.step(mut s: Stage) {
+    match s.window {
+        .Main => { let _ = s.scene.step_with(s.host, mut s.shell, ui.OutlineText {}, draw_host_main) },
+        .Bar => { let _ = s.scene.step_with(s.host, mut s.shell, ui.OutlineText {}, draw_host_bar) },
+    }
+}
+
+fn Stage.input(mut s: Stage, e: ui.Input) {
+    match s.window {
+        .Main => s.scene.input_with(mut s.host, e, draw_host_main, on),
+        .Bar => s.scene.input_with(mut s.host, e, draw_host_bar, on),
+    }
+    s.step()
+}
+
+fn Stage.key(mut s: Stage, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { s.input(.Key { key, mods }) }
+
+/// What a screen reader says for each node.
+fn Stage.spoken(s: Stage) -> Vec<str> { [s.scene.a11y.speak(id) for id in s.scene.a11y.curr.ids] }
+
+/// The control with this accessible name.
+fn Stage.find(s: Stage, name: str) -> Option<ui.Id> {
+    for id in s.scene.a11y.curr.ids {
+        if s.scene.a11y.speak(id).starts_with("$name, ") && s.scene.control(id) is .Some(_) { return .Some(id) }
+    }
+    .None
+}
+
+fn Stage.has(s: Stage, name: str) -> bool { s.find(name) is .Some(_) }
+
+/// Presses the control as the keyboard does. `false` when there is none.
+fn Stage.press(mut s: Stage, name: str) -> bool {
+    let .Some(id) = s.find(name) else { return false }
+    s.input(.Activate { id })
+    true
+}
+
+/// The place of the first text that contains `part`, from the top.
+fn Stage.top_of(s: Stage, part: str) -> Option<f32> {
+    let d = s.scene.slab.v.decl
+    for i in 0..d.len() {
+        let end = d.text_at[i] + d.text_len[i]
+        let text = std.text.from_utf8_slice(d.bytes[d.text_at[i].to_u64()..end.to_u64()]) catch { std.Malformed { .. } => continue }
+        if text.contains(part) && s.scene.rect_of(d.id[i]) is .Some(r) { return .Some(r.y) }
+    }
+    .None
+}
+
+fn Stage.shows(s: Stage, part: str) -> bool { s.top_of(part) is .Some(_) }
+
+/// Controls that a screen reader cannot name.
+fn Stage.unnamed(s: Stage) -> Vec<str> {
+    [spoken.clone() for spoken in s.spoken()
+        if spoken.starts_with("button") || spoken.starts_with("text field") || spoken.starts_with("switch") || spoken.starts_with(", ")]
+}
+
+fn Stage.weak_contrast(s: Stage) -> Vec<str> {
+    let found: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(s.scene, ui.ContrastConfig { theme: s.host.state.theme }, mut found)
+    [f.detail.clone() for f in found]
+}
+
+/// Contents that a user cannot see or press because of the layout.
+fn Stage.broken_layout(s: Stage) -> Vec<str> {
+    ["${f.rule.slug()}: ${f.detail}" for f in ui.lint_layout(s.scene, ui.LayoutLintConfig { theme: s.host.state.theme })
+        if f.rule is .ZeroSizeInteractive | .TinyHitTarget | .SiblingOverlap | .DuplicateSiblingKey]
+}
+
+const SOME_DAY_NS: i64 = 1_798_000_000_000_000_000
+
+fn id_of(raw: i64) -> moustache.store.EntryId { moustache.store.EntryId { raw } }
+
+fn moment(back_s: i64) -> std.time.Timestamp { std.time.Timestamp { ns: SOME_DAY_NS - back_s * 1_000_000_000 } }
+
+fn spoken_words(heard: str, written: str) -> moustache.store.Dictation {
+    moustache.store.Dictation {
+        app: "Notes.exe", domain: .None, started_by: .Hold, engine: .Some(.Gemma), language: .None, heard: heard.clone(), written: written.clone()
+        polish: .Some(.Applied), delivery: .Some(.Pasted), audio_ms: 1_000, recognize_ms: 90, polish_ms: 200, paste_ms: 20
+    }
+}
+
+fn many(count: i64) -> Vec<moustache.store.Entry> {
+    let out: Vec<moustache.store.Entry> = []
+    let n: i64 = 1
+    while n <= count { out.push(dictated(n, "a", "A")); n += 1 }
+    out
+}
+
+fn dictated(raw: i64, heard: str, written: str) -> moustache.store.Entry {
+    moustache.store.Entry { id: id_of(raw), at: moment(100 - raw), trashed_at: .None, content: .Dictation(spoken_words(heard, written)) }
+}
+
+fn summary(stage: moustache.store.Stage) -> moustache.store.MeetingSummary {
+    moustache.store.MeetingSummary { title: "Weekly plan", mode: .OnlineCall, stage, duration_ms: .Some(1_800_000), excerpt: "We start with the budget" }
+}
+
+fn met(raw: i64) -> moustache.store.Entry {
+    moustache.store.Entry { id: id_of(raw), at: moment(90_000), trashed_at: .None, content: .Meeting(summary(.Ready)) }
+}
+
+fn segment(raw: i64, speaker: i64, text: str) -> moustache.store.Segment {
+    moustache.store.Segment {
+        id: moustache.store.SegmentId { raw }, speaker: .Some(moustache.store.SpeakerId { raw: speaker }), channel: .None
+        start_ms: raw.to_u64() * 5_000, end_ms: raw.to_u64() * 5_000 + 4_000, heard: text.clone(), text: text.clone(), words: []
+    }
+}
+
+fn meeting(stage: moustache.store.Stage, segments: i64) -> moustache.store.Meeting {
+    moustache.store.Meeting {
+        at: moment(90_000), summary: summary(stage), user_notes: "Ask for the date", ai_notes: [], corrections: []
+        speakers: [
+            moustache.store.Speaker { id: moustache.store.SpeakerId { raw: 1 }, label: "You", person: .Me, certainty: .High },
+            moustache.store.Speaker { id: moustache.store.SpeakerId { raw: 2 }, label: "Speaker 1", person: .Unknown, certainty: .Low },
+        ]
+        segments: [segment(n, 1 + n % 2, "Sentence number $n.") for n in 1..segments + 1]
+    }
+}
+
+fn point(text: str, source: i64) -> moustache.store.AiNote {
+    moustache.store.AiNote { kind: .Point, text: text.clone(), sources: [moustache.store.SegmentId { raw: source }] }
+}
+
+/// A state after setup, with the entries that the store gave.
+fn ready(move entries: Vec<moustache.store.Entry>) -> State {
+    let s = State { settings: moustache.store.Settings { setup: .Finished }, clock: Clock { now: moment(0) }, download: .Ready }
+    let _ = s.start()
+    let _ = s.update(.TimelineLoaded { turn: 1, entries })
+    let _ = s.update(.WordsLoaded { terms: [], snippets: [], rules: [] })
+    s
+}
+
+/// The same state with this meeting open.
+fn in_meeting(move record: moustache.store.Meeting) -> State {
+    let s = ready([met(7)])
+    let _ = s.update(.Open(id_of(7)))
+    let _ = s.update(.MeetingLoaded { id: id_of(7), record })
+    s
+}
+
+fn open_meeting(s: State) -> Option<OpenMeeting> { if s.detail is .Meeting(m) { .Some(m.clone()) } else { .None } }

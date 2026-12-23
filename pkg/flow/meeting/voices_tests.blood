@@ -1,0 +1,199 @@
+/// Voices and speakers, with short vectors in place of real voiceprints.
+namespace moustache.flow
+
+priv fn enrolled(profile: u64, name: str, print: Vec<f32>) -> EnrolledVoice {
+    EnrolledVoice { profile, name: name.clone(), owner: .Other, print: print.clone() }
+}
+
+priv fn is_near(a: f32, b: f32) -> bool { (a - b).abs() < 0.0001 }
+
+priv const LONG: u64 = 48_000
+priv const SHORT: u64 = 16_000
+
+test "similarity compares direction and not size" {
+    assert is_near(voice_similarity([1.0, 0.0], [2.0, 0.0]), 1.0)
+    assert is_near(voice_similarity([1.0, 0.0], [0.0, 3.0]), 0.0)
+    assert is_near(voice_similarity([1.0, 0.0], [-1.0, 0.0]), -1.0)
+}
+
+test "vectors that cannot be compared have no similarity" {
+    let none: Vec<f32> = []
+    assert voice_similarity([1.0], [1.0, 0.0]) == 0.0
+    assert voice_similarity([0.0, 0.0], [1.0, 0.0]) == 0.0
+    assert voice_similarity(none, none) == 0.0
+}
+
+test "a clear voice gets the name of the person" {
+    let people = [
+        enrolled(1, "Anna", [1.0, 0.0, 0.0]), enrolled(2, "Bram", [0.8, 0.6, 0.0]),
+        enrolled(3, "Cees", [0.0, 0.0, 1.0]), enrolled(4, "Wrong size", [1.0, 0.0]),
+    ]
+    let found = match_voice(people, [0.6, 0.8, 0.0])
+    assert found is .Some(m) && m.profile == 2 && is_near(m.similarity, 0.96)
+    assert match_voice(people, [0.48, -0.6, 0.45]).is_none()
+}
+
+test "a voice between two people gets no name" {
+    let people = [enrolled(10, "Anna", [0.8, 0.6, 0.0]), enrolled(11, "Bram", [0.79, 0.613, 0.0])]
+    assert match_voice(people, [1.0, 0.0, 0.0]).is_none()
+}
+
+test "two prints of one person do not compete" {
+    let people = [
+        enrolled(10, "Anna", [0.85, 0.526, 0.0]), enrolled(10, "Anna", [0.84, 0.542, 0.0]),
+        enrolled(11, "Bram", [0.0, 1.0, 0.0]),
+    ]
+    assert match_voice(people, [1.0, 0.0, 0.0]) is .Some(m) && m.profile == 10
+}
+
+test "the microphone is the user, also without a voiceprint" {
+    let b = SpeakerBook.new()
+    let id = b.on_microphone(.None, [])
+    assert b.on_microphone(.Some([0.2, 0.9]), []) == id
+    assert b.speakers() == [MeetingSpeaker { id, label: "You", identity: .User }]
+}
+
+test "the microphone is another person only when the voice is clearly different" {
+    let me = EnrolledVoice { profile: 1, name: "Me", owner: .User, print: [1.0, 0.0] }
+    let people = [me, enrolled(2, "Anna", [0.0, 1.0])]
+    let b = SpeakerBook.new()
+    let user = b.on_microphone(.Some([0.5, 0.86]), people)
+    let anna = b.on_microphone(.Some([0.1, 0.99]), people)
+    assert b.speakers()[0].identity == .User
+    assert anna != user
+    assert b.speakers()[1].label == "Anna"
+}
+
+test "a new voice is a new speaker and a known voice is not" {
+    let b = SpeakerBook.new()
+    let first = b.on_remote(.Some([1.0, 0.0, 0.0]), LONG, [])
+    let second = b.on_remote(.Some([0.0, 1.0, 0.0]), LONG, [])
+    assert first != second
+    assert b.on_remote(.Some([0.95, 0.1, 0.0]), LONG, []) == first
+    assert [s.label.clone() for s in b.speakers()] == ["Speaker 1", "Speaker 2"]
+}
+
+test "short audio does not make a new speaker" {
+    let b = SpeakerBook.new()
+    let first = b.on_remote(.Some([1.0, 0.0]), LONG, [])
+    assert b.on_remote(.Some([0.0, 1.0]), SHORT, []) == first
+    assert b.on_remote(.None, SHORT, []) == first
+    assert b.speakers().len() == 1
+}
+
+test "a voice near a known speaker is not a new speaker" {
+    let b = SpeakerBook.new()
+    let first = b.on_remote(.Some([1.0, 0.0]), LONG, [])
+    assert b.on_remote(.Some([0.5, 0.866]), LONG, []) == first
+}
+
+test "remote audio is never the user" {
+    let me = EnrolledVoice { profile: 1, name: "Me", owner: .User, print: [1.0, 0.0] }
+    let remote = SpeakerBook.new()
+    let _ = remote.on_remote(.Some([1.0, 0.0]), LONG, [me.clone()])
+    assert remote.speakers()[0].identity == .Unnamed
+    let room = SpeakerBook.new()
+    let _ = room.in_room(.Some([1.0, 0.0]), LONG, [me])
+    assert room.speakers()[0].identity == .User
+}
+
+test "an unnamed speaker is unsure when people are enrolled" {
+    let b = SpeakerBook.new()
+    let _ = b.on_remote(.Some([1.0, 0.0]), LONG, [enrolled(2, "Anna", [0.0, 1.0])])
+    assert b.speakers()[0].certainty == .Unsure
+    let _ = b.on_remote(.Some([0.0, 1.0]), LONG, [enrolled(2, "Anna", [0.0, 1.0])])
+    assert b.speakers()[1].identity == .Person { profile: 2 }
+}
+
+priv fn turn(start_ms: u64, end_ms: u64, cluster: u64) -> VoiceTurn { VoiceTurn { start_ms, end_ms, cluster } }
+
+test "near turns join and a very short voice goes to its neighbor" {
+    let cleaned = clean_turns([
+        turn(12_000, 16_000, 1), turn(0, 4_000, 0), turn(4_400, 5_300, 99), turn(5_800, 10_000, 0), turn(7, 7, 3),
+    ])
+    assert cleaned == [turn(0, 10_000, 0), turn(12_000, 16_000, 1)]
+}
+
+test "similar clusters become one and the longest keeps its number" {
+    let voices = [
+        ClusterVoice { cluster: 0, speech_ms: 5_000, print: .Some([1.0, 0.0]) },
+        ClusterVoice { cluster: 1, speech_ms: 60_000, print: .Some([0.9, 0.3]) },
+        ClusterVoice { cluster: 2, speech_ms: 30_000, print: .Some([0.0, 1.0]) },
+        ClusterVoice { cluster: 3, speech_ms: 500, print: .None },
+    ]
+    let moves = merge_similar_clusters(voices, SAME_CLUSTER_LEAST)
+    assert moves == [ClusterMove { from: 0, to: 1 }]
+    let turns = [turn(0, 1_000, 0), turn(1_000, 2_000, 2)]
+    move_clusters(mut turns, moves)
+    assert turns == [turn(0, 1_000, 1), turn(1_000, 2_000, 2)]
+}
+
+test "a chain of similar clusters moves to one number" {
+    let voices = [
+        ClusterVoice { cluster: 0, speech_ms: 1_000, print: .Some([1.0, 0.0]) },
+        ClusterVoice { cluster: 1, speech_ms: 2_000, print: .Some([0.99, 0.1]) },
+        ClusterVoice { cluster: 2, speech_ms: 9_000, print: .Some([0.9, 0.4]) },
+    ]
+    let moves = merge_similar_clusters(voices, SAME_CLUSTER_LEAST)
+    assert moves.len() == 2
+    assert moves.view_of().all { m => m.to == 2 }
+}
+
+test "a small cluster joins the nearest large cluster" {
+    let turns = [turn(0, 60_000, 0), turn(280_000, 281_500, 5), turn(100_000, 102_000, 7), turn(110_000, 150_000, 3)]
+    assert absorb_small_clusters(turns, [], LEAST_CLUSTER_MS)
+        == [ClusterMove { from: 5, to: 3 }, ClusterMove { from: 7, to: 3 }]
+}
+
+test "a small cluster joins the most similar voice when there is a print" {
+    let turns = [turn(0, 60_000, 0), turn(280_000, 281_500, 5), turn(110_000, 150_000, 3)]
+    let voices = [
+        ClusterVoice { cluster: 0, speech_ms: 60_000, print: .Some([1.0, 0.0]) },
+        ClusterVoice { cluster: 3, speech_ms: 40_000, print: .Some([0.0, 1.0]) },
+        ClusterVoice { cluster: 5, speech_ms: 1_500, print: .Some([0.9, 0.1]) },
+    ]
+    assert absorb_small_clusters(turns, voices, LEAST_CLUSTER_MS) == [ClusterMove { from: 5, to: 0 }]
+}
+
+test "small clusters stay when no cluster is large" {
+    assert absorb_small_clusters([turn(0, 1_000, 0), turn(1_000, 2_000, 1)], [], LEAST_CLUSTER_MS).is_empty()
+}
+
+priv fn said(id: u64, speaker: u64, start_ms: u64, end_ms: u64) -> MeetingSegment {
+    MeetingSegment { id, speaker: .Some(speaker), start_ms, end_ms, text: "" }
+}
+
+test "clusters map to live speakers and the segments of the user stay" {
+    let segments = [
+        said(10, 1, 0, 1_000), said(11, 2, 1_000, 3_000), said(12, 2, 3_000, 5_000), said(13, 3, 5_000, 7_000),
+        said(14, 3, 7_000, 9_000),
+    ]
+    let turns = [turn(1_000, 3_000, 0), turn(3_000, 7_000, 1), turn(7_000, 9_000, 2)]
+    let plan = plan_speakers(segments, .Some(1), turns)
+    assert plan.segments.len() == 4
+    assert !plan.segments.any({ s => s.segment == 10 })
+    assert plan.known == [ClusterSpeaker { cluster: 0, speaker: 2 }, ClusterSpeaker { cluster: 1, speaker: 3 }]
+    assert plan.unknown == [2]
+}
+
+test "a segment near a turn joins it without a vote" {
+    let segments = [said(11, 2, 1_000, 3_000), said(12, 3, 3_500, 4_000), said(13, 3, 20_000, 21_000)]
+    let plan = plan_speakers(segments, .None, [turn(1_000, 3_200, 0)])
+    assert plan.segments == [SegmentCluster { segment: 11, cluster: 0 }, SegmentCluster { segment: 12, cluster: 0 }]
+    assert plan.known == [ClusterSpeaker { cluster: 0, speaker: 2 }]
+}
+
+test "unnamed speakers count in order of first speech" {
+    let speakers = [
+        MeetingSpeaker { id: 1, label: "You", identity: .User },
+        MeetingSpeaker { id: 5, label: "Speaker 7", identity: .Unnamed },
+        MeetingSpeaker { id: 6, label: "Speaker 3", identity: .Unnamed },
+        MeetingSpeaker { id: 7, label: "Anna", identity: .Person { profile: 9 } },
+        MeetingSpeaker { id: 8, label: "The customer", identity: .Unnamed },
+    ]
+    let segments = [
+        said(1, 1, 0, 500), said(2, 6, 500, 900), said(3, 7, 900, 1_000), said(4, 5, 1_000, 2_000), said(5, 8, 2_000, 3_000),
+    ]
+    assert renumber_speakers(speakers, segments)
+        == [SpeakerLabel { speaker: 6, label: "Speaker 1" }, SpeakerLabel { speaker: 5, label: "Speaker 2" }]
+}

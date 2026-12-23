@@ -1,0 +1,56 @@
+/// The icon next to the clock, and its menu.
+namespace moustache.platform
+
+@derive(Eq)
+pub enum TrayItem {
+    /// `id` comes back in `TrayEvent.Chosen`. It is from 1 to 9,999.
+    Choice { id: u32, text: str }
+    Separator
+}
+
+@derive(Eq)
+pub struct TrayLook {
+    /// A PNG picture of 32 by 32 points. The standard icon of Windows takes its place when it is empty.
+    pub icon: Vec<u8>
+    /// The text under the pointer. Windows shows at most 127 characters.
+    pub tip: str
+    pub menu: Vec<TrayItem>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrayEvent {
+    /// A click on the icon, or a second start of Moustache.
+    Open
+    Chosen { id: u32 }
+}
+
+pub shareable service NotificationArea {
+    /// Shows the icon, or changes it when it is there.
+    fn show(look: TrayLook) fails { SystemError }
+    /// The next event. `None` when nothing happened in this time.
+    fn next(wait: std.time.Duration) -> Option<TrayEvent>
+    fn hide()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TrayGesture { Click, Menu }
+
+/// What the user did with the icon, from the message that Windows sends (version 4 of the interface).
+priv fn tray_gesture(long: i64) -> Option<TrayGesture> {
+    match long & 0xFFFF {
+        // A click, or Enter and Space with the keyboard.
+        0x400 | 0x401 => .Some(.Click),
+        0x7B => .Some(.Menu),
+        _ => .None,
+    }
+}
+
+/// The text in the fixed space of the record. The last unit stays 0.
+priv fn tip_units(text: str) -> [u16; 128] {
+    let out: [u16; 128] = [0; 128]
+    let units = std.utf16.utf8_to_utf16(text)
+    for i in 0..std.num.min(units.len(), 127) { out[i] = units[i] }
+    // Half of a character pair is not a character.
+    if units.len() > 127 && std.utf16.is_high_surrogate(out[126]) { out[126] = 0 }
+    out
+}

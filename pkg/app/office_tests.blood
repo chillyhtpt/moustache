@@ -1,0 +1,63 @@
+/// The same app with its real worker tasks. The fakes answer immediately, so these tests are about the tasks only.
+namespace moustache.app
+
+/// Longer than a tap, which does not dictate.
+const HOLD_NS: u64 = 600_000_000
+
+/// Does the work of the owner thread until `is_done`, or for ten seconds.
+fn serve(mut app: App, lines: Lines, is_done: |App| -> bool) needs { Switch, std.sys.Clock } {
+    let end = time_now().ns + 10_000_000_000
+    while !is_done(app) && time_now().ns < end {
+        if lines.news.recv_timeout(10_000_000) is .Ok(news) { hand_out_all(lines, app.take(time_now(), news)) }
+        hand_out_all(lines, app.tick(time_now()))
+    }
+}
+
+fn hand_out_all(lines: Lines, move works: Vec<Work>) needs { Switch } { for work in move works { let _ = lines.hand_out(move work) } }
+
+fn press(mut app: App, lines: Lines, signal: moustache.platform.KeySignal) needs { Switch, std.sys.Clock } {
+    hand_out_all(lines, app.take(time_now(), .Key(moustache.platform.KeyEvent { signal, at: time_now() })))
+}
+
+test "the worker tasks take a dictation from the key to the store" {
+    provide {
+        std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory
+        MeetingSound.OfComputer, Tapes.InMemory, Switch.Live, moustache.Fetch.Memory([], .Normal), moustache.Sha256.InBlood
+    } {
+        Computer.will_hear(["hello world"])
+        let app = App.new(moustache.store.Settings { setup: .Finished }, test_folders())
+        let lines = Lines.open()
+        with_workers(lines, Places.of(test_folders())) {
+            press(mut app, lines, .Down)
+            let held = time_now().ns + HOLD_NS
+            serve(mut app, lines) { _ => Computer.is_recording() }
+            Computer.speak(voice(1_000))
+            serve(mut app, lines) { a => a.bar is .Listening { .. } && time_now().ns >= held }
+            press(mut app, lines, .Up)
+            serve(mut app, lines) { a => a.bar is .Done(_) }
+        }
+        Lines.release(move lines)
+        // The disk has no model files, so the worker that looks for them turns the polish off.
+        assert Computer.pasted() == ["hello world"]
+        // The store worker ends last, so the words are there after the end.
+        assert dictations()?.len() == 1
+    }
+}
+
+test "an open dictation stays on the disk when Moustache ends" {
+    provide {
+        std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory
+        MeetingSound.OfComputer, Tapes.InMemory, Switch.Live, moustache.Fetch.Memory([], .Normal), moustache.Sha256.InBlood
+    } {
+        let app = App.new(moustache.store.Settings { setup: .Finished }, test_folders())
+        let lines = Lines.open()
+        with_workers(lines, Places.of(test_folders())) {
+            press(mut app, lines, .Down)
+            serve(mut app, lines) { _ => Computer.is_recording() }
+            Computer.speak(voice(1_000))
+            serve(mut app, lines) { a => a.bar is .Listening { .. } }
+        }
+        Lines.release(move lines)
+        assert moustache.platform.find_lost_recording("/m/recovery", []) is .Some(_)
+    }
+}

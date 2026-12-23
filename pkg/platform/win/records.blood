@@ -1,0 +1,163 @@
+/// The records of Windows for 64-bit programs. `records_tests.blood` checks each size and position.
+namespace moustache.platform
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct Guid { pub a: u32, pub b: u16, pub c: u16, pub d: [u8; 8] }
+
+/// `KBDLLHOOKSTRUCT`
+@derive(Copy)
+@repr(C)
+pub struct KeyRecord { pub key: u32 = 0, pub scan: u32 = 0, pub flags: u32 = 0, pub time: u32 = 0, pub extra: u64 = 0 }
+
+/// `INPUT` with a `KEYBDINPUT`
+@derive(Copy)
+@repr(C)
+pub struct SentKey {
+    pub kind: u32 = 1
+    pub gap: u32 = 0
+    pub key: u16
+    pub scan: u16 = 0
+    pub flags: u32 = 0
+    pub time: u32 = 0
+    pub gap_2: u32 = 0
+    pub extra: u64 = OWN_KEY_TAG
+    pub rest: u64 = 0
+}
+
+/// `MSG`
+@derive(Copy)
+@repr(C)
+pub struct Message {
+    pub window: u64 = 0
+    pub message: u32 = 0
+    pub word: u64 = 0
+    pub long: i64 = 0
+    pub time: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+/// `WNDCLASSW`
+@repr(C)
+pub struct WindowClass {
+    pub style: u32 = 0
+    pub procedure: u64
+    pub class_extra: i32 = 0
+    pub window_extra: i32 = 0
+    pub module: u64 = 0
+    pub icon: u64 = 0
+    pub cursor: u64 = 0
+    pub background: u64 = 0
+    pub menu: u64 = 0
+    pub name: u64
+}
+
+/// `NOTIFYICONDATAW`
+@repr(C)
+pub struct TrayRecord {
+    pub size: u32 = 976
+    pub window: u64
+    pub id: u32 = 1
+    pub flags: u32
+    pub message: u32
+    pub icon: u64
+    pub tip: [u16; 128]
+    pub state: u32 = 0
+    pub state_mask: u32 = 0
+    pub info: [u16; 256] = [0; 256]
+    pub version: u32 = 4
+    pub info_title: [u16; 64] = [0; 64]
+    pub info_flags: u32 = 0
+    pub guid: Guid = NO_GUID
+    pub balloon_icon: u64 = 0
+}
+
+/// `PROCESSENTRY32W`
+@repr(C)
+pub struct ProcessRecord {
+    pub size: u32 = 568
+    pub usage: u32 = 0
+    pub process: u32 = 0
+    pub heap: u64 = 0
+    pub module: u32 = 0
+    pub threads: u32 = 0
+    pub parent: u32 = 0
+    pub priority: i32 = 0
+    pub flags: u32 = 0
+    pub executable: [u16; 260] = [0; 260]
+}
+
+/// `CREDENTIALW`
+@repr(C)
+pub struct CredentialRecord {
+    pub flags: u32 = 0
+    pub kind: u32 = 1
+    pub target: u64 = 0
+    pub comment: u64 = 0
+    pub written_low: u32 = 0
+    pub written_high: u32 = 0
+    pub secret_bytes: u32 = 0
+    pub secret: u64 = 0
+    pub persist: u32 = 2
+    pub attribute_count: u32 = 0
+    pub attributes: u64 = 0
+    pub alias: u64 = 0
+    pub user: u64 = 0
+}
+
+/// `WAVEFORMATEX`. Windows packs it to 18 bytes. The two bytes at the end here are never read.
+@derive(Copy)
+@repr(C)
+pub struct WaveFormat {
+    pub tag: u16 = 1
+    pub channels: u16 = 2
+    pub rate: u32 = 48_000
+    pub bytes_per_second: u32 = 192_000
+    pub frame_bytes: u16 = 4
+    pub bits: u16 = 16
+    pub extra: u16 = 0
+}
+
+/// `PROPERTYKEY`
+@derive(Copy)
+@repr(C)
+pub struct PropertyKey { pub group: Guid, pub id: u32 }
+
+/// `PROPVARIANT`
+@derive(Copy)
+@repr(C)
+pub struct PropertyValue {
+    pub kind: u16 = 0
+    pub gap: [u16; 3] = [0; 3]
+    pub value: u64 = 0
+    pub value_2: u64 = 0
+}
+
+/// `POINT`
+@derive(Copy)
+@repr(C)
+pub struct ScreenPoint { pub x: i32 = 0, pub y: i32 = 0 }
+
+pub const NO_GUID: Guid = Guid { a: 0, b: 0, c: 0, d: [0, 0, 0, 0, 0, 0, 0, 0] }
+/// `MMDeviceEnumerator`
+priv const CLASS_DEVICES: Guid = Guid { a: 0xBCDE_0395, b: 0xE52F, c: 0x467C, d: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E] }
+/// `IMMDeviceEnumerator`
+priv const IID_DEVICES: Guid = Guid { a: 0xA956_64D2, b: 0x9614, c: 0x4F35, d: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6] }
+/// `IAudioClient`
+priv const IID_CLIENT: Guid = Guid { a: 0x1CB9_AD4C, b: 0xDBFA, c: 0x4C32, d: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2] }
+/// `IAudioCaptureClient`
+priv const IID_CAPTURE: Guid = Guid { a: 0xC8AD_BD64, b: 0xE71E, c: 0x48A0, d: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17] }
+/// `IAudioSessionManager2`
+priv const IID_SESSIONS: Guid = Guid { a: 0x77AA_99A0, b: 0x1BD6, c: 0x484F, d: [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F] }
+/// `IAudioSessionControl2`
+priv const IID_SESSION: Guid = Guid { a: 0xBFB7_FF88, b: 0x7239, c: 0x4FC9, d: [0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D] }
+/// `IAudioEndpointVolume`
+priv const IID_VOLUME: Guid = Guid { a: 0x5CDF_2C82, b: 0x841E, c: 0x4546, d: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A] }
+/// `FOLDERID_LocalAppData`
+priv const FOLDER_LOCAL_DATA: Guid = Guid { a: 0xF1B3_2785, b: 0x6FBA, c: 0x4FCF, d: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91] }
+/// `PKEY_Device_FriendlyName`
+priv const KEY_DEVICE_NAME: PropertyKey = PropertyKey {
+    group: Guid { a: 0xA45C_254E, b: 0xDF1C, c: 0x4EFD, d: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0] }
+    id: 14
+}

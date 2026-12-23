@@ -1,0 +1,201 @@
+namespace moustache.ui
+
+priv fn loads(sent: [Request]) -> u64 { [r.clone() for r in sent if r is .LoadTimeline { .. }].len() }
+
+priv fn main_stage(move state: State) -> Stage { stage(move state, .Main) }
+
+priv fn with_open_dictation(heard: str, written: str) -> State {
+    let s = ready([dictated(1, heard, written)])
+    let _ = s.update(.Open(id_of(1)))
+    let _ = s.update(.EntryLoaded(dictated(1, heard, written)))
+    s
+}
+
+test "the main window has exactly three destinations" {
+    assert [page.label() for page in Page.values()] == ["Timeline", "Words", "Settings"]
+    let s = main_stage(ready([]))
+    for page in Page.values() {
+        assert s.press(page.label())
+        assert s.host.state.page == page
+    }
+}
+
+test "dictations and meetings are in one list with the day above them" {
+    let s = main_stage(ready([dictated(1, "hello", "Hello."), met(7)]))
+    assert s.shows("Hello.")
+    assert s.shows("Weekly plan")
+    assert s.shows("Today")
+}
+
+test "a search waits for a pause in the typing" {
+    let s = ready([])
+    let first = s.update(.Search("bud"))
+    let _ = s.update(.Search("budget"))
+    assert loads(first) == 0
+    assert loads(s.update(.SearchPause(2))) == 0
+    let sent = s.update(.SearchPause(3))
+    assert sent.len() == 1
+    assert sent[0] is .LoadTimeline { query, .. } && query.text == "budget"
+}
+
+test "a late answer to an old search does not show" {
+    let s = ready([dictated(1, "a", "A")])
+    let _ = s.update(.Search("b"))
+    let _ = s.update(.TimelineLoaded { turn: 1, entries: [] })
+    assert s.timeline.entries.len() == 1
+}
+
+test "the list asks for older entries near its end, one time" {
+    let s = ready(many(50))
+    let first = s.update(.Scroll(.Rows(20)))
+    let second = s.update(.Scroll(.Rows(1)))
+    assert loads(first) == 1
+    assert loads(second) == 0
+    let _ = s.update(.TimelineLoaded { turn: 2, entries: [dictated(60, "b", "B")] })
+    assert s.timeline.entries.len() == 51
+}
+
+test "an empty timeline, an empty search and an empty trash say different things" {
+    let s = ready([])
+    assert main_stage(s.clone()).shows("Speak in any application")
+    s.timeline.search = "budget"
+    assert main_stage(s.clone()).shows("Nothing found")
+    s.timeline.search = ""
+    s.timeline.shelf = .Trash
+    assert main_stage(move s).shows("The trash is empty")
+}
+
+test "the timeline shows that it loads, and an error with its next step" {
+    let s = ready([])
+    s.timeline.loading = .Waiting
+    assert main_stage(s.clone()).shows("Loading")
+    s.timeline.loading = .Failed(.DiskFull)
+    let failed = main_stage(move s)
+    assert failed.shows("The disk is full. Free some space and try again.")
+    assert failed.press("Try again")
+    assert loads(failed.host.sent) == 1
+}
+
+test "a dictation shows the final words above the words as heard" {
+    let s = main_stage(with_open_dictation("um send the plan", "Send the plan."))
+    let heard = s.top_of("um send the plan") ?? 0.0
+    let title = s.top_of("As heard") ?? 0.0
+    assert title > 0.0
+    assert heard > title
+}
+
+test "the words as heard come back with one action, and one more action takes that back" {
+    let s = main_stage(with_open_dictation("um send the plan", "Send the plan."))
+    assert s.press("Use these words")
+    assert s.host.sent.contains(.SetWords { id: id_of(1), text: "um send the plan" })
+    assert s.press("Undo")
+    assert s.host.sent.contains(.SetWords { id: id_of(1), text: "Send the plan." })
+}
+
+test "a dictation can be copied and pasted again" {
+    let s = main_stage(with_open_dictation("send it", "Send it."))
+    assert s.press("Copy")
+    assert s.press("Paste again")
+    assert s.host.sent.contains(.Copy("Send it."))
+    assert s.host.sent.contains(.PasteAgain(id_of(1)))
+}
+
+test "a deleted entry goes to the trash and has an undo" {
+    let s = main_stage(with_open_dictation("send it", "Send it."))
+    assert s.press("Move to trash")
+    assert s.host.sent.contains(.Trash(id_of(1)))
+    assert s.host.state.timeline.entries.is_empty()
+    assert s.press("Undo")
+    assert s.host.sent.contains(.Untrash(id_of(1)))
+}
+
+test "the list says why a text is not polished or not pasted" {
+    let d = spoken_words("a", "A")
+    assert outcome(d) is .None
+    assert outcome(moustache.store.Dictation { delivery: .Some(.CopiedOnly), ..d.clone() }) == .Some("Copied, not pasted")
+    assert outcome(moustache.store.Dictation { polish: .Some(.Skipped(.TooSlow)), ..d.clone() }) == .Some("Not polished: the AI was too slow")
+    assert outcome(moustache.store.Dictation { polish: .Some(.Skipped(.TurnedOff)), ..d.clone() }) is .None
+}
+
+test "a crash shows one line, its details on request, and stays closed" {
+    let s = main_stage(ready([]))
+    s.host.state.banners = [.Crash { summary: "end byte index 6", details: "frame_12_symbol_name", open: false }]
+    s.scene.invalidate()
+    s.step()
+    assert s.shows("Moustache closed unexpectedly last time.")
+    assert !s.shows("frame_12_symbol_name")
+    assert s.press("Show details")
+    assert s.shows("frame_12_symbol_name")
+    assert s.press("Close")
+    assert s.host.sent == [.DismissCrash]
+    assert !s.shows("Moustache closed unexpectedly last time.")
+}
+
+test "a call never records before the user accepts" {
+    let s = ready([])
+    assert s.update(.Banner(.CallOffer { app: "Teams" })) == []
+    assert s.update(.AcceptBanner) == [.StartMeeting(.OnlineCall)]
+}
+
+test "the keyboard reaches the pages, scrolls and closes" {
+    let s = main_stage(with_open_dictation("send it", "Send it."))
+    s.key(.Escape)
+    assert s.host.state.detail is .Nothing
+    s.key(.Char { ch: '3' }, ui.Mods { cmd: true })
+    assert s.host.state.page is .Settings
+    s.key(.PageDown)
+    assert s.host.state.settings_page.reel.first > 0
+}
+
+test "Tab gives the focus to controls in the main window" {
+    let s = main_stage(ready([dictated(1, "a", "A")]))
+    let seen: Vec<ui.Id> = []
+    for _ in 0..8 {
+        s.key(.Tab)
+        let id = s.scene.focused()
+        if !id.is_none() && !seen.contains(id) { seen.push(id) }
+    }
+    assert seen.len() == 8
+}
+
+test "the wheel scrolls the list" {
+    let s = main_stage(ready(many(30)))
+    s.input(.Wheel { x: 300.0, y: 400.0, dy: 120.0 })
+    assert s.host.state.timeline.reel.first == 3
+}
+
+test "a slow wheel adds up to a row" {
+    let r = Reel {}.travel(.Wheel(25.0), 10)
+    assert r.first == 0
+    assert r.travel(.Wheel(25.0), 10).first == 1
+    assert r.travel(.Wheel(-900.0), 10).first == 0
+}
+
+test "sizes read as in Windows" {
+    assert size_text(512) == "512 B"
+    assert size_text(1_536) == "1.5 KB"
+    assert size_text(713_031_680) == "680 MB"
+    assert size_text(2_684_354_560) == "2.5 GB"
+}
+
+test "banners show one at a time" {
+    let state = ready([])
+    state.banners = [.SavedAudio, .Update { version: "3.0.1" }]
+    let s = main_stage(move state)
+    assert !s.shows("Version 3.0.1 is ready.")
+    assert s.press("Close")
+    assert s.shows("Version 3.0.1 is ready.")
+}
+
+test "a row in the list has one name with its words, source and time" {
+    let s = main_stage(ready([dictated(1, "hello", "Hello.")]))
+    assert s.press("Hello., Notes, ${s.host.state.clock.time(moment(99))}")
+    assert s.host.sent == [.LoadEntry(id_of(1))]
+}
+
+test "a scroll during the typing pause does not lose the search" {
+    let s = ready(many(50))
+    let _ = s.update(.Search("budget"))
+    let _ = s.update(.Scroll(.Rows(30)))
+    assert loads(s.update(.SearchPause(2))) == 1
+}

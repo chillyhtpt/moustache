@@ -1,0 +1,115 @@
+namespace moustache.platform
+
+priv fn user(process: u32, executable: str) -> MicrophoneUser {
+    MicrophoneUser { process, executable: executable.clone() }
+}
+priv fn browser(executable: str, title: str, domain: Option<str>) -> MicrophoneUser {
+    MicrophoneUser { process: 20, executable: executable.clone(), titles: [title.clone()], domain: domain.clone() }
+}
+priv fn plays(app: str) -> SoundSession { SoundSession { call_app: .Some(app.clone()), direction: .Plays } }
+priv fn records(app: str) -> SoundSession { SoundSession { call_app: .Some(app.clone()), direction: .Records } }
+
+test "Teams and Zoom on the microphone are calls" {
+    assert active_call([user(10, "ms-teams.exe")], 1) == .Some("Microsoft Teams")
+    assert active_call([user(10, "Zoom.exe")], 1) == .Some("Zoom")
+}
+
+test "a browser is a call by its title" {
+    assert active_call([browser("chrome.exe", "Meet - abc-defg-hij - Google Chrome", .None)], 1) == .Some("Google Meet")
+}
+
+test "a browser is a call by its site" {
+    assert active_call([browser("msedge.exe", "Chat", .Some("teams.microsoft.com"))], 1) == .Some("Microsoft Teams")
+}
+
+test "Slack in a browser is a call only in a huddle" {
+    assert active_call([browser("chrome.exe", "Huddle with Anna - Slack", .Some("app.slack.com"))], 1) == .Some("Slack Huddle")
+    assert active_call([browser("chrome.exe", "general - Slack", .Some("app.slack.com"))], 1) == .None
+}
+
+test "Moustache itself is never a call" {
+    assert active_call([user(1, "moustache.exe")], 1) == .None
+    assert active_call([user(1, "ms-teams.exe")], 1) == .None
+}
+
+test "media programs and media pages are never calls" {
+    assert active_call([user(5, "Spotify.exe")], 1) == .None
+    assert active_call([browser("chrome.exe", "Lofi beats - YouTube", .Some("youtube.com"))], 1) == .None
+    assert active_call([browser("chrome.exe", "Twitch - Google Meet tips", .Some("twitch.tv"))], 1) == .None
+}
+
+test "a voice note on another site is not a call" {
+    assert active_call([browser("firefox.exe", "Notes", .Some("example.com"))], 1) == .None
+}
+
+test "no microphone use is no call" { assert active_call([], 1) == .None }
+
+test "a site name inside another name does not match" {
+    assert active_call([browser("chrome.exe", "x", .Some("notzoom.us"))], 1) == .None
+    assert active_call([browser("chrome.exe", "x", .Some("app.zoom.us"))], 1) == .Some("Zoom")
+}
+
+test "a web view that Teams started is Teams" {
+    assert call_app_of(["msedgewebview2.exe", "msedgewebview2.exe", "ms-teams.exe"]) == .Some("ms-teams.exe")
+    assert call_app_of(["Zoom.exe"]) == .Some("zoom.exe")
+}
+
+test "a web view of another program is not a call app" {
+    assert call_app_of(["msedgewebview2.exe", "olk.exe"]) == .None
+    assert call_app_of([]) == .None
+}
+
+test "Teams meeting windows are not confused with the main window" {
+    assert is_meeting_window("Microsoft Teams", "Meeting with Anna | Microsoft Teams")
+    assert is_meeting_window("Microsoft Teams", "Call with Anna | Microsoft Teams")
+    assert !is_meeting_window("Microsoft Teams", "Chat | Meeting with Anna | Microsoft Teams")
+    assert !is_meeting_window("Microsoft Teams", "Calls | Microsoft Teams")
+    assert !is_meeting_window("Microsoft Teams", "Calendar | Calendar | Microsoft Teams")
+    assert !is_meeting_window("Microsoft Teams", "How to call an API - Google Chrome")
+}
+
+test "meeting windows of the other apps" {
+    assert is_meeting_window("Zoom", "Zoom Meeting")
+    assert !is_meeting_window("Zoom", "Zoom Workplace")
+    assert is_meeting_window("Google Meet", "Meet - abc-defg-hij - Google Chrome")
+    assert !is_meeting_window("Google Meet", "Google Meet - Google Chrome")
+    assert !is_meeting_window("Webex", "Webex Meetings")
+    assert !is_meeting_window("Slack", "Huddle with Anna - Slack")
+}
+
+test "sound of the web view and the meeting window are signs of a Teams call" {
+    let signs = call_signs("Microsoft Teams", [plays("ms-teams.exe"), SoundSession { call_app: .None, direction: .Records }], ["Meeting with Anna | Microsoft Teams"])
+    assert signs == CallSigns { sound: .Some(.PlaysOnly), window: .Some(.Open) }
+}
+
+test "a microphone session wins over playback" {
+    assert call_signs("Zoom", [plays("zoom.exe"), records("zoom.exe"), plays("zoom.exe")], []).sound == .Some(.UsesMicrophone)
+}
+
+test "the sound of another call app is no sign" {
+    assert call_signs("Zoom", [records("ms-teams.exe")], []).sound == .Some(.None)
+}
+
+test "a call in a browser gives only a window sign" {
+    assert call_signs("Google Meet", [records("chrome.exe")], []) == CallSigns { sound: .None, window: .Some(.Closed) }
+    assert is_web_only("Google Meet")
+    assert !is_web_only("Zoom")
+}
+
+test "an app without a title rule gives no window sign" {
+    assert call_signs("Discord", [], ["Meeting"]).window == .None
+}
+
+test "the parents of a process are followed until one is unknown" {
+    let table = [
+        ProcessRow { process: 7, parent: 5, executable: "msedgewebview2.exe" },
+        ProcessRow { process: 5, parent: 3, executable: "ms-teams.exe" },
+    ]
+    assert process_chain(table, 7) == ["msedgewebview2.exe", "ms-teams.exe"]
+    assert process_chain(table, 9) == []
+}
+
+test "a circle of parents ends" {
+    let table = [ProcessRow { process: 7, parent: 5, executable: "a.exe" }, ProcessRow { process: 5, parent: 7, executable: "b.exe" }]
+    assert process_chain(table, 7).len() == 8
+}

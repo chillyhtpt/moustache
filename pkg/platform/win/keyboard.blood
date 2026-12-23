@@ -1,0 +1,238 @@
+/// The low-level keyboard hook on its own thread. Windows removes a hook that answers slowly, so the hook only
+/// asks `KeyFilter` and puts a note in a channel.
+namespace moustache.platform
+
+/// The hook gets no data of the program, and Blood has no global variables. The handle of the state is in this
+/// variable of the process.
+priv const STATE_VARIABLE: str = "MOUSTACHE_KEYS"
+priv const KEYS_CLASS: str = "MoustacheKeys"
+priv const HOOK_AGAIN: u32 = 0x8001
+priv const SEND_MASK: u32 = 0x8002
+priv const NEW_OPTIONS: u32 = 0x8003
+priv const LOW_LEVEL_KEYBOARD: i32 = 13
+priv const KEY_UP: u32 = 2
+priv const VK_F24: u32 = 0x87
+
+@derive(Copy)
+priv struct KeyNote { signal: KeySignal, ticks: u32 }
+
+/// What the thread of the hook owns.
+priv linear struct KeyThread {
+    filter: KeyFilter
+    notes: std.sync.Sink<KeyNote>
+    /// Gets 0 when the hook works, or the error code.
+    ready: std.sync.Sink<i32>
+}
+
+priv bundle KeyNative = { Kernel32, User32, Wts32, Memory }
+
+@target(os: "windows")
+pub shareable extern service KeyEntries {
+    @c_symbol("moustache_platform_keys") fn thread() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("moustache_platform_key") fn hook() -> std.ffi.CFn<fn(i32, u64, u64) -> i64>
+    @c_symbol("moustache_platform_keys_window") fn window() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+@c_fn("moustache_platform_keys")
+pub fn keys_thread(state: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { KeyNative, KeyEntries } { run_keys(state) }
+    let _ = close_key_thread(state)
+    0
+}
+
+@c_fn("moustache_platform_keys_window")
+pub fn keys_window(window: u64, message: u32, word: u64, long: i64) -> i64 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { KeyNative } {
+        if hook_can_be_gone(message, word) { let _ = User32.post_thread_message(Kernel32.current_thread(), HOOK_AGAIN, 0, 0) }
+        User32.default_procedure(window, message, word, long)
+    }
+}
+
+@c_fn("moustache_platform_key")
+pub fn key_hook(code: i32, word: u64, record: u64) -> i64 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { KeyNative } {
+        if code == 0 && key_goes(word, record) is .Swallow { return 1 }
+        User32.next_hook(0, code, word, record)
+    }
+}
+
+priv fn key_goes(word: u64, record: u64) -> KeyPath needs { KeyNative } {
+    if !(std.os.target() is .Windows) { return .Pass }
+    // Key down and system key down, key up and system key up.
+    let motion: KeyMotion = match word {
+        0x100 | 0x104 => .Down,
+        0x101 | 0x105 => .Up,
+        _ => return .Pass,
+    }
+    let key = KeyRecord {}
+    let _ = Memory.read_key(mut key, record, 24)
+    let raw = RawKey { key: key.key, scan: key.scan, flags: key.flags, tag: key.extra, motion }
+    let state = state_from_variable()
+    let decision = std.hot.try_with_box_mut<KeyThread, KeyDecision>(state) { mut s =>
+        let d = s.filter.handle(raw) { is_down(VK_SHIFT) }
+        if d.report is .Some(report) { let _ = s.notes.send(KeyNote { signal: signal_of(report), ticks: key.time }) }
+        d
+    } ?? PASS
+    if decision.report is .Some(.Down(.Needed)) { let _ = User32.post_thread_message(Kernel32.current_thread(), SEND_MASK, 0, 0) }
+    decision.path
+}
+
+priv fn signal_of(report: KeyReport) -> KeySignal {
+    match report { .Down(_) => .Down, .Up => .Up, .Escape => .Escape }
+}
+
+priv fn state_from_variable() -> u64 needs { KeyNative } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let units = Vec.filled<u16>(24, 0)
+    let count = Kernel32.get_variable(wide(STATE_VARIABLE), mut units, 24)
+    if count == 0 || count >= 24 { return 0 }
+    std.num.parse_u64(text_of(units)) catch { std.Malformed => 0, std.Overflow => 0 }
+}
+
+priv fn is_down(key: u32) -> bool needs { User32 } {
+    if !(std.os.target() is .Windows) { return false }
+    User32.key_state_now(key.to_i32()) < 0
+}
+
+priv fn motion_of(key: u32) -> KeyMotion needs { User32 } { if is_down(key) { .Down } else { .Up } }
+
+priv fn modifiers_now() -> Modifiers needs { User32 } {
+    let alt_or_win: KeyMotion = if is_down(VK_LMENU) || is_down(VK_RMENU) || is_down(VK_LWIN) || is_down(VK_RWIN) { .Down } else { .Up }
+    Modifiers { left_shift: motion_of(VK_LSHIFT), right_shift: motion_of(VK_RSHIFT), alt_or_win }
+}
+
+/// Runs until `QUIT`.
+priv fn run_keys(state: u64) needs { KeyNative, KeyEntries } {
+    if !(std.os.target() is .Windows) { return }
+    let _ = Kernel32.set_variable(wide(STATE_VARIABLE), wide("$state"))
+    let _ = std.hot.try_with_box_mut<KeyThread, ()>(state) { mut s => prepare_keys(mut s.filter) }
+    let hook = User32.hook(LOW_LEVEL_KEYBOARD, KeyEntries.hook(), Kernel32.module(0), 0)
+    let answer = if hook == 0 { std.num.max(Kernel32.last_error().cast_signed(), 1) } else { 0 }
+    let window = if hook == 0 { 0 } else { open_keys_window() }
+    let _ = std.hot.try_with_box<KeyThread, ()>(state) { s => let _ = s.ready.send(answer) }
+    if hook == 0 { return }
+    let message = Message {}
+    while User32.get_message(mut message, 0, 0, 0) > 0 {
+        match message.message {
+            HOOK_AGAIN => { hook = hook_again(state, hook) },
+            SEND_MASK => { let _ = tap(VK_F24) },
+            NEW_OPTIONS => use_options(state, message.word),
+            _ => { let _ = User32.dispatch(message) },
+        }
+    }
+    let _ = Wts32.unwatch_session(window)
+    let _ = User32.destroy_window(window)
+    let _ = User32.unhook(hook)
+}
+
+/// Caps Lock must be off, because it does not reach Windows any more.
+priv fn prepare_keys(mut filter: KeyFilter) needs { User32 } {
+    if !(std.os.target() is .Windows) { return }
+    filter = KeyFilter.new(filter.options, modifiers_now())
+    if filter.options.key is .CapsLock && User32.key_state(VK_CAPITAL.to_i32()) & 1 != 0 { let _ = tap(VK_CAPITAL) }
+}
+
+priv fn use_options(state: u64, options: u64) needs { User32 } {
+    let .Some(new) = std.hot.try_box_into_inner<KeyOptions>(options) else { return }
+    let _ = std.hot.try_with_box_mut<KeyThread, ()>(state) { mut s =>
+        s.filter.configure(new)
+        prepare_keys(mut s.filter)
+    }
+}
+
+priv fn hook_again(state: u64, old: u64) -> u64 needs { KeyNative, KeyEntries } {
+    if !(std.os.target() is .Windows) { return old }
+    let new = User32.hook(LOW_LEVEL_KEYBOARD, KeyEntries.hook(), Kernel32.module(0), 0)
+    if new != 0 { let _ = User32.unhook(old) }
+    let note = KeyNote { signal: if new == 0 { .Lost } else { .Resumed }, ticks: Kernel32.ticks() }
+    let _ = std.hot.try_with_box_mut<KeyThread, ()>(state) { mut s =>
+        prepare_keys(mut s.filter)
+        let _ = s.notes.send(note)
+    }
+    if new == 0 { old } else { new }
+}
+
+/// A hidden window. Windows tells only windows about lock and sleep.
+priv fn open_keys_window() -> u64 needs { KeyNative, KeyEntries } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let window = open_window(KEYS_CLASS, KeyEntries.window().raw())
+    if window != 0 { let _ = Wts32.watch_session(window, 0) }
+    window
+}
+
+/// Presses and releases a key. The mark on it keeps it away from the hook.
+priv fn tap(key: u32) -> u32 needs { User32 } { send_keys([key_down(key), key_up(key)]) }
+
+priv fn key_down(key: u32) -> SentKey { SentKey { key: key.to_u16() } }
+priv fn key_up(key: u32) -> SentKey { SentKey { key: key.to_u16(), flags: KEY_UP } }
+
+/// The number of keys that Windows accepted.
+priv fn send_keys(keys: [SentKey]) -> u32 needs { User32 } {
+    if !(std.os.target() is .Windows) { return 0 }
+    User32.send_keys(keys.len().to_u32(), keys, 40)
+}
+
+priv fn close_key_thread(state: u64) -> bool {
+    let .Some(owned) = std.hot.try_box_into_inner<KeyThread>(state) else { return false }
+    release_key_thread(move owned)
+    true
+}
+
+priv fn release_key_thread(move owned: KeyThread) {
+    let KeyThread { filter: _, notes, ready } = move owned
+    std.sync.Sink.release(move notes)
+    std.sync.Sink.release(move ready)
+}
+
+pub layer Keyboard.Live(): Keyboard needs { Native, std.sys.Clock } {
+    let notes: std.sync.Channel<KeyNote> = new_key_notes()
+    defer release_key_notes(move notes)
+    let running: std.sync.Mutex<ThreadSlot> = std.sync.Mutex.new(ThreadSlot {})
+    defer stop_running(running)
+
+    fn start(options: KeyOptions) fails { SystemError } {
+        running.with_try { mut r =>
+            if r.thread is .Some(thread) { change_options(thread, options)? } else { r.thread = .Some(start_keys(options, notes.sink())?) }
+        }
+    }
+    fn next(wait: std.time.Duration) -> Option<KeyEvent> {
+        if !(std.os.target() is .Windows) { return .None }
+        let .Ok(note) = notes.recv_timeout(std.num.max(wait.ns, 0).to_u64()) else { return .None }
+        let now = std.time.Instant { ns: std.sys.Clock.now() }
+        .Some(KeyEvent { signal: note.signal, at: event_time(now, Kernel32.ticks(), note.ticks) })
+    }
+    fn tap_caps_lock() fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        if tap(VK_CAPITAL) != 2 { fail last_failure() }
+    }
+    fn stop() { stop_running(running) }
+}
+
+priv fn new_key_notes() -> std.sync.Channel<KeyNote> { std.sync.Channel.unbounded<KeyNote>() }
+priv fn release_key_notes(move notes: std.sync.Channel<KeyNote>) { std.sync.Channel.release(move notes) }
+
+priv fn change_options(thread: MessageThread, options: KeyOptions) needs { Native } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let .Ok(box) = std.hot.try_box_new_shared<KeyOptions>(options) else { fail .Windows { code: NO_MEMORY } }
+    if User32.post_thread_message(thread.id, NEW_OPTIONS, box, 0) == 0 { fail last_failure() }
+}
+
+priv fn start_keys(options: KeyOptions, move notes: std.sync.Sink<KeyNote>) -> MessageThread needs { Native } fails { SystemError } {
+    let ready: std.sync.Channel<i32> = std.sync.Channel.unbounded<i32>()
+    defer std.sync.Channel.release(move ready)
+    let state = match move std.hot.try_box_new_shared<KeyThread>(KeyThread { filter: KeyFilter.new(options, Modifiers {}), notes: move notes, ready: ready.sink() }) {
+        .Ok(handle) => handle,
+        .Err(back) => {
+            release_key_thread(move back)
+            fail .Windows { code: NO_MEMORY }
+        },
+    }
+    if !(std.os.target() is .Windows) {
+        let _ = close_key_thread(state)
+        fail .Unsupported
+    }
+    start_thread(KeyEntries.thread(), state, ready)?
+}

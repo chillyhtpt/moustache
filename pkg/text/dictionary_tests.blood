@@ -1,0 +1,120 @@
+namespace moustache.text
+
+priv fn dictionary(names: [str]) -> Dictionary {
+    Dictionary.new([Term { text: name.clone() } for name in names])
+}
+
+priv fn misheard(text: str, heard: str) -> Term { Term { text: text.clone(), misheard: .Some(heard.clone()) } }
+
+priv fn respelled(d: Dictionary, text: str) -> str {
+    std.text.join([ "${r.heard}>${r.written}" for r in d.respellings(text)], "|")
+}
+
+test "a product name is corrected while common words stay" {
+    let d = Dictionary.new([Term { text: "Supabase" }, misheard("Kubernetes", "cooper netties"), Term { text: "Barry" }])
+    assert d.correct("We host berry jam and super base on cooper netties.")
+        == "We host berry jam and Supabase on Kubernetes."
+}
+
+test "common words never become a term with few equal letters" {
+    let d = dictionary(["Snijders"])
+    for phrase in [
+        "to the right side of the transcript",
+        "on the side",
+        "inside",
+        "the site is down",
+        "two sides of the story",
+    ] {
+        assert d.correct(phrase) == phrase
+    }
+}
+
+test "near spellings of a name are corrected" {
+    let d = dictionary(["Snijders", "België", "Abresch", "Avancon"])
+    assert d.correct("sniders en Snyders") == "Snijders en Snijders"
+    assert d.correct("in belgie, bij abresh") == "in België, bij Abresch"
+    assert d.correct("avancon") == "Avancon"
+}
+
+test "Dutch and other European words survive the dictionary" {
+    let d = Dictionary.new([
+        Term { text: "België" }, Term { text: "patiënt" }, Term { text: "cliënten" }, Term { text: "ideeën" },
+        Term { text: "überhaupt" }, Term { text: "café" }, Term { text: "straße" }, Term { text: "Abresch" },
+        Term { text: "Avancon" }, misheard("Snijders", "snijders"), misheard("İbrahim", "ibrahim"),
+    ])
+    let sample = "In België en Ëlke straat überhaupt hebben cliënten en patiënt ideeën voor café op de straße bij Abresch, Avancon, Snijders en İbrahim."
+    assert d.correct(sample) == sample
+}
+
+test "a short word beside a term is not lost" {
+    let d = dictionary(["Splunk"])
+    assert d.correct("is splunk down") == "is Splunk down"
+    assert d.correct("de splunk van we splunk") == "de Splunk van we Splunk"
+}
+
+test "ordinary Dutch words do not become a term" {
+    let d = dictionary(["Lena", "Dee", "Wim"])
+    assert d.correct("wij lenen de tijd en ik wil een lijn") == "wij lenen de tijd en ik wil een lijn"
+}
+
+test "a phrase does not cross the end of a clause" {
+    assert dictionary(["Supabase"]).correct("That was super. Base camp is near.") == "That was super. Base camp is near."
+}
+
+test "a correct term does not become another term" {
+    assert dictionary(["Splunks", "Splunk"]).correct("Splunk") == "Splunk"
+}
+
+test "line breaks, spaces and punctuation stay" {
+    let d = dictionary(["Supabase"])
+    assert d.correct("Use:\n\n  \"super base\", please. ") == "Use:\n\n  \"Supabase\", please. "
+}
+
+test "the longest misheard phrase wins" {
+    let d = Dictionary.new([misheard("Net", "netties"), misheard("Kubernetes", "cooper netties")])
+    assert d.correct("cooper netties") == "Kubernetes"
+}
+
+test "an empty dictionary and an empty text change nothing" {
+    assert dictionary([]).correct(" a b ") == " a b "
+    assert dictionary(["Splunk"]).correct("") == ""
+    assert dictionary([" "]).correct("a b") == "a b"
+}
+
+test "a term is repaired at the front of a compound" {
+    let d = dictionary(["Splunk", "lane", "ATR", "Emiel", "Empty Tray Detection"])
+    assert respelled(d, "dat zit in de plunkdata en spunk data") == "plunkdata>Splunkdata|spunk>Splunk"
+    assert respelled(d, "sprunkdata") == "sprunkdata>Splunkdata"
+}
+
+test "ordinary Dutch words and correct terms need no respelling" {
+    let d = dictionary(["Splunk", "lane", "ATR", "Emiel", "Empty Tray Detection"])
+    assert respelled(d, "ik wil het land een lijn lenen") == ""
+    assert respelled(d, "Splunk en Splunkdata") == ""
+}
+
+test "a transcript gets each respelling once, with accents intact" {
+    let d = Dictionary.new([misheard("Coëlho", "koeljo"), Term { text: "Daniëlle" }])
+    assert respelled(d, "Koeljo, koeljo en danielle. Danielle!") == "Koeljo>Coëlho|koeljo>Coëlho|danielle>Daniëlle|Danielle>Daniëlle"
+}
+
+test "a transcript phrase never takes a common word" {
+    assert respelled(dictionary(["Supabase"]), "super base") == ""
+}
+
+test "hot words go from boosted to pinned to most used" {
+    let terms = [
+        Term { text: "rare", uses: 1 }, Term { text: "often", uses: 9 }, Term { text: "Pinned", pinned: true },
+    ]
+    assert rank_hotwords(terms, [" Boost ", ""]) == ["Boost", "Pinned", "often", "rare"]
+}
+
+test "a hot word is given once, in any case" {
+    let terms = [Term { text: "CAFÉ", pinned: true }, Term { text: "café", uses: 4 }, Term { text: "  " }]
+    assert rank_hotwords(terms, []) == ["CAFÉ"]
+}
+
+test "hot words stop at the limit" {
+    let terms = Vec.from_fn(MAX_HOTWORDS + 5) { i => Term { text: "term$i" } }
+    assert rank_hotwords(terms, []).len() == MAX_HOTWORDS
+}

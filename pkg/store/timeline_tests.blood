@@ -1,0 +1,136 @@
+namespace moustache.store
+
+test "a new store is empty" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        assert Store.timeline(TimelineQuery {})?.is_empty()
+    }
+}
+
+test "the timeline shows dictations and meetings, the newest first" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.add_dictation(spoken("first"), at(10))?
+        let _ = Store.start_meeting("Weekly sync", .OnlineCall, .Some("Teams"), at(20))?
+        let _ = Store.add_dictation(spoken("last"), at(30))?
+        assert shown(Store.timeline(TimelineQuery {})?) == ["last", "Weekly sync", "first"]
+    }
+}
+
+test "pages do not repeat or skip entries of the same moment" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        for word in ["a1", "a2", "a3", "a4", "a5"] { let _ = Store.add_dictation(spoken(word), at(10))? }
+        for search in ["", "a"] {
+            let seen: Vec<str> = []
+            let after: Option<Cursor> = .None
+            for _ in 0..4 {
+                let page = Store.timeline(TimelineQuery { text: search.clone(), limit: 2, after })?
+                if page.is_empty() { break }
+                after = .Some(page[page.len() - 1].cursor())
+                for text in shown(page) { seen.push(text.clone()) }
+            }
+            assert seen == ["a5", "a4", "a3", "a2", "a1"]
+        }
+    }
+}
+
+test "one search finds dictations and meetings" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.add_dictation(spoken("the sorter is ready"), at(10))?
+        let meeting = Store.start_meeting("Weekly", .InPerson, .None, at(20))?
+        let _ = Store.add_segment(meeting, NewSegment { start_ms: 0, end_ms: 900, text: "Test the sorter." })?
+        let _ = Store.add_dictation(spoken("lunch"), at(30))?
+        assert shown(Store.timeline(find("sorter"))?) == ["Weekly", "the sorter is ready"]
+    }
+}
+
+test "every word of a search must be in the entry, in any segment" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let meeting = Store.start_meeting("Weekly", .InPerson, .None, at(20))?
+        let _ = Store.add_segment(meeting, NewSegment { start_ms: 0, end_ms: 900, text: "Test the sorter." })?
+        let _ = Store.add_segment(meeting, NewSegment { start_ms: 900, end_ms: 1_900, text: "In March." })?
+        assert Store.timeline(find("sorter march weekly"))?.len() == 1
+        assert Store.timeline(find("sorter april"))?.is_empty()
+    }
+}
+
+test "a search finds the start of a word, without case and accents" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.add_dictation(spoken("Zoë wil een ideeënbus in het café"), at(10))?
+        for word in ["zoe", "ZOË", "ideeen", "cafe", "idee"] { assert Store.timeline(find(word))?.len() == 1 }
+        assert Store.timeline(find("bus"))?.is_empty()
+    }
+}
+
+test "a search finds Chinese, Japanese and Korean words inside a sentence" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.add_dictation(spoken("我们明天开会"), at(10))?
+        let _ = Store.add_dictation(spoken("明日は会議があります"), at(20))?
+        let _ = Store.add_dictation(spoken("내일 회의가 있습니다"), at(30))?
+        assert shown(Store.timeline(find("开会"))?) == ["我们明天开会"]
+        assert shown(Store.timeline(find("会議"))?) == ["明日は会議があります"]
+        assert shown(Store.timeline(find("회의"))?) == ["내일 회의가 있습니다"]
+        assert Store.timeline(find("昨天"))?.is_empty()
+    }
+}
+
+test "special characters in a search are plain text" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.add_dictation(spoken("Deploy Kubernetes a-b"), at(10))?
+        assert Store.timeline(find("kube\"rn"))?.len() == 1
+        for odd in ["a-b (c)", "a\"b (c", "NEAR(", "x:y", "* OR", "%", "开%", "'"] { assert Store.timeline(find(odd))?.is_empty() }
+        assert Store.timeline(find("deploy -"))?.len() == 1
+    }
+}
+
+test "an entry in the trash is not in the timeline or its search" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("secret plan"), at(10))?
+        Store.move_to_trash(id, at(20))?
+        assert Store.timeline(TimelineQuery {})?.is_empty()
+        assert Store.timeline(find("secret"))?.is_empty()
+        assert Store.timeline(TimelineQuery { text: "secret", shelf: .Trash })?[0].trashed_at == .Some(at(20))
+    }
+}
+
+test "a restored entry is back in its place" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("first"), at(10))?
+        let _ = Store.add_dictation(spoken("second"), at(20))?
+        Store.move_to_trash(id, at(30))?
+        Store.restore(id)?
+        assert shown(Store.timeline(TimelineQuery {})?) == ["second", "first"]
+        assert Store.timeline(TimelineQuery { shelf: .Trash })?.is_empty()
+    }
+}
+
+test "the trash keeps an entry for 30 days from the first delete" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("old"), at(10))?
+        let _ = Store.add_dictation(spoken("kept"), at(10))?
+        Store.move_to_trash(id, at(100))?
+        Store.move_to_trash(id, at(5 * DAY_S))?
+        assert Store.delete_expired(at(99 + 30 * DAY_S))? == 0
+        assert Store.delete_expired(at(100 + 30 * DAY_S))? == 1
+        assert (try Store.entry(id)) is .Err(.NotFound)
+        assert shown(Store.timeline(TimelineQuery {})?) == ["kept"]
+    }
+}
+
+test "only an entry in the trash can be deleted forever" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("hello"), at(10))?
+        assert (try Store.delete_forever(id)) is .Err(.NotFound)
+        Store.move_to_trash(id, at(20))?
+        Store.delete_forever(id)?
+        assert Store.timeline(TimelineQuery { shelf: .Trash })?.is_empty()
+        assert Store.timeline(TimelineQuery { text: "hello", shelf: .Trash })?.is_empty()
+    }
+}
+
+test "an id is not used again after a delete" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("hello"), at(10))?
+        Store.move_to_trash(id, at(20))?
+        Store.delete_forever(id)?
+        assert Store.add_dictation(spoken("again"), at(30))? != id
+    }
+}

@@ -1,0 +1,63 @@
+/// The other services of the computer: calls, the start with Windows, one running copy, credentials and folders.
+namespace moustache.platform
+
+/// Looks for online calls. It reads the sound sessions of Windows and never opens a microphone.
+pub shareable service CallProbe {
+    /// The app of a call that is open now, for example "Google Meet".
+    fn active_call() -> Option<str> fails { SystemError }
+    /// What the computer shows about the call in `app`. Ask this about one time per second during a meeting.
+    fn signs(app: str) -> CallSigns fails { SystemError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StartWithWindows { Off, On }
+
+@derive(Copy, Eq, Show)
+pub enum AppColors { Light, Dark }
+
+/// The choice of the user for the colors of all applications.
+pub shareable service Appearance { fn colors() -> AppColors fails { SystemError } }
+
+pub shareable service Startup {
+    fn setting() -> StartWithWindows fails { SystemError }
+    fn set(to: StartWithWindows) fails { SystemError }
+}
+
+/// The command that Windows runs at sign-in. The app opens no window when it gets this argument.
+pub const BACKGROUND_ARGUMENT: str = "--background"
+
+priv fn startup_command(program: str) -> str { "\"$program\" $BACKGROUND_ARGUMENT" }
+
+@derive(Copy, Eq, Show)
+pub enum Copies { First, Second }
+
+pub shareable service SingleInstance {
+    /// `Second` when Moustache already runs. The first copy then gets `TrayEvent.Open`, and this one must end.
+    fn claim() -> Copies fails { SystemError }
+}
+
+/// Secrets in the Credential Manager of Windows, under the names of version 2.
+pub shareable service Credentials {
+    fn read(account: str) -> Option<str> fails { SystemError }
+    /// An empty secret deletes the entry.
+    fn save(account: str, secret: str) fails { SystemError }
+    fn delete(account: str) fails { SystemError }
+}
+
+/// The name of an entry in the Credential Manager.
+priv fn credential_name(account: str) -> str { "$account.$APP_ID" }
+
+/// The secret as Windows keeps it: UTF-16, low byte first.
+priv fn text_of_secret(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    let at: u64 = 0
+    while at + 1 < bytes.len() {
+        units.push(bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8))
+        at += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+pub shareable service DataFolders {
+    fn find() -> Folders fails { SystemError }
+}

@@ -1,0 +1,119 @@
+namespace moustache.cli
+
+/// A tone of `hz` for `ms` milliseconds, the same in each channel.
+priv fn tone(rate: u32, channels: u64, hz: f32, level: f32, ms: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..rate.to_u64() * ms / 1_000 {
+        let value = (6.2831853 * hz * i.to_f32() / rate.to_f32()).sin() * level
+        for _ in 0..channels { out.push(value) }
+    }
+    out
+}
+
+/// A 16-bit WAV file. Louder samples are cut at the maximum, as a recorder does.
+priv fn wave_file(rate: u32, channels: u16, samples: [f32]) -> Vec<u8> {
+    let pcm = [(s.max(-1.0).min(1.0) * 32_767.0).to_i16() for s in samples]
+    audio.encode_wav_pcm16(pcm, rate, channels) ?? []
+}
+
+test "a mono WAV file keeps its rate and its samples" {
+    let sound = decode_sound(wave_file(16_000, 1, tone(16_000, 1, 220.0, 0.5, 500)))?
+    assert sound.codec == "pcm_s16le"
+    assert sound.sample_rate == 16_000
+    assert sound.samples.len() == 8_000
+    assert sound.duration_ms() == 500
+}
+
+test "speech samples are mono at 16 kHz" {
+    let sound = decode_sound(wave_file(48_000, 2, tone(48_000, 2, 220.0, 0.5, 1_000)))?
+    assert sound.channels == 2
+    let samples = sound.for_speech()
+    assert samples.len() >= 15_990 && samples.len() <= 16_001
+    assert (moustache.flow.rms(samples) - 0.3535).abs() < 0.01
+}
+
+test "two channels with opposite sound mix to silence" {
+    let opposite: Vec<f32> = []
+    for i in 0..3_200 { opposite.push(if i % 2 == 0 { 0.5 } else { -0.5 }) }
+    let samples = decode_sound(wave_file(16_000, 2, opposite))?.for_speech()
+    assert moustache.flow.peak(samples) < 0.001
+}
+
+test "a WAV file with three channels becomes one channel" {
+    let sound = decode_sound(wave_file(16_000, 3, tone(16_000, 3, 220.0, 0.5, 100)))?
+    assert sound.channels == 3
+    assert sound.samples.len() == 1_600
+}
+
+test "a FLAC file gives the same samples as the WAV file" {
+    let wave = decode_sound(wave_file(44_100, 2, tone(44_100, 2, 330.0, 0.4, 300)))?
+    let pcm: Vec<u8> = []
+    for s in wave.samples { pcm.push_u16_le((s * 32_768.0).round().to_i32().to_u16()) }
+    let file = flac.encode(flac.Format { sample_rate: 44_100, channels: 2, bits_per_sample: 16 }, pcm)?
+    let sound = decode_sound(file)?
+    assert sound.codec == "flac"
+    assert sound.samples == wave.samples
+}
+
+test "each other format gives its name and what to do" {
+    let formats: Vec<(Vec<u8>, str)> = [
+        (b"ID3\x04\x00\x00", "MP3"), ([0xFF, 0xFB, 0x90, 0x00], "MP3"), (b"\x00\x00\x00\x20ftypM4A ", "M4A and MP4"),
+        (b"OggS\x00\x02", "OGG and Opus"), ([0x1A, 0x45, 0xDF, 0xA3, 0x01], "WebM and MKV"), ([0xFF, 0xF1, 0x50, 0x80], "AAC"),
+    ]
+    for f in formats { assert (try decode_sound(f.0)) is .Err(.UnsupportedSound { kind }) && kind == f.1 }
+}
+
+test "the message for an MP3 file says how to continue" {
+    assert Fault.UnsupportedSound("MP3").message() == "Moustache cannot read MP3 files. Convert the file to WAV or FLAC. Then try again."
+}
+
+test "a damaged or unknown file is an error" {
+    assert (try decode_sound(b"RIFF\x00\x00\x00\x00WAVE")) is .Err(.DamagedSound { .. })
+    assert (try decode_sound(b"fLaC1234")) is .Err(.DamagedSound { .. })
+    assert (try decode_sound([])) is .Err(.DamagedSound { .. })
+}
+
+test "a missing file is an error with its path" {
+    provide { std.sys.MemFs } { assert (try read_sound("/no.wav")) is .Err(.FileNotFound { path }) && path == "/no.wav" }
+}
+
+test "a normal recording is healthy" {
+    let r = inspect(decode_sound(wave_file(48_000, 1, tone(48_000, 1, 220.0, 0.3, 3_000)))?)
+    assert r.container == "wave"
+    assert (r.duration_seconds - 3.0).abs() < 0.01
+    assert (r.rms_dbfs + 13.5).abs() < 0.3
+    assert (r.peak_dbfs + 10.5).abs() < 0.3
+    assert r.clipped_percent == 0.0
+    assert r.speech_percent > 95.0
+    assert r.warnings.is_empty()
+    assert r.health().starts_with("Good audio")
+}
+
+test "distorted sound gives a warning" {
+    let r = inspect(decode_sound(wave_file(16_000, 2, tone(16_000, 2, 300.0, 3.0, 4_000)))?)
+    assert r.channels == 2
+    assert r.clipped_percent > 50.0
+    assert r.peak_dbfs > -0.1
+    assert r.warnings.any { w => w.contains("Heavy clipping") }
+}
+
+test "silence gives a warning" {
+    let r = inspect(decode_sound(wave_file(16_000, 1, Vec.filled<f32>(32_000, 0.0)))?)
+    assert r.rms_dbfs <= -100.0
+    assert r.speech_percent == 0.0
+    assert r.warnings.any { w => w.contains("almost silent") }
+}
+
+test "the report tells how much of the recording has sound" {
+    let samples = tone(16_000, 1, 200.0, 0.2, 1_000)
+    samples.append_move(Vec.filled<f32>(48_000, 0.0))
+    let r = inspect(decode_sound(wave_file(16_000, 1, samples))?)
+    assert (r.speech_percent - 25.0).abs() < 2.0
+}
+
+test "the JSON of a report has the names of version 2" {
+    let json = std.json.encode(inspect(decode_sound(wave_file(16_000, 1, tone(16_000, 1, 200.0, 0.3, 1_000)))?))
+    let root = std.json.Cursor.new(json)
+    assert root.field("sampleRate")?.as_u64()? == 16_000
+    assert json.contains("\"durationSeconds\":1")
+}

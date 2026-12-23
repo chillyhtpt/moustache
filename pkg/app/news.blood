@@ -1,0 +1,100 @@
+/// What can happen in the app, and the work that follows. `App.take` turns the first into the second.
+namespace moustache.app
+
+pub enum News {
+    // From the user.
+    Key(moustache.platform.KeyEvent)
+    Tray(moustache.platform.TrayEvent)
+    Ask(moustache.ui.Request)
+
+    // From the workers.
+    /// An answer for the dictation session.
+    Session(moustache.flow.Event)
+    /// A part of a running dictation is complete and can get its words now.
+    PartReady { id: u64 }
+    Heard(HeardWords)
+    /// An answer that only the windows need.
+    Tell(moustache.ui.Msg)
+    SettingsAre(moustache.store.Settings)
+    VocabularyIs(Vocabulary)
+    ModelsAre(Models)
+    KeysFailed
+    /// The words of an entry that the user wants again.
+    PasteAgain(str)
+    /// The voice of the user, for a voiceprint.
+    VoiceSample(Vec<f32>)
+    VoiceprintIs(Vec<f32>)
+    /// A crash left this recording.
+    LostRecording(moustache.platform.LostRecording)
+    Recovered(RecoveredWords)
+    /// The store has the words of this recording.
+    RecoveredSaved(moustache.platform.LostRecording)
+    RecoveryFailed(moustache.platform.LostRecording)
+
+    /// The call application that uses the microphone now.
+    CallSeen(Option<str>)
+    MeetingBegan { id: moustache.store.EntryId, app: Option<str> }
+    MeetingFailed(moustache.AudioError)
+    MeetingHeard(MeetingLevels)
+    CallShows(moustache.platform.CallSigns)
+    /// The microphone is closed and the transcript continues.
+    MeetingEnded
+}
+
+/// The words of a dictation, with the terms, fillers and snippets of the user applied.
+pub struct HeardWords {
+    pub id: u64
+    pub engine: moustache.Engine
+    pub heard: moustache.Heard
+    pub text: str
+    pub polish: moustache.flow.PolishPlan
+    pub took_ms: u64
+}
+
+pub struct RecoveredWords {
+    pub recording: moustache.platform.LostRecording
+    pub engine: moustache.Engine
+    pub heard: moustache.Heard
+    pub text: str
+    pub took_ms: u64
+}
+
+/// The sound of one interval of a meeting.
+@derive(Copy)
+pub struct MeetingLevels {
+    pub microphone_rms: f32
+    pub computer_rms: f32
+    /// How long each side was above the voice level.
+    pub microphone_voice: std.time.Duration
+    pub computer_voice: std.time.Duration
+    pub switch: moustache.platform.MicrophoneSwitch
+}
+
+/// Which models are on this computer.
+@derive(Copy, Eq)
+pub struct Models { pub gemma: bool = false, pub parakeet: bool = false, pub speakers: bool = false }
+
+pub fn Models.complete(m: Models) -> bool { m.gemma && m.parakeet && m.speakers }
+
+pub enum Work {
+    Tell(moustache.ui.Msg)
+    Sound(SoundJob)
+    Speech(SpeechJob)
+    Stop(Ticket)
+    Desk(DeskJob)
+    Data(DataJob)
+    Listen(ListenJob)
+    Scribe(ScribeJob)
+    InstallModels
+    SaveReport { path: str, text: str }
+    /// Starts the keyboard, or gives it new options.
+    Keys(moustache.platform.KeyOptions)
+    /// Presses the dictation key for the user.
+    PassKey
+    /// Starts Moustache with Windows, or stops that.
+    ToggleStart
+    Quit
+}
+
+/// The time that `App.take` and the timers use. The keyboard uses the same clock.
+pub fn time_now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }

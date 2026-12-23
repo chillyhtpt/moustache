@@ -1,0 +1,209 @@
+namespace moustache.ui
+
+priv fn part(s: State) -> MeetingPart { (open_meeting(s) ?? in_meeting_default()).part }
+priv fn in_meeting_default() -> OpenMeeting { OpenMeeting { id: id_of(0), record: meeting(.Ready, 0) } }
+priv fn shown(s: State) -> OpenMeeting { open_meeting(s) ?? in_meeting_default() }
+
+priv fn with_ai() -> State {
+    in_meeting(moustache.store.Meeting { ai_notes: [point("The date is fixed.", 4)], ..meeting(.Ready, 12) })
+}
+
+test "the notes of the user are above the AI notes" {
+    let s = stage(with_ai(), .Main)
+    let mine = s.top_of("My notes") ?? 0.0
+    let ai = s.top_of("Written by AI") ?? 0.0
+    assert mine > 0.0
+    assert ai > mine
+    assert (s.top_of("The date is fixed.") ?? 0.0) > ai
+}
+
+test "a source link opens the transcript at its sentence" {
+    let s = stage(with_ai(), .Main)
+    assert s.press("0:20")
+    assert part(s.host.state) is .Transcript
+    assert shown(s.host.state).marked == .Some(moustache.store.SegmentId { raw: 4 })
+    assert s.shows("Sentence number 4.")
+    assert !s.shows("Sentence number 3.")
+}
+
+test "a source that is not in the transcript has no link" {
+    let s = stage(in_meeting(moustache.store.Meeting { ai_notes: [point("Old.", 99)], ..meeting(.Ready, 2) }), .Main)
+    assert !s.shows("8:15")
+}
+
+test "new AI notes never change the notes of the user, and the earlier ones come back" {
+    let s = with_ai()
+    let _ = s.update(.NotesWritten { id: id_of(7), notes: [point("New.", 1)] })
+    assert shown(s).lines == ["Ask for the date"]
+    assert shown(s).record.ai_notes == [point("New.", 1)]
+    assert s.update(.UndoNote) == [.UndoAiNotes(id_of(7)), .LoadEntry(id_of(7))]
+}
+
+test "a typed note is saved after a pause" {
+    let s = in_meeting(meeting(.Ready, 1))
+    let _ = s.update(.EditLine { at: 0, text: "Ask for the new date" })
+    let _ = s.update(.EditLine { at: 0, text: "Ask for the new date and place" })
+    assert s.update(.NotesPause(1)) == []
+    assert s.update(.NotesPause(2)) == [.SetUserNotes { id: id_of(7), notes: "Ask for the new date and place" }]
+}
+
+test "Enter keeps the draft as a line and stays in the field" {
+    let s = stage(in_meeting(meeting(.Ready, 1)), .Main)
+    let _ = s.host.state.update(.EditDraft("Call Anna"))
+    let sent = s.host.state.update(.NextLine { at: 1 })
+    assert shown(s.host.state).lines == ["Ask for the date", "Call Anna"]
+    assert shown(s.host.state).draft == ""
+    assert sent[0] == .SetUserNotes { id: id_of(7), notes: "Ask for the date\nCall Anna" }
+}
+
+test "the fields that an update focuses are in the window" {
+    let s = stage(in_meeting(meeting(.Ready, 1)), .Main)
+    assert s.scene.control(draft_field()) is .Some(_)
+    assert s.scene.control(line_field(0)) is .Some(_)
+}
+
+test "notes are saved when the user leaves the meeting" {
+    let s = in_meeting(meeting(.Ready, 1))
+    let _ = s.update(.EditDraft("Not yet a line"))
+    assert s.update(.Go(.Words)).contains(.SetUserNotes { id: id_of(7), notes: "Ask for the date\nNot yet a line" })
+}
+
+test "a reload does not remove a note that is not saved yet" {
+    let s = in_meeting(meeting(.Ready, 1))
+    let _ = s.update(.EditLine { at: 0, text: "Changed" })
+    let _ = s.update(.MeetingLoaded { id: id_of(7), record: meeting(.Ready, 3) })
+    assert shown(s).lines == ["Changed"]
+    assert shown(s).record.segments.len() == 3
+}
+
+test "the live transcript follows the newest words" {
+    let s = stage(in_meeting(meeting(.Recording, 60)), .Main)
+    let _ = s.host.state.update(.Part(.Transcript))
+    let _ = s.host.state.update(.SegmentAdded { id: id_of(7), segment: segment(61, 1, "The newest words.") })
+    s.scene.invalidate()
+    s.step()
+    let y = s.top_of("The newest words.") ?? 9_999.0
+    assert y > 300.0
+    assert y < 720.0
+}
+
+test "the live transcript does not move while the user reads back" {
+    let s = stage(in_meeting(meeting(.Recording, 60)), .Main)
+    let _ = s.host.state.update(.Part(.Transcript))
+    let _ = s.host.state.update(.ScrollDetail(.Wheel(-400.0)))
+    s.scene.invalidate()
+    s.step()
+    let before = s.top_of("Sentence number 56.")
+    assert before is .Some(_)
+    let _ = s.host.state.update(.SegmentAdded { id: id_of(7), segment: segment(61, 1, "The newest words.") })
+    s.scene.invalidate()
+    s.step()
+    assert s.top_of("Sentence number 56.") == before
+    assert s.press("Go to the newest words")
+    assert shown(s.host.state).follow is .Newest
+}
+
+test "a saved transcript opens at its start" {
+    assert shown(in_meeting(meeting(.Ready, 60))).follow is .Held
+}
+
+test "each page shows that a meeting records, and can stop it" {
+    for page in Page.values() {
+        let state = ready([met(7)])
+        state.recording = .Some(id_of(7))
+        state.page = page
+        let s = stage(move state, .Main)
+        assert s.shows("Recording in progress")
+        assert s.press("Stop")
+        assert s.host.sent == [.StopMeeting]
+    }
+}
+
+test "earlier meetings open while a meeting records" {
+    let state = ready([met(7)])
+    state.recording = .Some(id_of(9))
+    let _ = state.update(.Open(id_of(7)))
+    let _ = state.update(.MeetingLoaded { id: id_of(7), record: meeting(.Ready, 2) })
+    let s = stage(move state, .Main)
+    assert s.shows("My notes")
+    assert s.shows("Recording in progress")
+}
+
+test "a meeting without AI notes, length or excerpt opens and offers to write" {
+    let bare = moustache.store.MeetingSummary { title: "", mode: .InPerson, stage: .Ready }
+    let s = stage(in_meeting(moustache.store.Meeting { summary: bare, user_notes: "", ..meeting(.Ready, 2) }), .Main)
+    assert s.press("Write notes")
+    assert s.host.sent == [.WriteNotes(id_of(7))]
+    assert s.shows("The AI writes the notes.")
+}
+
+test "a failed AI step keeps the notes and offers a new try" {
+    let s = with_ai()
+    let _ = s.update(.WriteNotes)
+    let _ = s.update(.NotesFailed(id_of(7)))
+    let shown_now = stage(move s, .Main)
+    assert shown_now.shows("The AI could not write the notes.")
+    assert shown_now.shows("The date is fixed.")
+    assert shown_now.has("Write again")
+}
+
+test "a speaker gets a name in the complete meeting" {
+    let s = in_meeting(meeting(.Ready, 4))
+    let speaker = moustache.store.SpeakerId { raw: 2 }
+    let _ = s.update(.Part(.Transcript))
+    let _ = s.update(.NameSpeaker(speaker))
+    let _ = s.update(.EditSpeaker(" Anna "))
+    let _ = s.update(.RememberVoice(.Voice))
+    assert s.update(.SaveSpeaker) == [.NameSpeaker { meeting: id_of(7), speaker, name: "Anna", remember: .Voice }]
+    assert shown(s).record.speakers[1].label == "Anna"
+}
+
+test "each correction in a transcript has its own undo" {
+    let correction = moustache.store.Correction {
+        id: moustache.store.CorrectionId { raw: 5 }, segment: moustache.store.SegmentId { raw: 1 }, source: .Terms, state: .Applied
+        change: moustache.text.Respelling { heard: "Dai Sugi", written: "Daisugi" }
+    }
+    let state = in_meeting(moustache.store.Meeting { corrections: [correction], ..meeting(.Ready, 2) })
+    let _ = state.update(.Part(.Transcript))
+    let s = stage(move state, .Main)
+    assert s.shows("Changed \"Dai Sugi\" to \"Daisugi\"")
+    assert s.press("Undo")
+    assert s.host.sent[0] == .SetCorrection { id: moustache.store.CorrectionId { raw: 5 }, state: .Undone }
+}
+
+test "a copied meeting has the notes of the user before the AI part" {
+    let text = shown(with_ai()).as_text()
+    assert text.starts_with("# Weekly plan\n\n## My notes\n\nAsk for the date\n\n## Written by AI\n\n- The date is fixed.\n")
+    assert text.contains("0:05 Speaker 1: Sentence number 1.\n")
+}
+
+test "the answer for a closed meeting does not open it" {
+    let s = ready([met(7)])
+    let _ = s.update(.MeetingLoaded { id: id_of(7), record: meeting(.Ready, 2) })
+    assert s.detail is .Nothing
+}
+
+test "Enter in the draft field works from the keyboard, and the focus stays" {
+    let s = stage(in_meeting(meeting(.Ready, 1)), .Main)
+    s.input(.Focus { id: draft_field() })
+    s.input(.Commit { text: "Call Anna" })
+    s.key(.Enter)
+    assert shown(s.host.state).lines == ["Ask for the date", "Call Anna"]
+    assert s.scene.focused() == draft_field()
+}
+
+test "the name of a speaker gets the focus when the user selects it" {
+    let state = in_meeting(meeting(.Ready, 3))
+    let _ = state.update(.Part(.Transcript))
+    let s = stage(move state, .Main)
+    assert s.press("Speaker 1 (not sure)")
+    assert s.scene.focused() == speaker_field()
+}
+
+test "an open meeting loads again when its recording stops" {
+    let s = in_meeting(meeting(.Recording, 3))
+    s.recording = .Some(id_of(7))
+    assert s.update(.MeetingStopped).contains(.LoadEntry(id_of(7)))
+    let _ = s.update(.MeetingLoaded { id: id_of(7), record: meeting(.Refining, 3) })
+    assert !shown(s).is_live()
+}

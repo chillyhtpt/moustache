@@ -1,0 +1,117 @@
+/// The settings of version 2: one JSON text with the names below. A missing field has the default that
+/// version 2 gave it. Settings for engines that version 3 does not have are not here.
+namespace moustache.store
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct V2Settings {
+    gestures: V2Gestures = V2Gestures {}
+    paste: V2Paste = V2Paste {}
+    llm: V2Llm = V2Llm {}
+    hud: V2Bar = V2Bar {}
+    styles: V2Styles = V2Styles {}
+    selected_input_device: Option<str> = .None
+    language_hint: Option<str> = .None
+    trigger_key: str = "caps_lock"
+    onboarding_completed: bool = false
+    auto_update_check: bool = true
+    remove_fillers: bool = true
+    always_show_bar: bool = true
+    meeting_detection: bool = true
+    meeting_echo_cancellation: bool = true
+    meeting_teams_mute_sync: bool = true
+    meeting_language: Option<str> = .None
+    meeting_redecode_suspects: bool = true
+    meeting_dictionary_pass: bool = true
+    meeting_auto_stop: bool = true
+    meeting_silence_stop_secs: u64 = 60
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct V2Gestures { hold_threshold_ms: u64 = 250, double_tap_window_ms: u64 = 420, single_tap_policy: str = "ignore" }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct V2Paste { restore_delay_ms: u64 = 280, restore_clipboard: bool = true, paste_into_original_app: bool = true }
+
+@derive(std.Json)
+priv struct V2Llm { preset: str = "off" }
+
+@derive(std.Json)
+priv struct V2Bar { edge: str = "bottom", anchor: f64 = 0.5 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct V2Styles {
+    work_chat: str = "casual"
+    email: str = "formal"
+    notes_docs: str = "natural"
+    code: str = "natural"
+    other: str = "natural"
+}
+
+/// Settings that the user already chose in version 3 stay.
+priv fn import_settings(mut c: Connection, mut v2: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    if query(mut c, "SELECT name FROM settings LIMIT 1", [])?.len() > 0 { return }
+    let rows = read_v2(mut v2, "SELECT value_json FROM settings WHERE key = 'app'", [])?
+    if rows.is_empty() { return }
+    let cells = cells_of(rows[0])
+    // Version 2 also used its defaults for a text that it could not read.
+    let stored = cells.text()?
+    let old = std.json.decode<V2Settings>(stored) catch { std.json.Bad { .. } => return }
+    write_settings(mut c, settings_from_v2(old))?
+}
+
+priv fn settings_from_v2(old: V2Settings) -> Settings {
+    Settings {
+        setup: if old.onboarding_completed { .Finished } else { .Microphone }
+        keys: KeySettings {
+            key: match old.trigger_key {
+                "right_ctrl" => .RightCtrl
+                "scroll_lock" => .ScrollLock
+                "insert" => .Insert
+                _ => .CapsLock
+            }
+            hold_ms: old.gestures.hold_threshold_ms
+            double_press_ms: old.gestures.double_tap_window_ms
+            short_press: if old.gestures.single_tap_policy == "ignore" { .Ignore } else { .PassToWindows }
+        }
+        speech: SpeechSettings {
+            microphone: old.selected_input_device.clone()
+            language: known_language(old.language_hint)
+            remove_fillers: old.remove_fillers
+        }
+        polish: PolishSettings {
+            enabled: old.llm.preset != "off"
+            styles: moustache.text.Styles {
+                work_chat: moustache.text.Style.from_tone(old.styles.work_chat)
+                email: moustache.text.Style.from_tone(old.styles.email)
+                notes: moustache.text.Style.from_tone(old.styles.notes_docs)
+                code: moustache.text.Style.from_tone(old.styles.code)
+                other: moustache.text.Style.from_tone(old.styles.other)
+            }
+        }
+        paste: PasteSettings {
+            into: if old.paste.paste_into_original_app { .FirstWindow } else { .CurrentWindow }
+            restore_clipboard: old.paste.restore_clipboard
+            restore_delay_ms: old.paste.restore_delay_ms
+        }
+        bar: BarSettings {
+            edge: match old.hud.edge { "left" => .Left, "right" => .Right, _ => .Bottom }
+            anchor_permille: (std.num.clamp(old.hud.anchor, 0.0, 1.0) * 1_000.0).round().to_u64()
+            stays: old.always_show_bar
+        }
+        meetings: MeetingSettings {
+            offer_on_call: old.meeting_detection
+            remove_echo: old.meeting_echo_cancellation
+            follow_teams_mute: old.meeting_teams_mute_sync
+            language: known_language(old.meeting_language)
+            check_again: old.meeting_redecode_suspects
+            correct_terms: old.meeting_dictionary_pass
+            stop_with_call: old.meeting_auto_stop
+            stop_after_silence_s: std.num.clamp(old.meeting_silence_stop_secs, 15, 600)
+        }
+        check_for_updates: old.auto_update_check
+    }
+}

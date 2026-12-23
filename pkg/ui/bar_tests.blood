@@ -1,0 +1,160 @@
+namespace moustache.ui
+
+priv fn with_bar_state(move bar: moustache.Bar) -> State { State { bar } }
+
+/// Every value of the bar, so that each test looks at all of them.
+priv fn all_bars() -> Vec<moustache.Bar> {
+    [
+        .Resting, .Opening, .Listening { trigger: .Hold, level: 0.4, elapsed_ms: 3_000 },
+        .Listening { trigger: .HandsFree, level: 0.9, elapsed_ms: 65_000 }, .Working { waiting: 0 }, .Working { waiting: 2 },
+        .Done(.Pasted), .Done(.CopiedOnly), .Cancelled, .Learned { word: "Daisugi" },
+        .Problem { message: "No sound comes from the microphone.", next: .OpenSettings },
+        .Problem { message: "The words could not go into this window because it runs as administrator.", next: .PasteByHand },
+        .Problem { message: "The recognizer stopped.", next: .Retry }, .Problem { message: "Moustache closed.", next: .RestoreAudio },
+        .Problem { message: "Something is wrong.", next: .None },
+        .Meeting { elapsed_ms: 3_723_000, muted: false, silent: false }, .Meeting { elapsed_ms: 60_000, muted: true, silent: false },
+        .Meeting { elapsed_ms: 60_000, muted: false, silent: true },
+    ]
+}
+
+priv fn pressed(move bar: moustache.Bar, name: str) -> Vec<Request> {
+    let s = stage(with_bar_state(move bar), .Bar)
+    let _ = s.press(name)
+    s.host.sent.clone()
+}
+
+test "a click on the resting bar starts a dictation" {
+    let s = stage(with_bar_state(.Resting), .Bar)
+    s.input(.Down { x: 28.0, y: 10.0 })
+    s.input(.Up { x: 28.0, y: 10.0 })
+    assert s.host.sent == [.BarStart]
+}
+
+test "the bar offers one action for each way back" {
+    assert pressed(.Cancelled, "Undo") == [.BarRecover]
+    assert pressed(.Learned { word: "Daisugi" }, "Undo") == [.BarRecover]
+    assert pressed(.Problem { message: "The recognizer stopped.", next: .Retry }, "Retry") == [.BarRecover]
+    assert pressed(.Problem { message: "Saved audio.", next: .RestoreAudio }, "Restore audio") == [.BarRecover]
+    assert pressed(.Problem { message: "No paste.", next: .PasteByHand }, "Copy") == [.BarCopy]
+    assert pressed(.Done(.CopiedOnly), "Copy") == [.BarCopy]
+}
+
+test "the bar says copied and not pasted when the words are only on the clipboard" {
+    let s = stage(with_bar_state(.Done(.CopiedOnly)), .Bar)
+    assert s.shows("Copied. Press Ctrl+V to paste.")
+    assert !s.shows("Pasted")
+}
+
+test "the bar says listening only when sound arrives" {
+    assert !stage(with_bar_state(.Opening), .Bar).shows("Listening")
+    assert stage(with_bar_state(.Listening { trigger: .Hold, level: 0.2, elapsed_ms: 0 }), .Bar).shows("Listening")
+}
+
+test "only a dictation without the key has a stop button" {
+    assert !stage(with_bar_state(.Listening { trigger: .Hold, level: 0.2, elapsed_ms: 0 }), .Bar).has("Stop")
+    assert pressed(.Listening { trigger: .HandsFree, level: 0.2, elapsed_ms: 0 }, "Stop") == [.BarStop]
+}
+
+test "the user can cancel while Moustache writes" { assert pressed(.Working { waiting: 0 }, "Cancel") == [.BarCancel] }
+
+test "a problem with the microphone opens the settings" {
+    let s = stage(with_bar_state(.Problem { message: "No sound comes from the microphone.", next: .OpenSettings }), .Bar)
+    assert s.press("Open settings")
+    assert s.host.state.page is .Settings
+    assert s.host.state.main_open
+}
+
+test "a meeting without sound says so" { assert stage(with_bar_state(.Meeting { elapsed_ms: 0, muted: false, silent: true }), .Bar).shows("No sound arrives") }
+
+test "the end of a call gives time to keep the recording" {
+    let s = stage(State { bar: .Meeting { elapsed_ms: 60_000, muted: false, silent: false }, call_end: .Some(15) }, .Bar)
+    assert s.shows("Recording stops in 15 s.")
+    assert s.press("Keep recording")
+    assert s.host.sent == [.KeepRecording]
+    assert s.host.state.call_end is .None
+}
+
+test "the bar window never takes the focus and is not a normal window" {
+    for bar in all_bars() { assert with_bar_state(bar.clone()).bar_spec().kind is .OverlayHud { ignores_mouse: false, .. } }
+}
+
+test "a hidden bar has no window" {
+    assert with_bar_state(.Hidden).bar_spec().kind is .OverlayHud { visible: false, .. }
+    let off = State { settings: moustache.store.Settings { bar: moustache.store.BarSettings { stays: false } } }
+    assert off.bar_spec().kind is .OverlayHud { visible: false, .. }
+}
+
+test "the resting bar covers a very small area" {
+    let size = with_bar_state(.Resting).bar_extent()
+    assert size.w <= 60.0
+    assert size.h <= 24.0
+}
+
+test "each state of the bar fits in its window" {
+    for bar in all_bars() {
+        let s = stage(with_bar_state(bar.clone()), .Bar)
+        let size = s.host.state.bar_extent()
+        for id in s.scene.a11y.curr.ids {
+            let r = s.scene.rect_of(id) ?? ui.Rect.zero()
+            assert r.x + r.w <= size.w + 0.5
+            assert r.y + r.h <= size.h + 0.5
+            assert r.y >= -0.5
+        }
+    }
+}
+
+test "the bar stays on the screen at both ends of an edge" {
+    let screen = Screen { x: 0.0, y: 0.0, w: 1_000.0, h: 600.0 }
+    let size = Extent { w: 200.0, h: 40.0 }
+    assert bar_origin(moustache.store.BarSettings { anchor_permille: 0 }, screen, size).0 == 0.0
+    assert bar_origin(moustache.store.BarSettings { anchor_permille: 1_000 }, screen, size).0 == 800.0
+    assert bar_origin(moustache.store.BarSettings {}, screen, size) == (400.0, 550.0)
+}
+
+test "a dropped bar goes to the nearest edge and stays there" {
+    let s = State { screen: Screen { x: 0.0, y: 0.0, w: 1_000.0, h: 600.0 } }
+    let _ = s.update(.BarDrag { dx: 480.0, dy: -300.0 })
+    let sent = s.update(.BarDrop)
+    assert s.settings.bar.edge is .Right
+    assert sent == [.SaveSettings(s.settings.clone())]
+    assert s.drag is .None
+}
+
+test "a cancelled drag leaves the bar in its place" {
+    let s = State {}
+    let before = s.bar_position()
+    let _ = s.update(.BarDrag { dx: 90.0, dy: 0.0 })
+    let _ = s.update(.BarDragCancelled)
+    assert s.bar_position() == before
+}
+
+test "a drag with the pointer moves the bar and does not start a dictation" {
+    let s = stage(with_bar_state(.Resting), .Bar)
+    s.input(.Down { x: 28.0, y: 10.0 })
+    s.input(.Move { x: 48.0, y: 10.0 })
+    assert s.host.state.drag is .Some(_)
+    s.input(.Up { x: 48.0, y: 10.0 })
+    assert !s.host.sent.contains(.BarStart)
+}
+
+/// The heights of the level bars.
+priv fn level_heights(motion: ui.MotionPref, level: f32) -> Vec<f32> {
+    let s = stage(State { motion, bar: .Listening { trigger: .Hold, level, elapsed_ms: 0 } }, .Bar)
+    let root = ui.key("bar").child("level")
+    [(s.scene.rect_of(root.index(i)) ?? ui.Rect.zero()).h for i in 0..5]
+}
+
+test "with reduced motion the level bars do not move" {
+    assert level_heights(.Reduced, 0.1) == level_heights(.Reduced, 0.9)
+    assert level_heights(.Full, 0.1) != level_heights(.Full, 0.9)
+}
+
+test "each state of the bar has names and contrast in light and dark" {
+    for bar in all_bars() {
+        for theme in [ui.tokens.Theme.Light, ui.tokens.Theme.Dark] {
+            let s = stage(State { theme, bar: bar.clone() }, .Bar)
+            assert s.unnamed() == []
+            assert s.weak_contrast() == []
+        }
+    }
+}
