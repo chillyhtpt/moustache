@@ -70,7 +70,7 @@ Each worker has one channel for its jobs. All workers send their news to the own
 | Data | Reads and writes the database. |
 | Listen | Finds calls and reads the sound of a meeting. |
 | Scribe | Writes the transcript and the notes of a meeting. |
-| Models | Finds and downloads the models. |
+| Models | Finds and downloads the models and the installer of a new version. |
 
 `App` in `pkg/app/app.blood` is pure. It receives one piece of news and gives a list of work.
 The tests thus use the real decisions without tasks, devices or models.
@@ -111,6 +111,24 @@ Moustache 3 writes a new file, `moustache3.db`.
 It reads the version 2 file, `moustache.db`, one time and does not change it.
 Version 2.4.9 can thus continue to operate after a return to that version.
 The two versions use the same data folder. The new installer uses a different program folder.
+
+## Updates and releases
+
+Moustache looks for an update 30 seconds after the start, and then each 6 hours.
+It reads one small file from the GitHub release `v3-updates`. This file has a version, an address, a size and a SHA-256.
+An ECDSA P-256 signature protects the file. Windows CNG checks the signature before Moustache uses the file.
+Moustache then downloads the installer and compares its SHA-256. It accepts only a higher version.
+The main window shows "Install and restart". The user decides when to install. Moustache does not install during a recording.
+The installer waits until Moustache ended, and then starts it again.
+
+Do these steps to publish a new version:
+
+1. Change the version in `pkg/core/version.blood`.
+2. Push the change to `main` with `[skip release]` in the commit message.
+3. Start the workflow `.github/workflows/v3-release.yml`.
+
+The private key is the repository secret `MOUSTACHE_UPDATE_KEY`. Without this key, installed copies accept no more updates.
+Version 3 is a prerelease, because the updates of version 2 read the latest normal release.
 
 ## State of the functions
 
@@ -153,18 +171,18 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 | Automatic stop when the call ends | Done | `pkg/app/meeting_tests.blood`, `pkg/flow/meeting/call_end_tests.blood` |
 | Correction of the speaker of one line | Missing | The store has the function (`pkg/store/meeting_tests.blood`). The window has no control for it. |
 | Meeting mute that follows Teams | Missing | Moustache follows the microphone switch of Windows only. The page does not show this setting. |
-| Mute button for a meeting | Missing | No code. |
+| Mute button for a meeting | Done | `pkg/app/meeting_tests.blood`, `pkg/ui/bar_tests.blood`. It mutes only the recording of Moustache. The call does not change. |
 | Voices that Moustache recognizes | Partial | `pkg/store/voice_tests.blood`. A voice from a file is not possible. |
 | Import of a recording in the app | Missing | The app tells the user to use the command line. |
 | Import of a recording in the command line | Partial | `pkg/cli/sound_tests.blood`. It reads WAV and FLAC only. |
 | Command line and MCP server | Partial | `pkg/cli`. It did not run on Windows. |
-| Automatic updates | Missing | The user must install a new version. |
+| Automatic updates | Partial | `pkg/app/updates_tests.blood`, `pkg/platform/updates_tests.blood`. Nobody did a complete update from one published version to the next. |
 | Crash reports and diagnostics | Partial | The app saves a text file on the computer. It has no crash dump, no log file and no function to send the file. |
 | Usage numbers | Missing | The store has the numbers (`pkg/store/dictation_tests.blood`). The window does not show them. |
 | Deletion of a model in the app | Missing | `pkg/speech/download.blood` has the function. No control uses it. |
 | Button that connects Claude Code | Missing | The user registers the command line by hand. |
 | Start with Windows | Partial | `pkg/platform/computer_tests.blood`. The Windows calls did not run. |
-| Installer for one user | Partial | `pkg/app/installer/moustache.nsi`. Nobody made or ran this installer. |
+| Installer for one user | Partial | `scripts/windows/v3-verify-installer.ps1` installs, updates and removes Moustache on a GitHub computer. Nobody used it on the computer of a user. |
 
 ## Checks before a release
 

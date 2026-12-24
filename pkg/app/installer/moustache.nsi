@@ -6,7 +6,7 @@
 ; Moustache starts the installer of a new version with "/S /UPDATE" (pkg/app/updates.blood). The installer then waits
 ; until Moustache ended, installs without questions, and starts Moustache again.
 ; The folder must have Moustache.exe, moustache-cli.exe and the libraries that native_archives in
-; pkg/speech/catalog.blood gives for Windows. The models are not in the installer. Moustache downloads them.
+; pkg/speech/catalog.blood gives for Windows, and vcruntime140.dll. The models are not in the installer. Moustache downloads them.
 ; NSIS is the only language that makes this installer, so this file is not Blood.
 
 Unicode true
@@ -105,6 +105,7 @@ Section
   File "${PROGRAM}\dxil.dll"
   File "${PROGRAM}\sherpa-onnx-c-api.dll"
   File "${PROGRAM}\onnxruntime.dll"
+  File "${PROGRAM}\vcruntime140.dll"
   File "${V2}\icons\tray.png"
   File "${V2}\icons\icon.ico"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -142,6 +143,7 @@ Section "Uninstall"
   Delete "$INSTDIR\dxil.dll"
   Delete "$INSTDIR\sherpa-onnx-c-api.dll"
   Delete "$INSTDIR\onnxruntime.dll"
+  Delete "$INSTDIR\vcruntime140.dll"
   Delete "$INSTDIR\tray.png"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\uninstall.exe"

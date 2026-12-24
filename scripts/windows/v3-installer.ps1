@@ -24,6 +24,11 @@ $files = Join-Path $env:RUNNER_TEMP "installer-files"
 New-Item -ItemType Directory -Force -Path $files, $OutFolder | Out-Null
 Copy-Item "$Programs\Moustache.exe", "$Programs\moustache-cli.exe" $files
 Copy-Item "$Native\*.dll" $files
+# The C++ runtime from the folder that Microsoft lets programs distribute.
+$runtime = Get-ChildItem (Join-Path $env:VCToolsInstallDir "..\..\..\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll") |
+  Sort-Object { $_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
+if (-not $runtime) { throw "Visual Studio has no vcruntime140.dll to distribute" }
+Copy-Item $runtime.FullName $files
 # Blood makes console programs. Without this change Windows opens a console window next to Moustache.
 editbin.exe /NOLOGO /SUBSYSTEM:WINDOWS "$files\Moustache.exe"
 if ($LASTEXITCODE -ne 0) { throw "editbin failed" }
