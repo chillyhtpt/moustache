@@ -1,0 +1,83 @@
+# Publishes Moustache 3 for Windows. Start it by hand after a change of pkg/core/version.blood.
+#
+# Version 3 is a prerelease, because the updates of version 2 read the latest normal release.
+# Version 3 reads one signed file at a fixed address: the release "v3-updates" (pkg/platform/updates.blood).
+name: Release Moustache 3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v3-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test
+    uses: ./.github/workflows/v3-windows.yml
+
+  publish:
+    name: Sign and publish
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: moustache-v3-setup
+          path: setup
+
+      - name: Sign the update file
+        env:
+          MOUSTACHE_UPDATE_KEY: ${{ secrets.MOUSTACHE_UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MOUSTACHE_UPDATE_KEY" || { echo "::error::Set the secret MOUSTACHE_UPDATE_KEY."; exit 1; }
+          version=$(sed -n 's/^pub const VERSION: str = "\([0-9.]*\)"$/\1/p' pkg/core/version.blood)
+          name="Moustache_${version}_x64-setup.exe"
+          test -f "setup/$name"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          umask 077
+          printf '%s\n' "$MOUSTACHE_UPDATE_KEY" > "$RUNNER_TEMP/key.pem"
+          public=$(openssl ec -in "$RUNNER_TEMP/key.pem" -pubout -outform DER 2>/dev/null | tail -c 64 | xxd -p -c 64)
+          grep -q "UPDATE_KEY: str = \"$public\"" pkg/platform/updates.blood || { echo "::error::The program has another public key."; exit 1; }
+          python3 .github/scripts/v3_sign.py "$RUNNER_TEMP/key.pem" "$version" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$name" "setup/$name" moustache-v3.txt
+          rm "$RUNNER_TEMP/key.pem"
+          (cd setup && sha256sum "$name" > SHA256SUMS.txt)
+          tail -n +2 moustache-v3.txt
+
+      - name: Attest where the installer comes from
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: setup/*.exe
+
+      # A version is published one time. The update file changes last, when the installer is there.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Preview of Moustache 3 for Windows. Download **Moustache_${VERSION}_x64-setup.exe** and run it. It needs no administrator rights.
+
+          It installs next to version 2 and does not change version 2. It reads the data of version 2 one time. Close version 2 before you start it.
+          The installer has no publisher certificate, so Windows SmartScreen can show a warning.
+          Moustache downloads the models (about 3 GB) at the first start.
+          EOF
+          gh release create "v$VERSION" setup/* --target "$GITHUB_SHA" --prerelease --latest=false --title "Moustache $VERSION (preview)" --notes-file notes.md
+          gh release view v3-updates > /dev/null 2>&1 || gh release create v3-updates --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Moustache 3 update file" --notes "Moustache 3 reads this file to find updates. It is not a download for people."
+          gh release upload v3-updates moustache-v3.txt --clobber

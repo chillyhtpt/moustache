@@ -2,7 +2,9 @@
 ; It uses the pictures and the hooks of version 2, and does not change version 2 or its data.
 ;
 ; Put the files of the program in one folder, and give the full path of that folder:
-;   makensis -DPROGRAM=C:\path\to\files -DOUTPUT=C:\path\to\setup.exe moustache.nsi
+;   makensis -DVERSION=3.0.0 -DPROGRAM=C:\path\to\files -DOUTPUT=C:\path\to\setup.exe moustache.nsi
+; Moustache starts the installer of a new version with "/S /UPDATE" (pkg/app/updates.blood). The installer then waits
+; until Moustache ended, installs without questions, and starts Moustache again.
 ; The folder must have Moustache.exe, moustache-cli.exe and the libraries that native_archives in
 ; pkg/speech/catalog.blood gives for Windows. The models are not in the installer. Moustache downloads them.
 ; NSIS is the only language that makes this installer, so this file is not Blood.
@@ -14,12 +16,16 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 
 !ifndef PROGRAM
   !error "Give the folder with the files of the program: -DPROGRAM=path"
 !endif
+!ifndef VERSION
+  !error "Give the version: -DVERSION=3.0.0"
+!endif
 !ifndef OUTPUT
-  !define OUTPUT "Moustache_3.0.0_x64-setup.exe"
+  !define OUTPUT "Moustache_${VERSION}_x64-setup.exe"
 !endif
 
 !define V2 "${__FILEDIR__}\..\..\..\apps\desktop\src-tauri"
@@ -28,6 +34,10 @@ SetCompressor /SOLID lzma
 Name "Moustache 3"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\Moustache 3"
+InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
+AllowSkipFiles off
+
+Var IsUpdate
 
 ; The hooks of version 2 read these. This installer never removes the data of the user.
 Var UpdateMode
@@ -53,10 +63,39 @@ Function .onInit
     MessageBox MB_ICONSTOP "Moustache needs 64-bit Windows." /SD IDOK
     Abort
   ${EndIf}
+  StrCpy $IsUpdate 0
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/UPDATE" $R1
+  ${IfNot} ${Errors}
+    StrCpy $IsUpdate 1
+  ${EndIf}
+FunctionEnd
+
+; Moustache holds this mutex while it runs (pkg/platform/win/computer.blood). It can still write the words of a meeting,
+; so the installer waits a maximum of 10 minutes and then changes nothing.
+Function WaitForMoustache
+  StrCpy $1 0
+  ${Do}
+    System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\com.moustache.desktop") p .r0'
+    ${If} $0 = 0
+      ${ExitDo}
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r0)'
+    IntOp $1 $1 + 1
+    ${If} $1 > 1200
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+    Sleep 500
+  ${Loop}
 FunctionEnd
 
 Section
   SetShellVarContext current
+  ${If} $IsUpdate = 1
+    Call WaitForMoustache
+  ${EndIf}
   !insertmacro NSIS_HOOK_PREINSTALL
   SetOutPath "$INSTDIR"
   File "${PROGRAM}\Moustache.exe"
@@ -71,7 +110,7 @@ Section
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Moustache 3.lnk" "$INSTDIR\Moustache.exe" "" "$INSTDIR\icon.ico"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Moustache 3"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "3.0.0"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
@@ -79,6 +118,9 @@ Section
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   !insertmacro NSIS_HOOK_POSTINSTALL
+  ${If} $IsUpdate = 1
+    Exec '"$INSTDIR\Moustache.exe"'
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

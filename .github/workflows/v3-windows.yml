@@ -7,6 +7,8 @@ name: Moustache 3 on Windows
 
 on:
   workflow_dispatch:
+  # .github/workflows/v3-release.yml uses the installer of this run.
+  workflow_call:
   pull_request:
     paths:
       - "pkg/**"
@@ -16,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: v3-windows-${{ github.ref }}
+  group: v3-windows-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -262,7 +264,6 @@ jobs:
           }
           if ($failed) { throw "blood test failed: $failed" }
 
-      # The programs stay on the build computer. Nothing here publishes them.
       - name: Build the probe, the app and the command line
         if: ${{ !cancelled() }}
         run: |
@@ -273,6 +274,18 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed += $program[0] }
           }
           if ($failed) { throw "blood build failed: $failed" }
+
+      - name: Make the installer
+        run: ./scripts/windows/v3-installer.ps1 -Programs $env:RUNNER_TEMP -Native "$env:RUNNER_TEMP\native" -OutFolder "$env:RUNNER_TEMP\setup"
+
+      # This is a download for a test. Only v3-release.yml publishes an installer.
+      - name: Keep the installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: moustache-v3-setup
+          path: ${{ runner.temp }}/setup/*.exe
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Start the command line
         if: ${{ !cancelled() }}
@@ -333,6 +346,14 @@ jobs:
           path: ${{ runner.temp }}/pictures
           if-no-files-found: warn
           retention-days: 7
+
+      # The libraries of the tests go away first, so the installed files must be complete.
+      - name: Install, update and remove Moustache
+        run: |
+          foreach ($file in Get-ChildItem "$env:RUNNER_TEMP\native\*.dll") {
+            Remove-Item "$env:SystemRoot\$($file.Name)", "$env:RUNNER_TEMP\$($file.Name)" -ErrorAction SilentlyContinue
+          }
+          ./scripts/windows/v3-verify-installer.ps1 -Installer (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName
 
       # The probe only reads settings and lists. This computer has no microphone and perhaps no sound service,
       # so a failed line is information and not an error of the build.
