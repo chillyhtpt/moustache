@@ -43,4 +43,11 @@ if ($update.ExitCode -ne 0) { throw "The update stopped with code $($update.Exit
 Wait-Until 20 "the update starts Moustache again" { Get-App }
 
 $p = Start-Process "$dir\uninstall.exe" -ArgumentList "/S" -Wait -PassThru
-Wait-Until 30 "the uninstaller removes the program" { -not (Test-Path "$dir\Moustache.exe") -and -not (Test-Path $key) }
+try {
+  Wait-Until 45 "the uninstaller removes the program" { -not (Test-Path $dir) -and -not (Test-Path $key) }
+} catch {
+  Get-Process | Where-Object { $_.Path -like "$dir\*" -or $_.Name -match "moustache|^Un" } | Format-Table Name, Id, Path | Out-String | Write-Host
+  Get-ChildItem $dir -ErrorAction SilentlyContinue | Out-String | Write-Host
+  Write-Host "Registry key: $(Test-Path $key)"
+  throw
+}

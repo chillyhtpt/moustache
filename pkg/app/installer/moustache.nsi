@@ -74,6 +74,25 @@ FunctionEnd
 
 ; Moustache holds this mutex while it runs (pkg/platform/win/computer.blood). It can still write the words of a meeting,
 ; so the installer waits a maximum of 10 minutes and then changes nothing.
+; Windows keeps the file of a program locked until the program is completely gone, and that can take some seconds after
+; the hooks of version 2 stopped it. Without this wait the old files stay. After 30 seconds nothing changes.
+!macro REMOVE_OLD_PROGRAM
+  StrCpy $1 0
+  ${Do}
+    Delete "$INSTDIR\Moustache.exe"
+    ${IfNot} ${FileExists} "$INSTDIR\Moustache.exe"
+      ${ExitDo}
+    ${EndIf}
+    IntOp $1 $1 + 1
+    ${If} $1 > 60
+      SetErrorLevel 2
+      MessageBox MB_ICONSTOP "Close Moustache and try again." /SD IDOK
+      Quit
+    ${EndIf}
+    Sleep 500
+  ${Loop}
+!macroend
+
 Function WaitForMoustache
   StrCpy $1 0
   ${Do}
@@ -97,6 +116,7 @@ Section
     Call WaitForMoustache
   ${EndIf}
   !insertmacro NSIS_HOOK_PREINSTALL
+  !insertmacro REMOVE_OLD_PROGRAM
   SetOutPath "$INSTDIR"
   File "${PROGRAM}\Moustache.exe"
   File "${PROGRAM}\moustache-cli.exe"
@@ -129,6 +149,7 @@ Section "Uninstall"
   StrCpy $UpdateMode 0
   StrCpy $DeleteAppDataCheckboxState 0
   !insertmacro NSIS_HOOK_PREUNINSTALL
+  !insertmacro REMOVE_OLD_PROGRAM
   ; Version 2 uses the same name for the start with Windows. Remove the value only when it starts this copy.
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Moustache"
   StrLen $1 '"$INSTDIR\'
@@ -136,7 +157,6 @@ Section "Uninstall"
   ${If} $2 == '"$INSTDIR\'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Moustache"
   ${EndIf}
-  Delete "$INSTDIR\Moustache.exe"
   Delete "$INSTDIR\moustache-cli.exe"
   Delete "$INSTDIR\litert-lm.dll"
   Delete "$INSTDIR\dxcompiler.dll"
