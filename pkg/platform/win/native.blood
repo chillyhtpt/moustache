@@ -86,6 +86,7 @@ pub shareable extern service Ole32 {
 @target(os: "windows")
 pub shareable extern service Shell32 {
     fn tray(action: u32, record: TrayRecord) -> i32 = "Shell_NotifyIconW"
+    fn execute(window: u64, verb: u64, @ptr path: [u16], @ptr arguments: [u16], folder: u64, show: i32) -> u64 = "ShellExecuteW"
     fn known_folder(id: Guid, flags: u32, token: u64, mut path: u64) -> i32 = "SHGetKnownFolderPath"
 }
 
@@ -129,6 +130,9 @@ pub shareable extern service Bcrypt {
     fn finish(hash: u64, @ptr mut to: [u8], bytes: u32, flags: u32) -> i32 = "BCryptFinishHash"
     fn destroy_hash(hash: u64) -> i32 = "BCryptDestroyHash"
     fn close(algorithm: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider"
+    fn import_key(algorithm: u64, encryptor: u64, @ptr kind: [u16], mut key: u64, @ptr bytes: [u8], count: u32, flags: u32) -> i32 = "BCryptImportKeyPair"
+    fn verify(key: u64, padding: u64, @ptr hash: [u8], hash_bytes: u32, @ptr signature: [u8], signature_bytes: u32, flags: u32) -> i32 = "BCryptVerifySignature"
+    fn destroy_key(key: u64) -> i32 = "BCryptDestroyKey"
 }
 
 /// Copies between the memory of Windows and values of Blood, so no code needs `std.Unsafe`.

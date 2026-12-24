@@ -223,7 +223,8 @@ fn draw_help_setting(s: State, mut v: ui.View<Msg>, p: Palette, setting: Setting
         }
         .Updates => {
             let version = if s.settings_page.version.is_empty() { "" } else { "This is version ${s.settings_page.version}. " }
-            about(mut v, p, "Updates", "${version}Moustache does not look for updates. Install a new version by hand.")
+            about(mut v, p, "Updates", "${version}Moustache looks for updates by itself and gets them from GitHub. You decide when to install.")
+            draw_update(s, mut v, p)
         }
         .Diagnostics => {
             about(mut v, p, "Diagnostics", "They contain no audio, no dictated text, no window titles and no keys.")
@@ -233,6 +234,23 @@ fn draw_help_setting(s: State, mut v: ui.View<Msg>, p: Palette, setting: Setting
         }
         .DataFolder => { about(mut v, p, "Your data", "All data is in one folder on this computer."); button(mut v, p, "open", "Open the data folder", .Quiet, .Do(.OpenDataFolder)) }
         _ => draw_report(s, mut v, p)
+    }
+}
+
+fn draw_update(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let (text, ink) = match s.settings_page.update {
+        .Unknown => ("", p.muted)
+        .Looking => ("Moustache looks for an update.", p.muted)
+        .Newest => ("You have the newest version.", p.good)
+        .Loading { version } => ("Moustache downloads version $version.", p.muted)
+        .Ready { version } => ("Version $version is ready.", p.good)
+        .Failed => ("Moustache could not get the update. It tries again later.", p.warn)
+    }
+    if !text.is_empty() { para(mut v, "state", text, ink, inter(13.0)) }
+    match s.settings_page.update {
+        .Ready { .. } => button(mut v, p, "install", "Install and restart", .Primary, .InstallUpdate)
+        .Looking | .Loading { .. } => ()
+        _ => button(mut v, p, "look", "Look for updates", .Quiet, .LookForUpdate)
     }
 }
 

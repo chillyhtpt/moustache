@@ -15,7 +15,7 @@ pub struct Lines {
 }
 
 @derive(Copy, Eq, Show)
-priv enum ModelsJob { Find, Install }
+priv enum ModelsJob { Find, Install, LookForUpdate }
 
 pub fn Lines.open() -> Lines {
     Lines {
@@ -48,16 +48,17 @@ pub fn Lines.hand_out(lines: Lines, move work: Work) -> Option<Work> needs { Swi
         .Listen(job) => { let _ = lines.listen.try_send(job); .None },
         .Scribe(job) => { let _ = lines.scribe.try_send(job); .None },
         .InstallModels => { let _ = lines.models.try_send(.Install); .None },
+        .LookForUpdate => { let _ = lines.models.try_send(.LookForUpdate); .None },
         .Stop(ticket) => { Switch.stop(ticket); .None },
         mine => .Some(move mine),
     }
 }
 
 /// The folders that the workers use.
-pub struct Places { pub models: str, pub recovery: str, pub meeting: str }
+pub struct Places { pub models: str, pub updates: str, pub recovery: str, pub meeting: str }
 
 pub fn Places.of(folders: moustache.platform.Folders) -> Places {
-    Places { models: folders.models.clone(), recovery: folders.recovery.clone(), meeting: "${folders.recovery}/meeting" }
+    Places { models: folders.models.clone(), updates: "${folders.root}/updates", recovery: folders.recovery.clone(), meeting: "${folders.recovery}/meeting" }
 }
 
 /// While the microphone is open, the recorder reads it this often.
@@ -67,7 +68,7 @@ priv const MEETING_NS: u64 = 100_000_000
 priv const IDLE_NS: u64 = 1_000_000_000
 priv const REST_NS: u64 = 30_000_000_000
 
-pub bundle Tools = { Recording, Speech, Meetings, moustache.Fetch, moustache.Sha256, std.sys.Process, Switch, std.tasks.Tasks }
+pub bundle Tools = { Recording, Speech, Meetings, moustache.Fetch, moustache.Sha256, moustache.platform.Signature, std.sys.Process, Switch, std.tasks.Tasks }
 
 /// Runs the workers during `body`, and then ends them in the order of their work, so all words reach the store.
 @inline
@@ -80,7 +81,7 @@ pub fn with_workers(lines: Lines, places: Places, body: || -> () from { body }) 
             let speech = fork { speech_worker(lines) }
             let desk = fork { desk_worker(lines) }
             let listen = fork { listen_worker(lines, places.meeting) }
-            let models = fork { models_worker(lines, places.models) }
+            let models = fork { models_worker(lines, places) }
             let _ = lines.models.try_send(.Find)
             body()
             Switch.close()
@@ -202,11 +203,17 @@ priv fn install(lines: Lines, root: str) needs { Tools } {
     stoppable(.None) { install_models(root) { move news => lines.report([news]) } }
 }
 
-priv fn models_worker(lines: Lines, root: str) needs { Tools } {
+priv fn look(lines: Lines, folder: str) needs { Tools } {
+    stoppable(.None) { look_for_update(folder, VERSION) { move news => lines.report([news]) } }
+}
+
+/// The network does one download at a time, so a look for an update waits for the models.
+priv fn models_worker(lines: Lines, places: Places) needs { Tools } {
     loop {
         match lines.models.recv_timeout(IDLE_NS) {
-            .Ok(.Find) => lines.report([.ModelsAre(find_models(root))]),
-            .Ok(.Install) => install(lines, root),
+            .Ok(.Find) => lines.report([.ModelsAre(find_models(places.models))]),
+            .Ok(.Install) => install(lines, places.models),
+            .Ok(.LookForUpdate) => look(lines, places.updates),
             .Err(e) => if e is .Closed { return },
         }
     }

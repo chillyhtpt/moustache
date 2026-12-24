@@ -18,6 +18,7 @@ pub enum News {
     SettingsAre(moustache.store.Settings)
     VocabularyIs(Vocabulary)
     ModelsAre(Models)
+    UpdateReady(ReadyUpdate)
     KeysFailed
     /// The words of an entry that the user wants again.
     PasteAgain(str)
@@ -86,6 +87,9 @@ pub enum Work {
     Listen(ListenJob)
     Scribe(ScribeJob)
     InstallModels
+    LookForUpdate
+    /// Starts the installer of a new version, and ends Moustache.
+    RunInstaller(str)
     SaveReport { path: str, text: str }
     /// Starts the keyboard, or gives it new options.
     Keys(moustache.platform.KeyOptions)

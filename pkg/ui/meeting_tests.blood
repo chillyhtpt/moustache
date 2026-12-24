@@ -119,6 +119,17 @@ test "each page shows that a meeting records, and can stop it" {
     }
 }
 
+test "the main window mutes a meeting, and the next meeting starts with sound" {
+    let state = ready([met(7)])
+    state.recording = .Some(id_of(7))
+    let s = stage(move state, .Main)
+    assert s.press("Mute")
+    assert s.shows("Recording, you are muted")
+    assert s.host.sent == [.MuteMeeting]
+    let _ = s.host.state.update(.MeetingStarted(id_of(8)))
+    assert !s.host.state.is_muted
+}
+
 test "earlier meetings open while a meeting records" {
     let state = ready([met(7)])
     state.recording = .Some(id_of(9))

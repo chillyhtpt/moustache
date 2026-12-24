@@ -80,11 +80,12 @@ fn draw_recording(s: State, mut v: ui.View<Msg>, p: Palette) {
     let silent = s.bar is .Meeting { silent: true, .. }
     v.row("recording", ui.Box { w: .Fill, gap: 10.0, align: .Center, style }) { mut v =>
         draw_dot(mut v, p.live)
-        line(mut v, "text", "Recording in progress", p.text, inter(13.0, ui.FACE_MEDIUM))
+        line(mut v, "text", if s.is_muted { "Recording, you are muted" } else { "Recording in progress" }, p.text, inter(13.0, ui.FACE_MEDIUM))
         line(mut v, "time", time, p.muted, inter(13.0, ui.FACE_TABULAR_MONO))
         if silent { line(mut v, "silent", "No sound arrives. Check the microphone.", p.warn, inter(13.0)) }
         v.space()
         if s.detail.id() != .Some(id) || !(s.page is .Timeline) { button(mut v, p, "open", "Open notes", .Bare, .BarMeeting) }
+        if s.is_muted { button(mut v, p, "unmute", "Unmute", .Quiet, .UnmuteMeeting) } else { button(mut v, p, "mute", "Mute", .Quiet, .MuteMeeting) }
         button(mut v, p, "stop", "Stop", .Quiet, .StopMeeting)
     }
 }

@@ -1,0 +1,81 @@
+/// New versions of Moustache. The release workflow signs a small file with the version, the address, the size and the
+/// SHA-256 of the installer. Moustache uses nothing from the network before the signature is correct.
+namespace moustache.platform
+
+/// This address stays the same. The latest release of version 2 has another address, so version 2 never sees version 3.
+pub const UPDATE_ADDRESS: str = "https://github.com/chillyhtpt/moustache/releases/download/v3-updates/moustache-v3.txt"
+
+/// The public ECDSA P-256 key of the release workflow: x and y. The private key is a secret of the repository.
+priv const UPDATE_KEY: str = "fc0a6f242a2058fd63dfdb90d765bed36dc5c178738072a6963986f8b97e1c9bb5d6c46526a32f84d6e40def6755bc49c333998e1361235c52b8939e8f7b5010"
+
+/// The update file is much smaller than this.
+priv const MOST_BYTES: u64 = 65_536
+
+/// The installer of one version.
+@derive(Eq)
+pub struct Release { pub version: str, pub url: str, pub size: u64, pub sha256: str }
+
+@derive(Copy, Eq, Show)
+pub enum UpdateError {
+    Network(moustache.FetchError)
+    /// The file has no correct signature, or it has another form.
+    NotTrusted
+}
+
+pub shareable service Signature {
+    /// Whether the owner of the update key signed `bytes`. `signature` is r and s, 32 bytes each.
+    fn is_valid(bytes: [u8], signature: [u8]) -> bool
+}
+
+/// Starts another program and does not wait for it.
+pub shareable service Programs { fn start(path: str, arguments: str) fails { SystemError } }
+
+/// Gets the update file and checks its signature.
+pub fn published_release() -> Release needs { moustache.Fetch, Signature } fails { UpdateError } {
+    defer moustache.Fetch.close()
+    let _ = moustache.Fetch.open(UPDATE_ADDRESS, 0) catch { e => fail .Network(e) }
+    let bytes: Vec<u8> = []
+    loop {
+        let count = moustache.Fetch.read(mut bytes) catch { e => fail .Network(e) }
+        if count == 0 { break }
+        if bytes.len() > MOST_BYTES { fail .NotTrusted }
+    }
+    read_update_file(bytes)?
+}
+
+/// The first line is the signature of all bytes after it.
+pub fn read_update_file(bytes: [u8]) -> Release needs { Signature } fails { UpdateError } {
+    let .Some(end) = bytes.find_index({ b => b == 10 }) else { fail .NotTrusted }
+    let signature = std.text.from_hex(std.text.from_utf8_lossy(bytes[0..end])) catch { _ => fail .NotTrusted }
+    let body = bytes[end + 1..bytes.len()]
+    if signature.len() != 64 || !Signature.is_valid(body, signature) { fail .NotTrusted }
+    release_of(std.text.from_utf8_lossy(body)) ?? fail .NotTrusted
+}
+
+priv fn release_of(text: str) -> Option<Release> {
+    let release = Release { version: value_of(text, "version="), url: value_of(text, "url="), size: 0, sha256: value_of(text, "sha256=") }
+    release.size = std.num.parse_u64(value_of(text, "size=")) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if numbers_of(release.version) is .None || !release.url.starts_with("https://") || release.sha256.len() != 64 { return .None }
+    .Some(release)
+}
+
+/// Empty when no line starts with `name`.
+priv fn value_of(text: str, name: str) -> str {
+    for line in text.split("\n") { if line.starts_with(name) { return line[name.len()..line.len()].trim() } }
+    ""
+}
+
+/// Whether `version` is newer than `current`. An old version with a correct signature is not an update.
+pub fn is_newer(version: str, current: str) -> bool {
+    let .Some(new) = numbers_of(version) else { return false }
+    let .Some(old) = numbers_of(current) else { return false }
+    for i in 0..3 { if new[i] != old[i] { return new[i] > old[i] } }
+    false
+}
+
+/// The three numbers of a version such as "3.0.1".
+priv fn numbers_of(version: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in version.split(".") { out.push(std.num.parse_u64(part) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }) }
+    if out.len() == 3 { .Some(out) } else { .None }
+}

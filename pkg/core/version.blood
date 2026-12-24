@@ -1,0 +1,4 @@
+/// The version of all programs of Moustache 3. The release workflow and the installer read this line.
+namespace moustache
+
+pub const VERSION: str = "3.0.0"

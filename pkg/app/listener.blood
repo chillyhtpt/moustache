@@ -5,6 +5,8 @@ namespace moustache.app
 pub enum ListenJob {
     Start { mode: moustache.store.MeetingMode, app: Option<str>, recipe: Recipe, settings: moustache.store.MeetingSettings }
     Stop
+    /// The mute button. The call does not change: only this recording gets silence for the microphone.
+    Microphone(moustache.platform.MicrophoneSwitch)
 }
 
 /// How often the app gets the levels of a meeting.
@@ -32,6 +34,7 @@ priv struct Capture {
     /// The side with the other persons, for the search for speakers after the meeting.
     spill: Option<moustache.platform.Spill>
     levels_at: std.time.Instant
+    mute: moustache.platform.MicrophoneSwitch = .On
 }
 
 pub struct Listener {
@@ -56,6 +59,13 @@ pub fn Listener.work(mut l: Listener, move job: ListenJob, mut news: Vec<News>, 
     match move job {
         .Start { mode, app, recipe, settings } => l.start(mode, move app, move recipe, move settings, mut news, mut pages),
         .Stop => l.stop(mut news, mut pages),
+        .Microphone(to) => if std.mem.take(mut l.capture) is .Some(open) {
+            let c = move open
+            // The sound from before the button keeps its state.
+            c.read(mut pages)
+            c.mute = to
+            l.capture = .Some(c)
+        },
     }
 }
 
@@ -153,6 +163,7 @@ priv fn Capture.read(mut c: Capture, mut pages: Vec<ScribeJob>) needs { moustach
     let microphone: Vec<f32> = []
     let computer: Vec<f32> = []
     moustache.platform.MeetingSound.drain(mut microphone, mut computer)
+    if c.mute is .Muted { microphone = Vec.filled<f32>(microphone.len(), 0.0) }
     let others: view [f32] = match c.mode { .OnlineCall => computer[..], .InPerson => microphone[..] }
     // Without the file, the speakers of the live transcript stay.
     if std.mem.take(mut c.spill) is .Some(open) {
@@ -167,7 +178,7 @@ priv fn Capture.take_levels(mut c: Capture, now: std.time.Instant) -> MeetingLev
     c.levels_at = now
     let (microphone_rms, microphone_voice) = c.microphone.take_level()
     let (computer_rms, computer_voice) = c.computer.take_level()
-    let switch = moustache.platform.SoundDevices.microphone_switch() ?? moustache.platform.MicrophoneSwitch.On
+    let switch = if c.mute is .Muted { moustache.platform.MicrophoneSwitch.Muted } else { moustache.platform.SoundDevices.microphone_switch() ?? moustache.platform.MicrophoneSwitch.On }
     MeetingLevels { microphone_rms, computer_rms, microphone_voice, computer_voice, switch }
 }
 

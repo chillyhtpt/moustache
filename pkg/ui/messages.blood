@@ -51,6 +51,8 @@ pub enum Msg {
     // One meeting.
     StartMeeting(moustache.store.MeetingMode)
     StopMeeting
+    MuteMeeting
+    UnmuteMeeting
     ImportRecording
     Part(MeetingPart)
     EditTitle(str)
@@ -96,6 +98,8 @@ pub enum Msg {
     PrepareReport { dumps: bool }
     SendReport
     CloseReport
+    LookForUpdate
+    InstallUpdate
     Download
     SetupNext
     SetupBack
@@ -123,6 +127,7 @@ pub enum Msg {
     Microphones(Vec<str>)
     Voices(Vec<moustache.store.Voice>)
     DownloadIs(moustache.ui.Download)
+    UpdateIs(moustache.ui.Update)
     MicrophoneLevel(f32)
     KeyPressed
     FirstWords(str)
@@ -160,6 +165,8 @@ pub enum Request {
 
     StartMeeting(moustache.store.MeetingMode)
     StopMeeting
+    MuteMeeting
+    UnmuteMeeting
     ImportRecording
     SetTitle { id: moustache.store.EntryId, title: str }
     SetUserNotes { id: moustache.store.EntryId, notes: str }
@@ -186,6 +193,7 @@ pub enum Request {
     SendReport { dumps: bool }
     DismissCrash
     RecoverSavedAudio
+    LookForUpdate
     InstallUpdate
     Download
     /// Setup shows the level of this microphone. `StopMicrophoneTest` ends it.

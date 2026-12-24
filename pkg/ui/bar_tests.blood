@@ -66,6 +66,15 @@ test "a problem with the microphone opens the settings" {
 
 test "a meeting without sound says so" { assert stage(with_bar_state(.Meeting { elapsed_ms: 0, muted: false, silent: true }), .Bar).shows("No sound arrives") }
 
+test "the bar mutes a meeting and shows it at once" {
+    let s = stage(State { bar: .Meeting { elapsed_ms: 60_000, muted: false, silent: false }, recording: .Some(id_of(7)) }, .Bar)
+    assert s.press("Mute")
+    assert s.shows("Recording, you are muted")
+    assert s.press("Unmute")
+    assert s.host.sent == [.MuteMeeting, .UnmuteMeeting]
+    assert !s.host.state.is_muted
+}
+
 test "the end of a call gives time to keep the recording" {
     let s = stage(State { bar: .Meeting { elapsed_ms: 60_000, muted: false, silent: false }, call_end: .Some(15) }, .Bar)
     assert s.shows("Recording stops in 15 s.")

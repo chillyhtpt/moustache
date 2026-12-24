@@ -54,6 +54,9 @@ pub struct App {
     /// The call application that uses the microphone now.
     priv call: Option<str> = .None
     priv meeting: MeetingState = .None
+    priv update: Option<ReadyUpdate> = .None
+    /// The time of the next look for a new version.
+    priv look_at: Option<std.time.Instant> = .None
 }
 
 pub fn App.new(move settings: moustache.store.Settings, move folders: moustache.platform.Folders) -> App {
@@ -86,6 +89,13 @@ pub fn App.tick(mut a: App, now: std.time.Instant) -> Vec<Work> {
     a.alarms.retain { alarm => alarm.due.ns > now.ns }
     let out: Vec<Work> = []
     for timer in due { a.step(now, .Elapsed(timer), mut out) }
+    match a.look_at {
+        .None => a.look_at = .Some(std.time.Instant { ns: now.ns + FIRST_LOOK.ns.to_u64() }),
+        .Some(at) => if now.ns >= at.ns {
+            a.look_at = .Some(std.time.Instant { ns: now.ns + LOOK_AGAIN.ns.to_u64() })
+            out.push(.LookForUpdate)
+        },
+    }
     out
 }
 
@@ -107,6 +117,12 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
         .ModelsAre(models) => {
             a.models = models
             if models.complete() { out.push(.Tell(.DownloadIs(.Ready))) }
+        },
+        .UpdateReady(ready) => {
+            out.push(.Tell(.UpdateIs(.Ready { version: ready.version.clone() })))
+            // The user closed the banner of this version, or still sees it.
+            if a.update != .Some(ready.clone()) { out.push(.Tell(.Banner(.Update { version: ready.version.clone() }))) }
+            a.update = .Some(move ready)
         },
         .KeysFailed => out.push(.Tell(.Said("The dictation key does not work. Start Moustache again."))),
         .PasteAgain(text) => out.push(.Desk(.PasteAgain { target: a.last_target.clone(), text })),
@@ -230,13 +246,22 @@ priv fn App.answer(mut a: App, move request: moustache.ui.Request, now: std.time
         .Help(action) => a.help(action, mut out),
         .PrepareReport { .. } => out.push(.Tell(.ReportReady(a.diagnostics()))),
         .SendReport { .. } => out.push(.SaveReport { path: "${a.folders.data}/moustache-report.txt", text: a.diagnostics() }),
-        .InstallUpdate => out.push(.Tell(.Said(NO_UPDATES))),
+        .LookForUpdate => out.push(.LookForUpdate),
+        .InstallUpdate => a.install_update(mut out),
+        .MuteMeeting => out.push(.Listen(.Microphone(.Muted))),
+        .UnmuteMeeting => out.push(.Listen(.Microphone(.On))),
         .DismissCrash | .Focus(_) | .Wait { .. } => (),
         other => out.push(.Data(.Ask(move other))),
     }
 }
 
-priv const NO_UPDATES: str = "This version cannot get updates. Install a new version by hand."
+/// Moustache ends for an update, so nothing may record or wait for its words.
+priv fn App.install_update(mut a: App, mut out: Vec<Work>) {
+    let .Some(ready) = a.update else { return }
+    if !(a.meeting is .None) { out.push(.Tell(.Said("Stop the recording first. Then install the update in Settings."))); return }
+    if !a.talks.is_empty() { out.push(.Tell(.Said("Moustache still writes your words. Then install the update in Settings."))); return }
+    out.push(.RunInstaller(ready.path.clone()))
+}
 
 priv fn App.help(a: App, action: moustache.ui.HelpAction, mut out: Vec<Work>) {
     match action {
@@ -260,7 +285,7 @@ pub fn App.diagnostics(a: App) -> str {
 
 priv fn installed(ready: bool) -> str { if ready { "installed" } else { "missing" } }
 
-pub const VERSION: str = "3.0.0"
+pub const VERSION: str = moustache.VERSION
 
 priv fn App.use_settings(mut a: App, move settings: moustache.store.Settings, mut out: Vec<Work>) {
     if settings.keys != a.settings.keys {

@@ -170,3 +170,14 @@ pub layer DataFolders.Live(): DataFolders needs { Native } {
         Folders.under(path)
     }
 }
+
+pub layer Programs.Windows(): Programs needs { Native } {
+    fn start(path: str, arguments: str) fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        // A result above 32 means that the program started.
+        let result = Shell32.execute(0, 0, wide(path.replace("/", "\\")), wide(arguments), 0, SHOW_NORMAL)
+        if result <= 32 { fail .Windows { code: result.to_i32() } }
+    }
+}
+
+priv const SHOW_NORMAL: i32 = 1

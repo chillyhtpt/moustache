@@ -1,0 +1,37 @@
+/// Looks for a new version, gets its installer and checks it. The user decides when Moustache installs it.
+namespace moustache.app
+
+/// The installer of the new version, ready to start.
+@derive(Eq)
+pub struct ReadyUpdate { pub version: str, pub path: str }
+
+/// The first look waits until the start is complete.
+pub const FIRST_LOOK: std.time.Duration = std.time.seconds(30)
+pub const LOOK_AGAIN: std.time.Duration = std.time.seconds(21_600)
+
+/// The installer waits for the end of this copy, installs without questions, and starts Moustache again.
+pub const INSTALLER_ARGUMENTS: str = "/S /UPDATE"
+
+/// `folder` keeps one installer. It is empty again when this version is the newest.
+pub fn look_for_update(folder: str, current: str, tell: |move News| -> () from { tell })
+    needs { moustache.Fetch, moustache.Sha256, moustache.platform.Signature, std.sys.Fs } {
+    tell(.Tell(.UpdateIs(.Looking)))
+    let path = "$folder/Moustache-setup.exe"
+    match move (try moustache.platform.published_release()) {
+        .Err(_) => tell(.Tell(.UpdateIs(.Failed))),
+        .Ok(release) => {
+            if !moustache.platform.is_newer(release.version, current) {
+                for old in [path.clone(), "$path.part"] { let _ = try std.sys.Fs.remove(old) }
+                tell(.Tell(.UpdateIs(.Newest)))
+                return
+            }
+            tell(.Tell(.UpdateIs(.Loading { version: release.version.clone() })))
+            let _ = try std.sys.Fs.make_dir_all(folder)
+            let file = moustache.speech.RemoteFile { url: release.url.clone(), size: release.size, sha256: release.sha256.clone() }
+            // A part of an older installer has the wrong content. The first try deletes it.
+            let result = try moustache.speech.download(file, path) { _ => }
+            if result is .Err(.WrongContent) { result = try moustache.speech.download(file, path) { _ => } }
+            tell(if result is .Ok(_) { .UpdateReady(ReadyUpdate { version: release.version, path }) } else { .Tell(.UpdateIs(.Failed)) })
+        },
+    }
+}

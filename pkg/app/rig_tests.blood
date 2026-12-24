@@ -84,7 +84,7 @@ fn Rig.carry(mut r: Rig, move work: Work) needs { World } {
         .Scribe(job) => r.take_all(r.scribe.work(move job)),
         .PassKey => r.passed_keys += 1,
         .Quit => r.has_quit = true,
-        .InstallModels | .SaveReport { .. } | .Keys(_) | .ToggleStart => (),
+        .InstallModels | .LookForUpdate | .RunInstaller(_) | .SaveReport { .. } | .Keys(_) | .ToggleStart => (),
     }
 }
 

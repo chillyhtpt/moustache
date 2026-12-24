@@ -43,6 +43,27 @@ test "a meeting gets a transcript, speakers and notes" {
     }
 }
 
+test "a muted microphone leaves no words, and the other persons stay" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["Yes, we order the new motor on Friday.", "Good, thank you."])
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.StartMeeting(.OnlineCall))
+        r.press(.MuteMeeting)
+        talk(mut r)
+        assert r.state.bar is .Meeting { muted: true, .. }
+        r.press(.UnmuteMeeting)
+        Computer.speak(voice(2_000))
+        Computer.speak(quiet(1_500))
+        r.wait(1_000)
+        assert r.state.bar is .Meeting { muted: false, .. }
+        r.press(.StopMeeting)
+        let saved = moustache.store.Store.meeting(meetings()?[0])?
+        assert [s.text.clone() for s in saved.segments] == ["Yes, we order the new motor on Friday.", "Good, thank you."]
+        assert saved.segments[0].channel == .Some(.Call)
+        assert saved.segments[1].channel == .Some(.Microphone)
+    }
+}
+
 test "a dictation during a meeting goes to the window, and the meeting continues" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
         Computer.will_hear(["a quick answer"])

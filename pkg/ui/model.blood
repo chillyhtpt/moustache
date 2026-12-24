@@ -122,7 +122,12 @@ pub struct SettingsPage {
     pub voices: Vec<moustache.store.Voice> = []
     pub report: Report = .Closed
     pub version: str = ""
+    pub update: Update = .Unknown
 }
+
+/// What Moustache knows about a newer version.
+@derive(Eq)
+pub enum Update { Unknown, Looking, Newest, Loading { version: str }, Ready { version: str }, Failed }
 
 @derive(Copy, Eq, Show, std.Variants)
 pub enum DownloadError { Network, DiskFull, Disk, WrongContent, Cancelled }
@@ -196,6 +201,8 @@ pub struct State {
     pub banners: Vec<Banner> = []
     /// The meeting that records now.
     pub recording: Option<moustache.store.EntryId> = .None
+    /// The mute button of that meeting.
+    pub is_muted: bool = false
 }
 
 /// The windows of a new start.

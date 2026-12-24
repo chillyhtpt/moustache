@@ -22,7 +22,7 @@ fn press(mut app: App, lines: Lines, signal: moustache.platform.KeySignal) needs
 test "the worker tasks take a dictation from the key to the store" {
     provide {
         std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory
-        MeetingSound.OfComputer, Tapes.InMemory, Switch.Live, moustache.Fetch.Memory([], .Normal), moustache.Sha256.InBlood
+        MeetingSound.OfComputer, Tapes.InMemory, Switch.Live, moustache.Fetch.Memory([], .Normal), moustache.Sha256.InBlood, NoUpdates
     } {
         Computer.will_hear(["hello world"])
         let app = App.new(moustache.store.Settings { setup: .Finished }, test_folders())
@@ -47,7 +47,7 @@ test "the worker tasks take a dictation from the key to the store" {
 test "an open dictation stays on the disk when Moustache ends" {
     provide {
         std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory
-        MeetingSound.OfComputer, Tapes.InMemory, Switch.Live, moustache.Fetch.Memory([], .Normal), moustache.Sha256.InBlood
+        MeetingSound.OfComputer, Tapes.InMemory, Switch.Live, moustache.Fetch.Memory([], .Normal), moustache.Sha256.InBlood, NoUpdates
     } {
         let app = App.new(moustache.store.Settings { setup: .Finished }, test_folders())
         let lines = Lines.open()

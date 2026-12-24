@@ -1,0 +1,58 @@
+namespace moustache.platform
+
+/// Accepts each signature, or none.
+layer Signature.Fixed(answer: bool): Signature { fn is_valid(_bytes: [u8], _signature: [u8]) -> bool { answer } }
+
+/// .github/scripts/v3_sign.py made this file with the real key.
+const SIGNED: str = "2d3e582aa47e929dbd6168ccbd4adb910173d430049b98fb8cbc1a01e47271f558998a5e9176d14948740f479844d982c20d2116f82286acbabc6d2bb4de97f6\nversion=3.0.1\nurl=https://example.test/setup.exe\nsize=6\nsha256=5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\n"
+
+fn read_signed(text: str) -> Release needs { Signature } fails { UpdateError } { read_update_file(std.bytes.of_str(text))? }
+
+test "a signed update file gives the installer" {
+    provide { Signature.Fixed(true) } {
+        assert read_signed(SIGNED)? == Release {
+            version: "3.0.1", url: "https://example.test/setup.exe", size: 6, sha256: "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+        }
+    }
+}
+
+test "an update file without a correct signature has no use" {
+    provide { Signature.Fixed(false) } { assert (try read_signed(SIGNED)) == .Err(.NotTrusted) }
+}
+
+test "an update file with another form has no use" {
+    provide { Signature.Fixed(true) } {
+        for text in ["", "ab", "\n", "zz\nversion=3.0.1\n", SIGNED.replace("3.0.1", "new"), SIGNED.replace("https:", "http:"), SIGNED.replace("size=6", "size=")] {
+            assert (try read_signed(text)) == .Err(.NotTrusted)
+        }
+    }
+}
+
+test "only a higher version is an update" {
+    assert is_newer("3.0.1", "3.0.0")
+    assert is_newer("3.0.10", "3.0.9")
+    assert is_newer("4.0.0", "3.9.9")
+    assert !is_newer("3.0.0", "3.0.0")
+    assert !is_newer("2.9.9", "3.0.0")
+    assert !is_newer("3.1", "3.0.0")
+    assert !is_newer("", "3.0.0")
+}
+
+@target(os: "windows")
+test "Windows accepts the signature of the release workflow and no other" {
+    provide { std.Unsafe } { provide { Native, Signature.Windows } {
+        assert read_signed(SIGNED)?.version == "3.0.1"
+        // Also a second time: the check leaves nothing open.
+        assert read_signed(SIGNED)?.size == 6
+        assert (try read_signed(SIGNED.replace("3.0.1", "3.0.2"))) == .Err(.NotTrusted)
+        assert (try read_signed(SIGNED.replace("2d3e58", "2d3e59"))) == .Err(.NotTrusted)
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "signatures and programs need Windows" {
+    provide { std.Unsafe } { provide { Native, Signature.Windows, Programs.Windows } {
+        assert (try read_signed(SIGNED)) == .Err(.NotTrusted)
+        assert (try Programs.start("setup.exe", "/S")) is .Err(.Unsupported)
+    } }
+}

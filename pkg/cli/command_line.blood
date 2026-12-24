@@ -2,7 +2,7 @@
 /// standard error.
 namespace moustache.cli
 
-pub const VERSION: str = "3.0.0"
+pub const VERSION: str = moustache.VERSION
 
 @derive(Copy, Eq, Show, cli.Value, std.Json)
 @std.Json(rename_all: "snake_case")

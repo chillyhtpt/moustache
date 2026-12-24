@@ -116,9 +116,12 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
 
         .StartMeeting(mode) => out.push(.StartMeeting(mode)),
         .StopMeeting => { s.call_end = .None; out.push(.StopMeeting) },
+        .MuteMeeting => if s.recording is .Some(_) { s.is_muted = true; out.push(.MuteMeeting) },
+        .UnmuteMeeting => { s.is_muted = false; out.push(.UnmuteMeeting) },
         .ImportRecording => out.push(.ImportRecording),
         .MeetingStarted(id) => {
             s.recording = .Some(id)
+            s.is_muted = false
             s.save_notes(mut out)
             s.open(id, mut out)
             s.load_timeline(mut out)
@@ -126,6 +129,7 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .MeetingStopped => {
             if s.recording is .Some(id) && s.awaits(id) { out.push(.LoadEntry(id)) }
             s.recording = .None
+            s.is_muted = false
             s.call_end = .None
             s.load_timeline(mut out)
         },
@@ -164,6 +168,9 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .ReportFailed => { s.settings_page.report = .Failed },
         .CloseReport => { s.settings_page.report = .Closed },
 
+        .LookForUpdate => out.push(.LookForUpdate),
+        .InstallUpdate => out.push(.InstallUpdate),
+        .UpdateIs(update) => { s.settings_page.update = move update },
         .Download => { s.download = .Waiting; out.push(.Download) },
         .DownloadIs(download) => { s.download = download },
         .SetupNext => s.go_setup(step_after(s.settings.setup), mut out),

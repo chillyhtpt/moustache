@@ -3,7 +3,7 @@ namespace moustache.ui
 
 /// An action that the bar shows as a button.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum BarAction { Start, Stop, Cancel, Undo, Retry, RestoreAudio, Copy, OpenSettings, OpenMeeting, KeepRecording, StopMeeting, Close }
+pub enum BarAction { Start, Stop, Cancel, Undo, Retry, RestoreAudio, Copy, OpenSettings, OpenMeeting, KeepRecording, Mute, Unmute, StopMeeting, Close }
 
 pub fn BarAction.label(a: BarAction) -> str {
     match a {
@@ -17,6 +17,8 @@ pub fn BarAction.label(a: BarAction) -> str {
         .OpenSettings => "Open settings"
         .OpenMeeting => "Open notes"
         .KeepRecording => "Keep recording"
+        .Mute => "Mute"
+        .Unmute => "Unmute"
         .StopMeeting => "Stop"
         .Close => "Close"
     }
@@ -32,6 +34,8 @@ pub fn BarAction.message(a: BarAction) -> Msg {
         .OpenSettings => .BarSettings
         .OpenMeeting => .BarMeeting
         .KeepRecording => .KeepRecording
+        .Mute => .MuteMeeting
+        .Unmute => .UnmuteMeeting
         .StopMeeting => .StopMeeting
     }
 }
@@ -71,9 +75,9 @@ pub fn State.bar_face(s: State) -> BarFace {
         .Problem { message, next } => says(.Trouble, snippet(message, 120), actions_for(next))
         .Meeting { elapsed_ms, muted, silent } => .Says {
             mood: if silent { .Trouble } else { .Live }
-            text: if silent { "No sound arrives" } else if muted { "Recording, you are muted" } else { "Recording" }
+            text: if silent { "No sound arrives" } else if muted || s.is_muted { "Recording, you are muted" } else { "Recording" }
             clock: length(elapsed_ms), level: .None
-            actions: if silent { [.OpenMeeting, .OpenSettings, .StopMeeting] } else { [.OpenMeeting, .StopMeeting] }
+            actions: if silent { [.OpenMeeting, .OpenSettings, .StopMeeting] } else { [if s.is_muted { .Unmute } else { .Mute }, .OpenMeeting, .StopMeeting] }
         }
     }
 }

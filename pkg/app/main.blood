@@ -28,6 +28,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             moustache.platform.Appearance.Live
             moustache.Fetch.Windows
             moustache.Sha256.Windows
+            moustache.platform.Signature.Windows
+            moustache.platform.Programs.Windows
             moustache.speech.LiteRt
             moustache.speech.Sherpa
             moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(folders.models, gemma_cache))
@@ -73,7 +75,7 @@ pub fn open_store(folders: moustache.platform.Folders) -> Option<str> needs { mo
 }
 
 priv bundle OwnerTools = {
-    Tools, moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.Startup, moustache.platform.Appearance, ui.WindowHost
+    Tools, moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.Startup, moustache.platform.Appearance, moustache.platform.Programs, ui.WindowHost
 }
 
 /// The owner thread: the windows, the keys, the timers and the one `App`.
@@ -161,6 +163,8 @@ priv fn Owner.carry(mut o: Owner, lines: Lines, move work: Work) needs { OwnerTo
             if (try moustache.platform.Startup.set(next)) is .Err(_) { o.tell(.Said("Windows did not accept the change.")) }
             o.show_tray()
         },
+        // The installer waits until this copy is gone.
+        .RunInstaller(path) => if (try moustache.platform.Programs.start(path, INSTALLER_ARGUMENTS)) is .Ok(_) { o.ends = true } else { o.tell(.Said("Windows did not start the installer. Try again.")) },
         .Quit => o.ends = true,
         _ => (),
     }

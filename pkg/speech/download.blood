@@ -61,10 +61,18 @@ priv fn disk_error(e: std.sys.IoError) -> InstallError {
 
 priv fn install_file(file: ModelFile, root: str, report: |u64| -> () from { report })
     needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } fails { InstallError } {
-    let path = file.path(root)
-    if size_of_file(path) == .Some(file.size) && has_hash(path, file.sha256)? { return }
     std.sys.Fs.make_dir_all("$root/${file.model.folder()}") catch { e => fail disk_error(e) }
-    let part = part_path(file, root)
+    download(RemoteFile { url: file.url.clone(), size: file.size, sha256: file.sha256.clone() }, file.path(root)) { got => report(got) }?
+}
+
+/// A file on a server, with the bytes that it must have.
+pub struct RemoteFile { pub url: str, pub size: u64, pub sha256: str }
+
+/// Gets one file and checks it. The folder of `path` is there already.
+pub fn download(file: RemoteFile, path: str, report: |u64| -> () from { report })
+    needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } fails { InstallError } {
+    if size_of_file(path) == .Some(file.size) && has_hash(path, file.sha256)? { return }
+    let part = "$path.part"
     let have = size_of_file(part) ?? 0
     if have != file.size { fetch_part(file, part, if have < file.size { have } else { 0 }) { got => report(got) }? }
     if !has_hash(part, file.sha256)? {
@@ -75,7 +83,7 @@ priv fn install_file(file: ModelFile, root: str, report: |u64| -> () from { repo
 }
 
 /// Makes the part complete, from position `have`.
-priv fn fetch_part(file: ModelFile, part: str, have: u64, report: |u64| -> () from { report })
+priv fn fetch_part(file: RemoteFile, part: str, have: u64, report: |u64| -> () from { report })
     needs { moustache.Fetch, std.sys.Fs } fails { InstallError } {
     defer moustache.Fetch.close()
     let start = moustache.Fetch.open(file.url, have) catch { e => fail .Network(e) }

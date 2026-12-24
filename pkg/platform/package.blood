@@ -15,7 +15,7 @@ Package {
             "BringWindowToTop", "Is*", "AttachThreadInput", "FindWindow*", "SendInput", "CloseClipboard", "EmptyClipboard",
             "UnhookWindowsHookEx", "CallNextHookEx", "Register*", "CreateWindowExW", "Destroy*", "DefWindowProcW",
             "DispatchMessageW", "Post*", "CreateIconFromResourceEx", "LoadIconW", "CreatePopupMenu", "AppendMenuW",
-            "TrackPopupMenu", "Co*", "PropVariantClear", "Shell_NotifyIconW", "SHGetKnownFolderPath", "WTS*", "Cred*", "Reg*",
+            "TrackPopupMenu", "Co*", "PropVariantClear", "Shell_NotifyIconW", "ShellExecuteW", "SHGetKnownFolderPath", "WTS*", "Cred*", "Reg*",
             "WinHttp*", "BCrypt*",
         ]
         windows: Link { libs: ["user32", "kernel32", "ole32", "advapi32", "winhttp", "bcrypt", "shell32", "wtsapi32"] }

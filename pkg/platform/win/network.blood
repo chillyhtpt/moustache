@@ -105,12 +105,14 @@ priv fn add_to_hash(slot: std.sync.Mutex<HashHandles>, bytes: [u8]) needs { Bcry
     if code != 0 { close_hash(slot) }
 }
 
-priv fn finish_hash(slot: std.sync.Mutex<HashHandles>) -> str needs { Bcrypt } {
-    if !(std.os.target() is .Windows) { return "" }
+priv fn finish_hash(slot: std.sync.Mutex<HashHandles>) -> str needs { Bcrypt } { if finish_bytes(slot) is .Some(hash) { hex_of(hash) } else { "" } }
+
+priv fn finish_bytes(slot: std.sync.Mutex<HashHandles>) -> Option<Vec<u8>> needs { Bcrypt } {
+    if !(std.os.target() is .Windows) { return .None }
     let hash = Vec.filled<u8>(32, 0)
     let code = slot.with { s => if s.hash == 0 { -1 } else { Bcrypt.finish(s.hash, mut hash, 32, 0) } }
     close_hash(slot)
-    if code != 0 { "" } else { hex_of(hash) }
+    if code != 0 { .None } else { .Some(hash) }
 }
 
 priv fn hex_of(bytes: [u8]) -> str {
@@ -134,4 +136,33 @@ priv fn destroy_hash(handles: HashHandles) needs { Bcrypt } {
     if !(std.os.target() is .Windows) { return }
     if handles.hash != 0 { let _ = Bcrypt.destroy_hash(handles.hash) }
     if handles.algorithm != 0 { let _ = Bcrypt.close(handles.algorithm, 0) }
+}
+
+/// "ECS1" and the number of bytes in x and in y. The key follows.
+priv const PUBLIC_KEY_START: [u8; 8] = [0x45, 0x43, 0x53, 0x31, 32, 0, 0, 0]
+
+pub layer Signature.Windows(): Signature needs { Native } {
+    let slot: std.sync.Mutex<HashHandles> = std.sync.Mutex.new(HashHandles {})
+
+    // `finish_bytes` closes the hash each time.
+    fn is_valid(bytes: [u8], signature: [u8]) -> bool {
+        begin_hash(slot)
+        add_to_hash(slot, bytes)
+        if finish_bytes(slot) is .Some(hash) { is_signed(hash, signature) } else { false }
+    }
+}
+
+priv fn is_signed(hash: [u8], signature: [u8]) -> bool needs { Bcrypt } {
+    if !(std.os.target() is .Windows) { return false }
+    if signature.len() != 64 { return false }
+    let record = PUBLIC_KEY_START.to_vec()
+    record.append_move(std.text.from_hex(UPDATE_KEY) catch { std.Malformed { .. } => return false })
+    let algorithm: u64 = 0
+    let key: u64 = 0
+    let is_correct = Bcrypt.open(mut algorithm, wide("ECDSA_P256"), 0, 0) == 0
+        && Bcrypt.import_key(algorithm, 0, wide("ECCPUBLICBLOB"), mut key, record, record.len().to_u32(), 0) == 0
+        && Bcrypt.verify(key, 0, hash, hash.len().to_u32(), signature, signature.len().to_u32(), 0) == 0
+    if key != 0 { let _ = Bcrypt.destroy_key(key) }
+    if algorithm != 0 { let _ = Bcrypt.close(algorithm, 0) }
+    is_correct
 }

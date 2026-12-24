@@ -1,0 +1,120 @@
+namespace moustache.app
+
+const NEW_SETUP: str = "hello"
+const NEW_FEED: str = "00\nversion=3.0.1\nurl=https://example.test/setup.exe\nsize=5\nsha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\n"
+
+@derive(Copy)
+struct SiteState { at: u64 = 0, is_feed: bool = false }
+
+/// The update file at its address, and the installer at each other address. Each signature is correct when `trusted`.
+layer UpdateSite.Memory(setup: str, trusted: bool): moustache.Fetch, moustache.platform.Signature {
+    let state: std.sync.Mutex<SiteState> = std.sync.Mutex.new(SiteState {})
+
+    fn open(url: str, from: u64) -> u64 fails { moustache.FetchError } {
+        state.with { mut s => s = SiteState { at: from, is_feed: url == moustache.platform.UPDATE_ADDRESS } }
+        from
+    }
+    fn read(mut out: Vec<u8>) -> u64 fails { moustache.FetchError } {
+        state.with { mut s =>
+            // A signature has 64 bytes.
+            let body = std.bytes.of_str(if s.is_feed { NEW_FEED.replace("00\n", "${"00".repeat(64)}\n") } else { setup.clone() })
+            let from = std.num.min(s.at, body.len())
+            for i in from..body.len() { out.push(body[i]) }
+            s.at = body.len()
+            body.len() - from
+        }
+    }
+    fn close() {}
+    fn is_valid(_bytes: [u8], _signature: [u8]) -> bool { trusted }
+}
+
+/// For the tests of the workers. They never look for an update.
+layer NoUpdates: moustache.platform.Signature { fn is_valid(_bytes: [u8], _signature: [u8]) -> bool { false } }
+
+fn look_from(current: str) -> Vec<News> needs { moustache.Fetch, moustache.Sha256, moustache.platform.Signature, std.sys.Fs } {
+    let news: Vec<News> = []
+    look_for_update("/m/updates", current) { move item => news.push(move item) }
+    news
+}
+
+fn last_state(news: Vec<News>) -> Option<moustache.ui.Update> {
+    let last: Option<moustache.ui.Update> = .None
+    for item in news { if item is .Tell(.UpdateIs(state)) { last = .Some(state.clone()) } }
+    last
+}
+
+test "a new version is downloaded and checked" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, UpdateSite.Memory(NEW_SETUP, true) } {
+        let news = look_from("3.0.0")
+        assert news[news.len() - 1] is .UpdateReady(ready) && ready.version == "3.0.1" && ready.path == "/m/updates/Moustache-setup.exe"
+        assert std.sys.Fs.read_text("/m/updates/Moustache-setup.exe")? == "hello"
+    }
+}
+
+test "the newest version keeps no installer" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, UpdateSite.Memory(NEW_SETUP, true) } {
+        let _ = look_from("3.0.0")
+        assert last_state(look_from("3.0.1")) == .Some(.Newest)
+        assert !std.sys.Fs.exists("/m/updates/Moustache-setup.exe")?
+    }
+}
+
+test "an update without a correct signature is not downloaded" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, UpdateSite.Memory(NEW_SETUP, false) } {
+        assert last_state(look_from("3.0.0")) == .Some(.Failed)
+        assert !std.sys.Fs.exists("/m/updates/Moustache-setup.exe")?
+    }
+}
+
+test "an installer with other bytes is deleted" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, UpdateSite.Memory("jello", true) } {
+        assert last_state(look_from("3.0.0")) == .Some(.Failed)
+        assert !std.sys.Fs.exists("/m/updates/Moustache-setup.exe")?
+        assert !std.sys.Fs.exists("/m/updates/Moustache-setup.exe.part")?
+    }
+}
+
+fn ready_update() -> ReadyUpdate { ReadyUpdate { version: "3.0.1", path: "/m/updates/Moustache-setup.exe" } }
+
+fn starts_installer(work: Vec<Work>) -> bool {
+    for item in work { if item is .RunInstaller(_) { return true } }
+    false
+}
+
+test "the app offers a ready update one time, and installs it when the user selects it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.send(.UpdateReady(ready_update()))
+        assert r.state.banners == [.Update { version: "3.0.1" }]
+        r.press(.CloseBanner)
+        r.send(.UpdateReady(ready_update()))
+        assert r.state.banners == []
+        assert r.state.settings_page.update == .Ready { version: "3.0.1" }
+        assert starts_installer(r.app.take(time_now(), .Ask(.InstallUpdate)))
+    }
+}
+
+test "an update never stops a meeting" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.send(.UpdateReady(ready_update()))
+        r.press(.StartMeeting(.OnlineCall))
+        assert r.state.recording is .Some(_)
+        assert !starts_installer(r.app.take(time_now(), .Ask(.InstallUpdate)))
+    }
+}
+
+/// Whether the app looks for an update at this time after the start.
+fn looks_at(mut a: App, s: i64) -> bool {
+    for item in a.tick(std.time.Instant { ns: 1_000_000_000 + std.time.seconds(s).ns.to_u64() }) { if item is .LookForUpdate { return true } }
+    false
+}
+
+test "the app looks for updates after the start and some hours later" {
+    let a = App.new(moustache.store.Settings {}, test_folders())
+    assert !looks_at(mut a, 0)
+    assert !looks_at(mut a, 29)
+    assert looks_at(mut a, 31)
+    assert !looks_at(mut a, 3_600)
+    assert looks_at(mut a, 21_700)
+}
