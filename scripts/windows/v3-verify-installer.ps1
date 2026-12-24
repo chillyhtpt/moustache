@@ -42,6 +42,15 @@ Wait-Until 60 "the update ends" { $update.HasExited }
 if ($update.ExitCode -ne 0) { throw "The update stopped with code $($update.ExitCode)" }
 Wait-Until 20 "the update starts Moustache again" { Get-App }
 
+# An installation by hand over a running copy.
+$p = Start-Process $Installer -ArgumentList "/S" -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw "The installation over a running copy stopped with code $($p.ExitCode)" }
+if (Get-App) { throw "The old copy still runs" }
+Write-Host "Yes: an installation replaces a running copy"
+
+$null = Start-Process "$dir\Moustache.exe" -PassThru
+Wait-Until 20 "Moustache runs before the uninstaller starts" { Get-App }
+Start-Sleep -Seconds 3
 $p = Start-Process "$dir\uninstall.exe" -ArgumentList "/S" -Wait -PassThru
 try {
   Wait-Until 45 "the uninstaller removes the program" { -not (Test-Path $dir) -and -not (Test-Path $key) }

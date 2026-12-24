@@ -74,9 +74,12 @@ FunctionEnd
 
 ; Moustache holds this mutex while it runs (pkg/platform/win/computer.blood). It can still write the words of a meeting,
 ; so the installer waits a maximum of 10 minutes and then changes nothing.
-; Windows keeps the file of a program locked until the program is completely gone, and that can take some seconds after
-; the hooks of version 2 stopped it. Without this wait the old files stay. After 30 seconds nothing changes.
+; Stops the programs that run from the folder of version 3, and no others. The hook of version 2 cannot do this: NSIS starts
+; the 32-bit PowerShell, and its Get-Process does not see the path of a 64-bit program. CIM does.
+; Windows keeps the file of a program locked until the program is completely gone. After 30 seconds nothing changes.
 !macro REMOVE_OLD_PROGRAM
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = '$INSTDIR\'; Get-CimInstance Win32_Process | Where-Object { ($$_.Name -eq 'Moustache.exe' -or $$_.Name -eq 'moustache-cli.exe') -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  Pop $0
   StrCpy $1 0
   ${Do}
     Delete "$INSTDIR\Moustache.exe"
@@ -115,7 +118,6 @@ Section
   ${If} $IsUpdate = 1
     Call WaitForMoustache
   ${EndIf}
-  !insertmacro NSIS_HOOK_PREINSTALL
   !insertmacro REMOVE_OLD_PROGRAM
   SetOutPath "$INSTDIR"
   File "${PROGRAM}\Moustache.exe"
@@ -148,7 +150,6 @@ Section "Uninstall"
   SetShellVarContext current
   StrCpy $UpdateMode 0
   StrCpy $DeleteAppDataCheckboxState 0
-  !insertmacro NSIS_HOOK_PREUNINSTALL
   !insertmacro REMOVE_OLD_PROGRAM
   ; Version 2 uses the same name for the start with Windows. Remove the value only when it starts this copy.
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Moustache"
