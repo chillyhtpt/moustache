@@ -1,0 +1,151 @@
+/// One window with example data: `pictures PAGE light|dark --headless-render FILE.png --frames 20`.
+namespace moustache.pictures
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let wanted = std.sys.Env.arg(0) ?? "home"
+    let theme: ui.tokens.Theme = if std.sys.Env.arg(1) == .Some("dark") { .Dark } else { .Light }
+    let is_small = std.sys.Env.arg(2) == .Some("small")
+    let state = example(theme)
+    turn_to(mut state, wanted)
+    provide { ui.WindowHost } { show(state, theme, if is_small { 960.0 } else { 1_120.0 }, if is_small { 600.0 } else { 760.0 }) }
+}
+
+priv struct Host { state: moustache.ui.State }
+
+priv fn draw(h: Host, mut v: ui.View<moustache.ui.Msg>) { moustache.ui.draw_main(h.state, mut v) }
+
+/// The host without a screen presses some keys. The picture must not change by them.
+priv fn on(mut _h: Host, move _msg: moustache.ui.Msg, move cmds: ui.Cmds<moustache.ui.Msg>) -> ui.Cmds<moustache.ui.Msg> { cmds }
+
+/// 0 after the last frame, and 2 without a window.
+priv fn show(move state: moustache.ui.State, theme: ui.tokens.Theme, w: f32, h: f32) -> u8 needs { ui.WindowHost } {
+    let window = ui.Window.open(w, h, "Moustache", theme, ui.SurfaceMode.Standard {})
+    if !window.is_open() { return 2 }
+    let scene = ui.Scene.open<moustache.ui.Msg>(4_096, w, h)
+    let host = Host { state }
+    window.run_with(mut scene, mut host, 16, draw, on)
+    window.close()
+    0
+}
+
+priv const NOW: i64 = 1_798_189_200
+priv fn ago(minutes: i64) -> std.time.Timestamp { std.time.Timestamp { ns: (NOW - minutes * 60) * 1_000_000_000 } }
+
+priv fn dictation(id: i64, minutes: i64, app: str, heard: str, written: str) -> moustache.store.Entry {
+    moustache.store.Entry {
+        id: moustache.store.EntryId { raw: id }, at: ago(minutes), trashed_at: .None
+        content: .Dictation(moustache.store.Dictation {
+            app: app.clone(), domain: .None, started_by: .Hold, engine: .Some(.Gemma), language: .Some("en"), heard: heard.clone(), written: written.clone()
+            polish: .Some(if id == 3 { .Skipped(.TooSlow) } else { .Applied }), delivery: .Some(.Pasted), audio_ms: 6_400, recognize_ms: 310, polish_ms: 620, paste_ms: 40
+        })
+    }
+}
+
+priv fn summary(title: str, stage: moustache.store.Stage, excerpt: str) -> moustache.store.MeetingSummary {
+    moustache.store.MeetingSummary { title: title.clone(), mode: .OnlineCall, stage, duration_ms: .Some(1_860_000), excerpt: excerpt.clone() }
+}
+
+priv fn meeting(id: i64, minutes: i64, title: str, excerpt: str) -> moustache.store.Entry {
+    moustache.store.Entry { id: moustache.store.EntryId { raw: id }, at: ago(minutes), trashed_at: .None, content: .Meeting(summary(title, .Ready, excerpt)) }
+}
+
+priv fn said(id: i64, speaker: i64, text: str) -> moustache.store.Segment {
+    moustache.store.Segment {
+        id: moustache.store.SegmentId { raw: id }, speaker: .Some(moustache.store.SpeakerId { raw: speaker }), channel: .None
+        start_ms: id.to_u64() * 14_000, end_ms: id.to_u64() * 14_000 + 9_000, heard: text.clone(), text: text.clone(), words: []
+    }
+}
+
+priv fn note(kind: moustache.store.AiNote.Kind, text: str, source: i64) -> moustache.store.AiNote {
+    moustache.store.AiNote { kind, text: text.clone(), sources: [moustache.store.SegmentId { raw: source }] }
+}
+
+priv fn record() -> moustache.store.Meeting {
+    moustache.store.Meeting {
+        at: ago(200), summary: summary("Release planning", .Ready, "The installer is ready"), user_notes: "Ask Sam about the date\nTell support", corrections: []
+        ai_notes: [
+            note(.Heading, "Decisions", 1), note(.Point, "The release is on Thursday, when the tests pass.", 2), note(.Point, "Support gets the new manual one day earlier.", 3),
+            note(.Heading, "Open points", 4), note(.Point, "Alex checks the update from the old version.", 4),
+        ]
+        speakers: [
+            moustache.store.Speaker { id: moustache.store.SpeakerId { raw: 1 }, label: "You", person: .Me, certainty: .High },
+            moustache.store.Speaker { id: moustache.store.SpeakerId { raw: 2 }, label: "Sam", person: .Unknown, certainty: .High },
+            moustache.store.Speaker { id: moustache.store.SpeakerId { raw: 3 }, label: "Speaker 3", person: .Unknown, certainty: .Low },
+        ]
+        segments: [
+            said(1, 1, "The installer is ready. I tested it on two computers this morning."), said(2, 2, "Good. Then we release on Thursday, when the tests pass."),
+            said(3, 2, "Can support get the new manual one day earlier?"), said(4, 3, "Yes. I will also check the update from the old version."),
+        ]
+    }
+}
+
+priv fn example(theme: ui.tokens.Theme) -> moustache.ui.State {
+    let s = moustache.ui.State.new(moustache.store.Settings { setup: .Finished }, moustache.VERSION)
+    let _ = s.update(.Tick(moustache.ui.Clock { now: ago(0), zone_s: 3_600 }))
+    s.theme = theme
+    let _ = s.start()
+    let dictations: Vec<moustache.store.Entry> = [
+        dictation(1, 12, "olk.exe", "hi sam um the installer is ready can you test it today", "Hi Sam, the installer is ready. Can you test it today?"),
+        dictation(2, 47, "Code.exe", "rename the function get user to fetch user and update the tests", "Rename the function getUser to fetchUser and update the tests."),
+        dictation(3, 95, "Teams.exe", "i am five minutes late start without me", "I am five minutes late start without me"),
+        dictation(4, 1_500, "WINWORD.EXE", "the main risk is uh the supplier delay", "The main risk is the supplier delay, which could push the launch."),
+    ]
+    let meetings: Vec<moustache.store.Entry> = [
+        meeting(20, 200, "Release planning", "The installer is ready. I tested it on two computers"), meeting(21, 1_620, "Weekly team meeting", "Let us start with the open points of last week"),
+        meeting(22, 3_100, "Interview", "Thank you for the time today"),
+    ]
+    for turn in 1u64..4u64 {
+        let _ = s.update(.TimelineLoaded { list: .Dictations, turn, entries: dictations.clone() })
+        let _ = s.update(.TimelineLoaded { list: .Meetings, turn, entries: meetings.clone() })
+    }
+    let _ = s.update(.StatsAre(moustache.store.Stats { words_today: 1_284, words_total: 48_310, dictations_total: 2_104, seconds_saved: 45_300 }))
+    let _ = s.update(.WordsLoaded {
+        terms: [
+            moustache.text.Term { id: 1, text: "Hoofddorp", misheard: .Some("hoof dorp"), pinned: true, uses: 41 }, moustache.text.Term { id: 2, text: "Moustache", uses: 18 },
+            moustache.text.Term { id: 3, text: "Kubernetes", misheard: .Some("cooper netties"), uses: 6 },
+        ]
+        snippets: [
+            moustache.text.Snippet { id: 1, trigger: "my address", expansion: "Main Street 1\n1234 AB Hoofddorp" },
+            moustache.text.Snippet { id: 2, trigger: "meeting notes", expansion: "Notes of {{date}}, {{time}}\nPresent:\nDecisions:" },
+        ]
+        rules: [moustache.text.AppRule { id: "r", kind: .Domain, pattern: "mail.example.com", style: .Formal }]
+    })
+    let _ = s.update(.Microphones(["Microphone (USB headset)", "Microphone Array (Realtek Audio)"]))
+    let _ = s.update(.Voices([moustache.store.Voice { id: moustache.store.VoiceId { raw: 1 }, name: "Alex", owner: .Me, samples: 2, changed_at: ago(9_000) }, moustache.store.Voice { id: moustache.store.VoiceId { raw: 2 }, name: "Sam", owner: .Other, samples: 1, changed_at: ago(200) }]))
+    let _ = s.update(.InstalledAre(moustache.ui.Installed { gemma: true, parakeet: true, speakers: false }))
+    let _ = s.update(.StartsWithWindows(true))
+    let _ = s.update(.UpdateIs(.Newest))
+    let _ = s.update(.DownloadIs(.Ready))
+    s
+}
+
+/// `home`, `details`, `meetings`, `notes`, `transcript`, `naming`, `dictionary`, `snippets`, `style`, `setup`, or `set-general` for a part of the settings.
+priv fn turn_to(mut s: moustache.ui.State, wanted: str) {
+    for section in moustache.ui.Section.values() {
+        if "set-${section.label().lower()}".starts_with(wanted) && wanted.starts_with("set-") { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(section)); return }
+    }
+    match wanted {
+        "details" => { let _ = s.update(.ToggleRow(moustache.store.EntryId { raw: 1 })) }
+        "busy" => {
+            let _ = s.update(.ImportIs(.Running { file: "interview.mp3", percent: 42 }))
+            let _ = s.update(.Banner(.CallOffer { app: "Teams" }))
+            let _ = s.update(.UpdateIs(.Ready { version: "3.2.0" }))
+            let _ = s.update(.DownloadIs(.Running { done: 900_000_000, total: 3_100_000_000 }))
+            let _ = s.update(.Trash(moustache.store.EntryId { raw: 2 }))
+        }
+        "meetings" => { let _ = s.update(.Go(.Meetings)) }
+        "notes" | "transcript" | "naming" => {
+            let _ = s.update(.Go(.Meetings))
+            let _ = s.update(.Open(moustache.store.EntryId { raw: 20 }))
+            let _ = s.update(.MeetingLoaded { id: moustache.store.EntryId { raw: 20 }, record: record() })
+            if wanted != "notes" { let _ = s.update(.Part(.Transcript)) }
+            if wanted == "naming" { let _ = s.update(.NameSpeaker { speaker: moustache.store.SpeakerId { raw: 3 }, segment: moustache.store.SegmentId { raw: 4 } }) }
+        }
+        "dictionary" => { let _ = s.update(.Go(.Dictionary)); let _ = s.update(.Suggested(["Schiphol", "Parakeet", "Sam de Vries"])) }
+        "snippets" => { let _ = s.update(.Go(.Snippets)); let _ = s.update(.ChangeSnippet(1)) }
+        "style" => { let _ = s.update(.Go(.Style)) }
+        "language" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(.Dictation)); let _ = s.update(.ToggleMenu(.Language)) }
+        "setup" => { let _ = s.update(.RunSetup) }
+        _ => ()
+    }
+}

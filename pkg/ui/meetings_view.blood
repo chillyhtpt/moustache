@@ -1,0 +1,133 @@
+/// The meetings page: the list at the left, and the open meeting beside it.
+namespace moustache.ui
+
+const LIST_WIDTH: f32 = 272.0
+
+fn draw_meetings(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.row("meetings top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        para(mut v, "name", "Meetings", p.text, inter(24.0, ui.FACE_SEMIBOLD))
+        if s.recording is .None {
+            button(mut v, p, "import", "Import a recording", .Bare, .ImportRecording)
+            button(mut v, p, "in the room", "Notes in a room", .Quiet, .StartMeeting(.InPerson))
+            button(mut v, p, "take notes", "Notes of a call", .Primary, .StartMeeting(.OnlineCall))
+        }
+    }
+    v.row("meetings", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(LIST_WIDTH), h: .Fill, gap: 8.0 }) { mut v =>
+            plain_field(mut v, p, "search", "Search in meetings", s.meetings.search, |move text| .Search { list: .Meetings, text: move text })
+            draw_shelves(mut v, p, s.meetings)
+            draw_meeting_list(s, mut v, p)
+        }
+        let style = v.style(ui.Style { clip_children: true, ..card(p) })
+        v.col("detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(18.0, 14.0), gap: 10.0, style }) { mut v =>
+            match s.detail {
+                .Nothing => state_text(mut v, p, "nothing", "Your meeting notes show here", "Moustache writes who said what, and makes notes when the meeting ends. Nothing leaves this computer.")
+                .Opening(_) => state_text(mut v, p, "opening", "Loading", "One moment.")
+                .Failed { id, error } => {
+                    state_text(mut v, p, "failed", "Moustache cannot open this meeting", advice(error))
+                    button(mut v, p, "again", "Try again", .Quiet, .Open(id))
+                }
+                .Meeting(m) => draw_meeting(s, mut v, p, m)
+            }
+        }
+        v.on_input(|move e| if s.detail is .Meeting(_) && wheel(e) is .Some(by) { .Send(.ScrollDetail(by)) } else { .Pass })
+    }
+}
+
+fn draw_meeting_list(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if draw_list_state(s, mut v, p, s.meetings) { return }
+    let entries = s.meetings.entries.clone()
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        for i in 0..entries.len() {
+            draw_day(s, mut v, p, entries, i)
+            draw_entry(s, mut v, p, entries[i])
+        }
+        draw_older(mut v, p, s.meetings)
+    }
+}
+
+/// The complete row is one button. A screen reader hears its name and not its parts.
+fn draw_entry(s: State, mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry) {
+    let is_open = s.detail.id() == .Some(e.id)
+    let style = v.style(named_only(ui.Style {
+        bg: paint(if is_open { p.hover } else { p.surface }), hover_bg: paint(p.hover), pressed_bg: paint(p.hover)
+        border: paint(if is_open { p.accent } else { p.line }), border_w: 1.0, radius: RADIUS
+    }))
+    v.stack_at("entry", e.id.raw.to_u64(), ui.Box { w: .Fill }) { mut v =>
+        v.button_box("open", s.entry_name(e), .Fill, .Fill, style, .Open(e.id))
+        v.describe(if is_open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.col("looks", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets.xy(10.0, 7.0) }) { mut v =>
+            v.decorative()
+            v.row("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                line(mut v, "time", s.clock.time(e.at), p.muted, inter(12.0, ui.FACE_TABULAR_MONO))
+                line(mut v, "from", source_text(e), p.muted, inter(12.0))
+            }
+            draw_entry_words(mut v, p, e)
+        }
+    }
+}
+
+/// What a screen reader says about a row: its words, its source, its time and its state.
+fn State.entry_name(s: State, e: moustache.store.Entry) -> str {
+    let about = match e.content { .Dictation(d) => snippet(d.written, 90), .Meeting(m) => meeting_title(m) }
+    let state = match e.content { .Dictation(d) => outcome(d), .Meeting(m) => stage_text(m.stage) }
+    let name = "$about, ${source_text(e)}, ${s.clock.time(e.at)}"
+    if state is .Some(text) { "$name, $text" } else { name }
+}
+
+fn draw_entry_words(mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry) {
+    let .Meeting(m) = e.content else { return }
+    para(mut v, "text", meeting_title(m), p.text, inter(13.0, ui.FACE_SEMIBOLD))
+    if !m.excerpt.is_empty() { para(mut v, "excerpt", snippet(m.excerpt, 80), p.muted, inter(12.0)) }
+    if stage_text(m.stage) is .Some(text) { line(mut v, "stage", text, if m.stage is .Failed { p.warn } else { p.live }, inter(12.0)) }
+}
+
+fn source_text(e: moustache.store.Entry) -> str {
+    match e.content {
+        .Dictation(d) => d.domain.clone() ?? app_label(d.app)
+        .Meeting(m) => if m.duration_ms is .Some(ms) { "Meeting, ${length(ms)}" } else { "Meeting" }
+    }
+}
+
+/// Programs with a file name that is not their name.
+const PROGRAMS: [(str, str); 16] = [
+    ("olk", "Outlook"), ("outlook", "Outlook"), ("winword", "Word"), ("excel", "Excel"), ("powerpnt", "PowerPoint"), ("onenote", "OneNote"),
+    ("ms-teams", "Teams"), ("code", "VS Code"), ("devenv", "Visual Studio"), ("msedge", "Edge"), ("windowsterminal", "Terminal"), ("cmd", "Command Prompt")
+    ("notepad++", "Notepad++"), ("idea64", "IntelliJ IDEA"), ("explorer", "File Explorer"), ("chrome", "Chrome"),
+]
+
+/// `Word` for `WINWORD.EXE`, and `Slack` for `slack.exe`.
+pub fn app_label(executable: str) -> str {
+    let end = executable.len().saturating_sub(4)
+    let name = if executable.lower().ends_with(".exe") { executable[0..end].clone() } else { executable.clone() }
+    let wanted = name.lower()
+    for one in PROGRAMS { if one.0 == wanted { return one.1.clone() } }
+    if name.is_empty() { return "Unknown application" }
+    // The first letter can have more than one byte.
+    if name != wanted || !name.is_char_boundary(1) { return name }
+    "${name[0..1].upper()}${name[1..name.len()]}"
+}
+
+pub fn meeting_title(m: moustache.store.MeetingSummary) -> str { if m.title.trim_view().is_empty() { "Meeting" } else { m.title.clone() } }
+
+fn stage_text(stage: moustache.store.Stage) -> Option<str> {
+    match stage {
+        .Recording => .Some("Recording")
+        .Refining => .Some("Moustache checks the transcript")
+        .Ready => .None
+        .Failed => .Some("The recording stopped with an error")
+    }
+}
+
+/// What the user must know about a dictation that did not end normally.
+pub fn outcome(d: moustache.store.Dictation) -> Option<str> {
+    if d.delivery is .Some(.CopiedOnly) { return .Some("Copied, not pasted") }
+    match d.polish {
+        .Some(.Skipped(.TooSlow)) => .Some("Not polished: the AI was too slow")
+        .Some(.Skipped(.StillLoading)) => .Some("Not polished: the AI was not ready")
+        .Some(.Skipped(.RejectedAnswer)) => .Some("Not polished: the AI changed the meaning")
+        .Some(.Skipped(.EngineFailed)) => .Some("Not polished: the AI failed")
+        .Some(.Skipped(.TurnedOff)) | .Some(.Applied) | .None => .None
+    }
+}
+

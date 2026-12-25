@@ -41,7 +41,7 @@ fn State.with_meeting(mut s: State, change: |mut OpenMeeting| -> ()) {
 fn Msg.is_for_meeting(m: Msg) -> bool {
     match m {
         .Part(_) | .EditTitle(_) | .EditLine { .. } | .NextLine { .. } | .EditDraft(_) | .NotesPause(_) | .WriteNotes |
-        .ShowSource(_) | .JumpToNewest | .NameSpeaker(_) | .EditSpeaker(_) | .RememberVoice(_) | .SaveSpeaker |
+        .ShowSource(_) | .JumpToNewest | .NameSpeaker { .. } | .NameLines(_) | .EditSpeaker(_) | .RememberVoice(_) | .SaveSpeaker |
         .CancelSpeaker | .SetCorrection { .. } | .ScrollDetail(_) => true,
         _ => false,
     }
@@ -100,12 +100,13 @@ fn OpenMeeting.change(mut m: OpenMeeting, msg: Msg, mut out: Vec<Request>) {
         },
         .JumpToNewest => { m.follow = .Newest; m.marked = .None },
         .ScrollDetail(by) => m.scroll(by),
-        .NameSpeaker(id) => {
-            let known = for v in m.record.speakers { if v.id == id { break v.label.clone() } } else { return }
-            m.naming = .Some(Naming { speaker: id, name: known, remember: .NameOnly })
+        .NameSpeaker { speaker, segment } => {
+            let known = for v in m.record.speakers { if v.id == speaker { break v.label.clone() } } else { return }
+            m.naming = .Some(Naming { speaker, segment, name: known, remember: .NameOnly })
             out.push(.Focus(speaker_field()))
         },
         .EditSpeaker(name) => if m.naming is .Some(n) { m.naming = .Some(Naming { name: name.clone(), ..n.clone() }) },
+        .NameLines(scope) => if m.naming is .Some(n) { m.naming = .Some(Naming { scope, ..n.clone() }) },
         .RememberVoice(remember) => if m.naming is .Some(n) { m.naming = .Some(Naming { remember, ..n.clone() }) },
         .SaveSpeaker => m.save_speaker(mut out),
         .CancelSpeaker => { m.naming = .None },
@@ -185,6 +186,10 @@ fn OpenMeeting.save_speaker(mut m: OpenMeeting, mut out: Vec<Request>) {
     let .Some(n) = std.mem.take(mut m.naming) else { return }
     let name = n.name.trim()
     if name.is_empty() { return }
+    if n.scope is .OneLine {
+        out.push(.MoveLine { meeting: m.id, segment: n.segment, name })
+        return
+    }
     for v in mut m.record.speakers { if v.id == n.speaker { v.label = name.clone() } }
     out.push(.NameSpeaker { meeting: m.id, speaker: n.speaker, name, remember: n.remember })
 }

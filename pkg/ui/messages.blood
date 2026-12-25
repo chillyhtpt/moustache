@@ -26,11 +26,13 @@ pub enum Msg {
     BarDragCancelled
     KeepRecording
 
-    // The timeline.
-    Search(str)
-    SearchPause(u64)
-    Shelf(moustache.store.Shelf)
-    Scroll(Travel)
+    // The lists of dictations and meetings.
+    Search { list: moustache.store.Kind, text: str }
+    SearchPause { list: moustache.store.Kind, turn: u64 }
+    Shelf { list: moustache.store.Kind, shelf: moustache.store.Shelf }
+    ShowOlder(moustache.store.Kind)
+    /// Shows or hides the words as heard of one dictation.
+    ToggleRow(moustache.store.EntryId)
     Open(moustache.store.EntryId)
     CloseDetail
     Reload
@@ -40,7 +42,7 @@ pub enum Msg {
     Copy(str)
     PasteAgain(moustache.store.EntryId)
     /// Makes the words as heard the final words.
-    UseHeard
+    UseHeard(moustache.store.EntryId)
     UndoNote
     CloseNote
     NoteTimeout(u64)
@@ -54,6 +56,9 @@ pub enum Msg {
     MuteMeeting
     UnmuteMeeting
     ImportRecording
+    CancelImport
+    CloseImport
+    ExportMeeting
     Part(MeetingPart)
     EditTitle(str)
     EditLine { at: u64, text: str }
@@ -65,35 +70,58 @@ pub enum Msg {
     ShowSource(moustache.store.SegmentId)
     JumpToNewest
     ScrollDetail(Travel)
-    NameSpeaker(moustache.store.SpeakerId)
+    NameSpeaker { speaker: moustache.store.SpeakerId, segment: moustache.store.SegmentId }
     EditSpeaker(str)
+    NameLines(NameScope)
     RememberVoice(moustache.store.Remember)
     SaveSpeaker
     CancelSpeaker
     SetCorrection { id: moustache.store.CorrectionId, state: moustache.store.CorrectionState }
 
-    // The words page.
-    WordsPart(WordsPart)
+    // The dictionary, the snippets and the rules.
+    SearchTerms(str)
     EditTerm(str)
     EditMisheard(str)
-    AddTerm
-    PinTerm(u64)
-    DeleteTerm(u64)
+    SaveTerm
+    ChangeTerm(i64)
+    ClearTerm
+    PinTerm(i64)
+    DeleteTerm(i64)
+    ImportTerms
+    SuggestTerms
+    AddSuggested(str)
     EditTrigger(str)
-    EditExpansion(str)
-    AddSnippet
-    DeleteSnippet(u64)
+    EditExpansion { at: u64, text: str }
+    /// Enter in a line of the snippet: a new line below it.
+    NextExpansion { at: u64 }
+    /// Adds a field such as `{{date}}` to the last line.
+    InsertField(str)
+    SaveSnippet
+    ChangeSnippet(i64)
+    ClearSnippet
+    DeleteSnippet(i64)
     EditPattern(str)
     AddRule(moustache.text.RuleKind)
     ChangeRule(moustache.text.AppRule)
-    DeleteRule(u64)
+    EditInstructions { id: str, text: str }
+    SaveInstructions
+    DeleteRule(str)
 
     // The settings page and setup.
     Settings(moustache.store.Settings)
     OpenSection(moustache.ui.Section)
-    ShowMore
+    ToggleMenu(Setting)
+    StartWithWindows
+    RetryKey
+    TestMicrophone
+    EditVoice(moustache.store.VoiceId)
+    EditVoiceName(str)
+    SaveVoiceName
+    CancelVoiceName
     DeleteVoice(moustache.store.VoiceId)
     EnrollVoice
+    DeleteModel(ModelPart)
+    ConnectClaude
     Do(HelpAction)
     PrepareReport { dumps: bool }
     SendReport
@@ -101,6 +129,7 @@ pub enum Msg {
     LookForUpdate
     InstallUpdate
     Download
+    RunSetup
     SetupNext
     SetupBack
     EditTrial(str)
@@ -108,11 +137,11 @@ pub enum Msg {
     // Answers from the app.
     BarIs(moustache.Bar)
     CallEnds(Option<u64>)
-    TimelineLoaded { turn: u64, entries: Vec<moustache.store.Entry> }
+    TimelineLoaded { list: moustache.store.Kind, turn: u64, entries: Vec<moustache.store.Entry> }
     /// Another part of Moustache added or changed an entry.
     TimelineChanged
-    TimelineFailed { turn: u64, error: moustache.store.Error }
-    EntryLoaded(moustache.store.Entry)
+    TimelineFailed { list: moustache.store.Kind, turn: u64, error: moustache.store.Error }
+    StatsAre(moustache.store.Stats)
     MeetingLoaded { id: moustache.store.EntryId, record: moustache.store.Meeting }
     EntryFailed { id: moustache.store.EntryId, error: moustache.store.Error }
     /// A new segment of the meeting that records now.
@@ -123,9 +152,15 @@ pub enum Msg {
     NotesFailed(moustache.store.EntryId)
     WordsLoaded { terms: Vec<moustache.text.Term>, snippets: Vec<moustache.text.Snippet>, rules: Vec<moustache.text.AppRule> }
     WordsFailed(moustache.store.Error)
+    Suggested(Vec<str>)
+    ImportIs(moustache.ui.Import)
     SaveFailed(moustache.store.Error)
     Microphones(Vec<str>)
     Voices(Vec<moustache.store.Voice>)
+    StartsWithWindows(bool)
+    KeyIs(KeyState)
+    InstalledAre(moustache.ui.Installed)
+    ConnectionIs(moustache.ui.Connection)
     DownloadIs(moustache.ui.Download)
     UpdateIs(moustache.ui.Update)
     MicrophoneLevel(f32)
@@ -139,7 +174,7 @@ pub enum Msg {
 }
 
 @derive(Copy, Eq, Show, std.Variants)
-pub enum HelpAction { CopyDiagnostics, OpenDataFolder }
+pub enum HelpAction { CopyDiagnostics, OpenDataFolder, OpenWindowsApps }
 
 /// Work for the app. `Wait` and `Focus` belong to the window: `State.apply` gives them to `ui.Cmds`.
 @derive(Eq)
@@ -154,8 +189,10 @@ pub enum Request {
     BarCopy
     KeepRecording
 
-    LoadTimeline { turn: u64, query: moustache.store.TimelineQuery }
+    LoadTimeline { list: moustache.store.Kind, turn: u64, query: moustache.store.TimelineQuery }
     LoadEntry(moustache.store.EntryId)
+    /// `day_start` is midnight at the place of the user.
+    LoadStats { day_start: std.time.Timestamp }
     Trash(moustache.store.EntryId)
     Untrash(moustache.store.EntryId)
     DeleteForever(moustache.store.EntryId)
@@ -167,7 +204,11 @@ pub enum Request {
     StopMeeting
     MuteMeeting
     UnmuteMeeting
+    /// Asks for a sound file and writes its transcript.
     ImportRecording
+    CancelImport
+    /// Asks for a place and writes the text there.
+    Export { name: str, text: str }
     SetTitle { id: moustache.store.EntryId, title: str }
     SetUserNotes { id: moustache.store.EntryId, notes: str }
     WriteNotes(moustache.store.EntryId)
@@ -175,7 +216,12 @@ pub enum Request {
     NameSpeaker { meeting: moustache.store.EntryId, speaker: moustache.store.SpeakerId, name: str, remember: moustache.store.Remember }
     SetCorrection { id: moustache.store.CorrectionId, state: moustache.store.CorrectionState }
 
+    /// Gives one line to another person.
+    MoveLine { meeting: moustache.store.EntryId, segment: moustache.store.SegmentId, name: str }
+
     LoadWords
+    ImportTerms
+    SuggestTerms
     SaveTerm(moustache.text.Term)
     DeleteTerm(i64)
     SaveSnippet(moustache.text.Snippet)
@@ -187,7 +233,12 @@ pub enum Request {
     LoadMicrophones
     LoadVoices
     DeleteVoice(moustache.store.VoiceId)
+    RenameVoice { id: moustache.store.VoiceId, name: str }
     EnrollVoice
+    StartWithWindows
+    RetryKey
+    DeleteModel(ModelPart)
+    ConnectClaude
     Help(HelpAction)
     PrepareReport { dumps: bool }
     SendReport { dumps: bool }
@@ -203,4 +254,4 @@ pub enum Request {
 
 /// What a wait ends with.
 @derive(Copy, Eq)
-pub enum Request.Later { Search(u64), SaveNotes(u64), CloseNote(u64) }
+pub enum Request.Later { Search { list: moustache.store.Kind, turn: u64 }, SaveNotes(u64), CloseNote(u64) }

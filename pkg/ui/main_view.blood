@@ -1,4 +1,4 @@
-/// The main window: three destinations, one page beside them.
+/// The main window: the menu at the left, and one page beside it.
 namespace moustache.ui
 
 pub fn draw_main(s: State, mut v: ui.View<Msg>) {
@@ -9,67 +9,129 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
         return
     }
     v.row("main", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
-        draw_nav(s, mut v, p)
-        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+        draw_menu(s, mut v, p)
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(22.0, 16.0) }) { mut v =>
             draw_recording(s, mut v, p)
             draw_banners(s, mut v, p)
+            draw_import(s, mut v, p)
             match s.page {
-                .Timeline => draw_timeline(s, mut v, p)
-                .Words => draw_words(s, mut v, p)
+                .Home => draw_home(s, mut v, p)
+                .Meetings => draw_meetings(s, mut v, p)
+                .Dictionary => draw_dictionary(s, mut v, p)
+                .Snippets => draw_snippets(s, mut v, p)
+                .Style => draw_style(s, mut v, p)
                 .Settings => draw_settings(s, mut v, p)
             }
             draw_note(s, mut v, p)
         }
-        v.key(.Char { ch: '1' }, CTRL, .Go(.Timeline))
-        v.key(.Char { ch: '2' }, CTRL, .Go(.Words))
-        v.key(.Char { ch: '3' }, CTRL, .Go(.Settings))
-        v.key(.PageDown, ui.Mods {}, s.scroll_message(.Rows(8)))
-        v.key(.PageUp, ui.Mods {}, s.scroll_message(.Rows(-8)))
-        v.key(.Down, ui.Mods {}, s.scroll_message(.Rows(1)))
-        v.key(.Up, ui.Mods {}, s.scroll_message(.Rows(-1)))
-        v.key(.Home, ui.Mods {}, s.scroll_message(.Start))
-        v.key(.End, ui.Mods {}, s.scroll_message(.End))
-        if !(s.detail is .Nothing) && s.page is .Timeline { v.key(.Escape, ui.Mods {}, .CloseDetail) }
+        v.key(.Char { ch: '1' }, CTRL, .Go(.Home))
+        v.key(.Char { ch: '2' }, CTRL, .Go(.Meetings))
+        v.key(.Char { ch: '3' }, CTRL, .Go(.Dictionary))
+        v.key(.Char { ch: '4' }, CTRL, .Go(.Snippets))
+        v.key(.Char { ch: '5' }, CTRL, .Go(.Style))
+        v.key(.Char { ch: ',' }, CTRL, .Go(.Settings))
+        if s.page is .Meetings && s.detail is .Meeting(_) {
+            v.key(.PageDown, ui.Mods {}, .ScrollDetail(.Rows(8)))
+            v.key(.PageUp, ui.Mods {}, .ScrollDetail(.Rows(-8)))
+            v.key(.Down, ui.Mods {}, .ScrollDetail(.Rows(1)))
+            v.key(.Up, ui.Mods {}, .ScrollDetail(.Rows(-1)))
+            v.key(.Home, ui.Mods {}, .ScrollDetail(.Start))
+            v.key(.End, ui.Mods {}, .ScrollDetail(.End))
+        }
+        if s.page is .Meetings && !(s.detail is .Nothing) { v.key(.Escape, ui.Mods {}, .CloseDetail) }
+        if s.settings_page.menu is .Some(open) { v.key(.Escape, ui.Mods {}, .ToggleMenu(open)) }
     }
 }
 
 const CTRL: ui.Mods = ui.Mods { cmd: true }
 
-/// The keys scroll an open meeting, or else the list of the page.
-fn State.scroll_message(s: State, by: Travel) -> Msg {
-    if s.page is .Timeline && s.detail is .Meeting(_) { .ScrollDetail(by) } else { .Scroll(by) }
-}
+/// The pages at the top of the menu.
+const PLACES: [Page; 5] = [.Home, .Meetings, .Dictionary, .Snippets, .Style]
+
+const MENU_WIDTH: f32 = 208.0
 
 pub fn Page.label(page: Page) -> str {
-    match page { .Timeline => "Timeline", .Words => "Words", .Settings => "Settings" }
+    match page {
+        .Home => "Home", .Meetings => "Meetings", .Dictionary => "Dictionary", .Snippets => "Snippets", .Style => "Style", .Settings => "Settings"
+    }
 }
 
-fn draw_nav(s: State, mut v: ui.View<Msg>, p: Palette) {
+fn Page.icon(page: Page) -> str {
+    match page {
+        .Home => "house", .Meetings => "person", .Dictionary => "doc.text", .Snippets => "bolt", .Style => "pencil", .Settings => "gearshape"
+    }
+}
+
+fn draw_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     let side = v.style(ui.Style { bg: paint(p.surface) })
-    v.col("nav", ui.Box { w: .Fixed(176.0), h: .Fill, gap: 6.0, pad: ui.Insets.xy(12.0, 16.0), style: side }) { mut v =>
-        line(mut v, "name", "Moustache", p.accent, inter(18.0, ui.FACE_SEMIBOLD))
-        v.spacer("under name", .Fill, .Fixed(10.0))
-        for page in Page.values() { draw_place(mut v, p, page, s.page == page) }
+    v.col("menu", ui.Box { w: .Fixed(MENU_WIDTH), h: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 16.0), style: side }) { mut v =>
+        v.col("top", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            line(mut v, "name", "Moustache", p.accent, inter(18.0, ui.FACE_SEMIBOLD))
+            draw_status(s, mut v, p)
+        }
+        v.spacer("under name", .Fill, .Fixed(12.0))
+        for page in PLACES { draw_place(mut v, p, page, s.page == page) }
         v.space()
-        draw_download(s, mut v, p, 150.0)
-        if s.recording is .None {
-            button(mut v, p, "take notes", "Take notes", .Primary, .StartMeeting(.OnlineCall))
-            button(mut v, p, "in the room", "Notes in a room", .Quiet, .StartMeeting(.InPerson))
-            button(mut v, p, "import", "Open a recording", .Bare, .ImportRecording)
+        draw_download(s, mut v, p, MENU_WIDTH - 24.0)
+        if s.settings_page.update is .Ready { version } { button(mut v, p, "update", "Update to $version", .Primary, .InstallUpdate) }
+        draw_place(mut v, p, .Settings, s.page is .Settings)
+    }
+}
+
+/// What Moustache does now, in two words.
+pub fn State.status(s: State) -> (str, StatusKind) {
+    if s.recording is .Some(_) { return ("In a meeting", .Busy) }
+    if s.bar is .Listening { .. } { return ("Listening", .Busy) }
+    if s.settings_page.key is .Failed { return ("The key does not work", .Problem) }
+    if s.download is .Running { .. } { return ("Downloading models", .Waiting) }
+    if s.download is .Failed(_) { return ("Models are missing", .Problem) }
+    ("Ready", .Good)
+}
+
+@derive(Copy, Eq, Show)
+pub enum StatusKind { Good, Busy, Waiting, Problem }
+
+fn draw_status(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let (text, kind) = s.status()
+    v.row("status", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        draw_dot(mut v, match kind { .Good => p.good, .Busy => p.live, .Waiting => p.accent, .Problem => p.warn })
+        line(mut v, "text", text, p.muted, inter(12.0))
+    }
+}
+
+/// The complete row is the control. Its picture and text are only the look.
+fn draw_place(mut v: ui.View<Msg>, p: Palette, page: Page, is_here: bool) {
+    let ink = if is_here { p.accent } else { p.text }
+    let style = v.style(named_only(ui.Style { radius: RADIUS, bg: paint(if is_here { p.hover } else { p.surface }), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken) }))
+    v.stack(page.label(), ui.Box { w: .Fill, h: .Fixed(36.0) }) { mut v =>
+        v.button_box("action", page.label(), .Fill, .Fill, style, .Go(page))
+        v.describe(if is_here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("looks", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            icon(mut v, "icon", page.icon(), ink)
+            line(mut v, "label", page.label(), ink, inter(14.0, if is_here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
         }
     }
 }
 
-fn draw_place(mut v: ui.View<Msg>, p: Palette, page: Page, is_here: bool) {
-    let back = if is_here { p.hover } else { p.surface }
-    let ink = if is_here { p.accent } else { p.text }
-    let style = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 7.0), radius: RADIUS, bg: paint(back), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken)
-        color: paint(ink), hover_color: paint(ink), pressed_color: paint(ink)
-        font: inter(14.0, if is_here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
-    })
-    v.button_box(page.label(), page.label(), .Fill, .Fixed(34.0), style, .Go(page))
-    v.describe(if is_here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+/// The transcript of a file that the user chose. It continues on each page.
+fn draw_import(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if s.import is .Idle { return }
+    v.row("import", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), ..card(p) }) }) { mut v =>
+        match s.import {
+            .Running { file, percent } => {
+                para(mut v, "text", "Moustache writes the transcript of ${snippet(file, 60)}. $percent%", p.text, inter(13.0))
+                meter(mut v, "done", "Transcript, $percent percent", percent.to_f32() / 100.0, 140.0, p.line, p.accent)
+                button(mut v, p, "cancel", "Cancel the import", .Bare, .CancelImport)
+            }
+            .Failed { file, reason } => {
+                para(mut v, "text", "${snippet(file, 60)}: $reason", p.warn, inter(13.0))
+                button(mut v, p, "again", "Choose a file", .Quiet, .ImportRecording)
+                button(mut v, p, "close", "Close", .Bare, .CloseImport)
+            }
+            .Idle => ()
+        }
+    }
 }
 
 /// Every page shows that a meeting records.
@@ -84,7 +146,7 @@ fn draw_recording(s: State, mut v: ui.View<Msg>, p: Palette) {
         line(mut v, "time", time, p.muted, inter(13.0, ui.FACE_TABULAR_MONO))
         if silent { line(mut v, "silent", "No sound arrives. Check the microphone.", p.warn, inter(13.0)) }
         v.space()
-        if s.detail.id() != .Some(id) || !(s.page is .Timeline) { button(mut v, p, "open", "Open notes", .Bare, .BarMeeting) }
+        if s.detail.id() != .Some(id) || !(s.page is .Meetings) { button(mut v, p, "open", "Open notes", .Bare, .BarMeeting) }
         if s.is_muted { button(mut v, p, "unmute", "Unmute", .Quiet, .UnmuteMeeting) } else { button(mut v, p, "mute", "Mute", .Quiet, .MuteMeeting) }
         button(mut v, p, "stop", "Stop", .Quiet, .StopMeeting)
     }

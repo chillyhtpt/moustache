@@ -1,0 +1,164 @@
+/// The home page: how to start, the numbers, a place to try, and the dictations by day.
+namespace moustache.ui
+
+fn draw_home(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let key = key_label(s.settings.keys.key)
+    page(mut v, p, "home", "Speak in any application", "Hold $key and talk. Press it two times to talk without the key.") { mut v =>
+        draw_stats(s, mut v, p)
+        v.row("start", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            panel(mut v, p, "try") { mut v =>
+                about(mut v, p, "Try it here", "Select the field, hold $key and talk.")
+                plain_field(mut v, p, "trial", "Test field", s.trial.typed, |move text| .EditTrial(move text))
+            }
+            panel(mut v, p, "files") { mut v =>
+                about(mut v, p, "Transcribe a file", "A recording or a video becomes a transcript with speakers and notes.")
+                button(mut v, p, "import", "Import a recording", .Quiet, .ImportRecording)
+            }
+        }
+        draw_dictations(s, mut v, p)
+    }
+}
+
+fn draw_stats(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let all = [
+        ("Words today", grouped(s.stats.words_today)), ("Words in total", grouped(s.stats.words_total)),
+        ("Time saved", spent(s.stats.seconds_saved)),
+    ]
+    v.row("stats", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+        for one in all {
+            let style = v.style(card(p))
+            v.col(one.0, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(16.0, 12.0), style }) { mut v =>
+                line(mut v, "number", one.1, p.text, inter(24.0, ui.FACE_SEMIBOLD))
+                line(mut v, "about", one.0, p.muted, inter(12.0))
+            }
+        }
+    }
+}
+
+/// `12,480`.
+pub fn grouped(n: u64) -> str {
+    if n < 1_000 { return "$n" }
+    let rest = n % 1_000
+    let zeros = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
+    "${grouped(n / 1_000)},$zeros$rest"
+}
+
+/// `45 s`, `12 min` or `3 h 20 min`.
+pub fn spent(seconds: u64) -> str {
+    if seconds < 60 { return "$seconds s" }
+    let minutes = seconds / 60
+    if minutes < 60 { "$minutes min" } else { "${minutes / 60} h ${minutes % 60} min" }
+}
+
+fn draw_dictations(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.row("history top", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        line(mut v, "name", "Your dictations", p.text, inter(16.0, ui.FACE_SEMIBOLD))
+        v.space()
+        v.row("find", ui.Box { w: .Fixed(260.0) }) { mut v =>
+            plain_field(mut v, p, "search", "Search in dictations", s.home.search, |move text| .Search { list: .Dictations, text: move text })
+        }
+        draw_shelves(mut v, p, s.home)
+    }
+    if draw_list_state(s, mut v, p, s.home) { return }
+    let entries = s.home.entries.clone()
+    v.col("history", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for i in 0..entries.len() {
+            draw_day(s, mut v, p, entries, i)
+            draw_dictation(s, mut v, p, entries[i])
+        }
+        draw_older(mut v, p, s.home)
+    }
+}
+
+/// The words with their actions. "Details" shows the words as heard.
+fn draw_dictation(s: State, mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry) {
+    let .Dictation(d) = e.content else { return }
+    let is_open = s.open_row == .Some(e.id)
+    let name = s.entry_name(e)
+    let style = v.style(card(p))
+    v.col_at("entry", e.id.raw.to_u64(), ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(14.0, 8.0), style }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            line(mut v, "time", s.clock.time(e.at), p.muted, inter(12.0, ui.FACE_TABULAR_MONO))
+            line(mut v, "from", source_text(e), p.muted, inter(12.0))
+            if outcome(d) is .Some(text) { line(mut v, "outcome", text, p.warn, inter(12.0)) }
+            v.space()
+            if e.trashed_at is .Some(_) {
+                small(mut v, p, "restore", "Restore", name, .Untrash(e.id))
+                small(mut v, p, "delete", "Delete forever", name, .DeleteForever(e.id))
+            } else {
+                small(mut v, p, "copy", "Copy", name, .Copy(d.written.clone()))
+                small(mut v, p, "trash", "Delete", name, .Trash(e.id))
+            }
+            small(mut v, p, "details", if is_open { "Less" } else { "Details" }, name, .ToggleRow(e.id))
+            v.describe(if is_open { ui.EXPANDED } else { 0 }, name)
+        }
+        para(mut v, "words", if is_open { d.written.clone() } else { snippet(d.written, 320) }, p.text, inter(14.0))
+        if is_open { draw_as_heard(mut v, p, e, d) }
+    }
+}
+
+/// A button in a row of a list. A screen reader also hears which row.
+fn small(mut v: ui.View<Msg>, p: Palette, key: str, label: str, row: str, move msg: Msg) {
+    button(mut v, p, key, label, .Bare, move msg)
+    v.describe(0, row)
+}
+
+fn draw_as_heard(mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry, d: moustache.store.Dictation) {
+    v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: paint(p.line) }) })
+    heading(mut v, p, "heard title", "As heard")
+    para(mut v, "heard", if d.heard == d.written { "The final words are the words as heard." } else { d.heard.clone() }, p.muted, inter(14.0))
+    v.row("heard actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        if e.trashed_at is .None {
+            button(mut v, p, "paste", "Paste again", .Quiet, .PasteAgain(e.id))
+            if d.heard != d.written { button(mut v, p, "use heard", "Use the words as heard", .Quiet, .UseHeard(e.id)) }
+        }
+        if d.heard != d.written { button(mut v, p, "copy heard", "Copy as heard", .Bare, .Copy(d.heard.clone())) }
+        v.space()
+        line(mut v, "took", "Spoken in ${length(d.audio_ms)}, ready in ${tenths(d.recognize_ms + d.polish_ms + d.paste_ms)} s", p.muted, inter(12.0))
+    }
+}
+
+/// Milliseconds as seconds with one decimal.
+fn tenths(ms: u64) -> str { "${ms / 1_000}.${ms % 1_000 / 100}" }
+
+// The parts that both lists use.
+
+fn draw_shelves(mut v: ui.View<Msg>, p: Palette, t: Timeline) {
+    v.row("shelves", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+        option(mut v, p, "all", "All", t.shelf is .Timeline, .Shelf { list: t.only, shelf: .Timeline })
+        option(mut v, p, "trash", "Trash", t.shelf is .Trash, .Shelf { list: t.only, shelf: .Trash })
+    }
+}
+
+/// The day above the first entry of that day.
+fn draw_day(s: State, mut v: ui.View<Msg>, p: Palette, entries: [moustache.store.Entry], at: u64) {
+    let day = s.clock.day(entries[at].at)
+    if at == 0 || day != s.clock.day(entries[at - 1].at) { heading(mut v, p, "day $at", day) }
+}
+
+fn draw_older(mut v: ui.View<Msg>, p: Palette, t: Timeline) {
+    if t.has_more { button(mut v, p, "older", "Show older", .Quiet, .ShowOlder(t.only)) }
+    else if t.entries.len() + PAGE_SIZE > MOST_SHOWN { para(mut v, "limit", "Use the search to find older ones.", p.muted, inter(12.0)) }
+}
+
+/// What the list shows without entries. `false` when it has entries.
+fn draw_list_state(s: State, mut v: ui.View<Msg>, p: Palette, t: Timeline) -> bool {
+    if t.loading is .Failed(error) {
+        state_text(mut v, p, "failed", "Moustache cannot read your data", advice(error))
+        button(mut v, p, "again", "Try again", .Quiet, .Reload)
+        return true
+    }
+    if !t.entries.is_empty() { return false }
+    if t.loading is .Waiting {
+        state_text(mut v, p, "loading", "Loading", "One moment.")
+    } else if !t.search.trim_view().is_empty() {
+        state_text(mut v, p, "empty", "Nothing found", "Try another word.")
+    } else if t.shelf is .Trash {
+        state_text(mut v, p, "empty", "The trash is empty", "Deleted entries stay here for 30 days.")
+    } else if t.only is .Meetings {
+        state_text(mut v, p, "empty", "There are no meetings yet", "Select \"Notes of a call\" when a call starts.")
+    } else {
+        state_text(mut v, p, "empty", "There are no dictations yet", "Hold ${key_label(s.settings.keys.key)} and talk. Moustache types your words.")
+    }
+    true
+}

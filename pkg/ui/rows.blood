@@ -19,78 +19,55 @@ pub fn OpenMeeting.note_rows(m: OpenMeeting) -> Vec<NoteRow> {
     out
 }
 
-@derive(Copy, Eq)
-pub enum WordRow { AddTerm, Term(u64), AddSnippet, Snippet(u64), Tone(moustache.text.Activity), AddRule, Rule(u64), Empty }
-
-pub fn WordsPage.rows(w: WordsPage) -> Vec<WordRow> {
-    let out: Vec<WordRow> = []
-    match w.part {
-        .Terms => { out.push(.AddTerm); for i in 0..w.terms.len() { out.push(.Term(i)) } },
-        .Snippets => { out.push(.AddSnippet); for i in 0..w.snippets.len() { out.push(.Snippet(i)) } },
-        .Tone => { for a in ACTIVITIES { out.push(.Tone(a)) } },
-        .Applications => { out.push(.AddRule); for i in 0..w.rules.len() { out.push(.Rule(i)) } },
-    }
-    if out.len() == 1 { out.push(.Empty) }
-    out
-}
-
 pub const ACTIVITIES: [moustache.text.Activity; 5] = [.WorkChat, .Email, .Notes, .Code, .Other]
 pub const STYLES: [moustache.text.Style; 4] = [.Natural, .Formal, .Casual, .Concise]
 
 @derive(Copy, Eq, Show, std.Variants)
 pub enum Setting {
-    Key, Microphone, Language, Fillers, Hold, DoublePress, ShortPress
-    Polish, PasteInto
-    BarStays, BarEdge
-    OfferOnCall, MeetingLanguage, StopWithCall, Echo, CheckAgain, CorrectTerms, StopAfterSilence
-    Voices, Models, Engine
-    Updates, Diagnostics, Report, DataFolder
+    StartWithWindows, BarStays, BarEdge, BarPlace, SetupAgain
+    Key, ShortPress, Hold, DoublePress, Microphone, Language, Engine, Fillers, PasteInto, RestoreClipboard, RestoreDelay
+    OfferOnCall, StopWithCall, StopAfterSilence, MeetingLanguage, Echo, CheckAgain, CorrectTerms
+    MyVoice, Voices
+    Models
+    ClaudeCode, CommandLine
+    Updates, LookByItself, Report, Diagnostics, DataFolder, Uninstall
 }
 
-@derive(Copy, Eq)
-pub enum SettingRow { Head(Section), One(Setting), More }
+/// Settings that belong together, under one heading.
+pub struct SettingGroup { pub title: str, pub settings: Vec<Setting> }
 
-/// The settings that a new user can need.
-pub fn Section.first(s: Section) -> Vec<Setting> {
+pub fn Section.groups(s: Section) -> Vec<SettingGroup> {
     match s {
-        .Dictation => [.Key, .Microphone, .Language, .Fillers],
-        .Writing => [.Polish, .PasteInto],
-        .Bar => [.BarStays, .BarEdge],
-        .Meetings => [.OfferOnCall, .MeetingLanguage, .StopWithCall],
-        .Voices => [.Voices],
-        .Models => [.Models],
-        .Help => [.Report, .Diagnostics, .Updates],
+        .General => [
+            SettingGroup { title: "Start", settings: [.StartWithWindows, .SetupAgain] },
+            SettingGroup { title: "Floating bar", settings: [.BarStays, .BarEdge, .BarPlace] },
+        ],
+        .Dictation => [
+            SettingGroup { title: "Key", settings: [.Key, .ShortPress, .Hold, .DoublePress] },
+            SettingGroup { title: "Speech", settings: [.Microphone, .Language, .Engine, .Fillers] },
+            SettingGroup { title: "Paste", settings: [.PasteInto, .RestoreClipboard, .RestoreDelay] },
+        ],
+        .Meetings => [
+            SettingGroup { title: "Start and stop", settings: [.OfferOnCall, .StopWithCall, .StopAfterSilence] },
+            SettingGroup { title: "Transcript", settings: [.MeetingLanguage, .Echo, .CheckAgain, .CorrectTerms] },
+        ],
+        .Voices => [SettingGroup { title: "Voices", settings: [.MyVoice, .Voices] }],
+        .Models => [SettingGroup { title: "Models on this computer", settings: [.Models] }],
+        .Integrations => [SettingGroup { title: "Coding agents", settings: [.ClaudeCode, .CommandLine] }],
+        .Help => [
+            SettingGroup { title: "Updates", settings: [.Updates, .LookByItself] },
+            SettingGroup { title: "Problems", settings: [.Report, .Diagnostics] },
+            SettingGroup { title: "Your data", settings: [.DataFolder, .Uninstall] },
+        ],
     }
-}
-
-/// The settings behind "More options".
-pub fn Section.more(s: Section) -> Vec<Setting> {
-    match s {
-        .Dictation => [.Hold, .DoublePress, .ShortPress],
-        .Meetings => [.Echo, .CheckAgain, .CorrectTerms, .StopAfterSilence],
-        .Models => [.Engine],
-        .Help => [.DataFolder],
-        .Writing | .Bar | .Voices => [],
-    }
-}
-
-pub fn State.setting_rows(s: State) -> Vec<SettingRow> {
-    let page = s.settings_page
-    let out: Vec<SettingRow> = []
-    for section in Section.values() {
-        out.push(.Head(section))
-        if page.open != .Some(section) { continue }
-        for setting in section.first() { out.push(.One(setting)) }
-        let rest = section.more()
-        if rest.is_empty() { continue }
-        out.push(.More)
-        if page.more { for setting in rest { out.push(.One(setting)) } }
-    }
-    out
 }
 
 // The controls that an update gives the focus.
-fn detail_box() -> ui.Id { ui.key("main").child("body").child("timeline").child("detail") }
+fn body() -> ui.Id { ui.key("main").child("body") }
+fn detail_box() -> ui.Id { body().child("meetings").child("detail") }
 pub fn draft_field() -> ui.Id { detail_box().child("notes").child("note draft") }
 pub fn line_field(at: u64) -> ui.Id { detail_box().child("notes").child("line").index(at).child("note line") }
 pub fn speaker_field() -> ui.Id { detail_box().child("naming").child("speaker name") }
+pub fn term_field() -> ui.Id { page_box("dictionary").child("add").child("fields").child("text").child("term") }
+pub fn trigger_field() -> ui.Id { page_box("snippets").child("write").child("trigger") }
+pub fn expansion_field(at: u64) -> ui.Id { page_box("snippets").child("write").child("line").index(at).child("expansion") }

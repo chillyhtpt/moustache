@@ -1,15 +1,15 @@
 /// Everything the two windows show, as one plain value.
 namespace moustache.ui
 
-/// The three destinations of the main window.
+/// The places in the main window. `Settings` is at the bottom of the menu.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Page { Timeline, Words, Settings }
+pub enum Page { Home, Meetings, Dictionary, Snippets, Style, Settings }
 
 /// Work that the app does for a page.
 @derive(Copy, Eq, Show)
 pub enum Loading { Waiting, Ready, Failed(moustache.store.Error) }
 
-/// Where a long list is scrolled: its first visible row. Rows that arrive below never move it.
+/// Where an open meeting is scrolled: its first visible row. Rows that arrive below never move it.
 @derive(Copy, Eq)
 pub struct Reel {
     pub first: u64 = 0
@@ -20,15 +20,16 @@ pub struct Reel {
 @derive(Copy, Eq)
 pub enum Travel { Wheel(f32), Rows(i64), Start, End }
 
+/// One list of entries: the dictations on the home page, or the meetings.
 @derive(Eq)
 pub struct Timeline {
+    pub only: moustache.store.Kind
     pub search: str = ""
     pub shelf: moustache.store.Shelf = .Timeline
     pub entries: Vec<moustache.store.Entry> = []
     pub loading: Loading = .Waiting
     /// Whether the store can have older entries.
     pub has_more: bool = false
-    pub reel: Reel = Reel {}
     /// Only the answer to the last request counts.
     priv turn: u64 = 0
 }
@@ -67,40 +68,85 @@ pub struct OpenMeeting {
     priv saved: u64 = 0
 }
 
-@derive(Eq)
-pub struct Naming { pub speaker: moustache.store.SpeakerId, pub name: str, pub remember: moustache.store.Remember }
+/// Which lines get the name.
+@derive(Copy, Eq, Show)
+pub enum NameScope { AllLines, OneLine }
 
-/// What the right side of the timeline shows.
+@derive(Eq)
+pub struct Naming {
+    pub speaker: moustache.store.SpeakerId
+    /// The line that the user selected.
+    pub segment: moustache.store.SegmentId
+    pub name: str
+    pub remember: moustache.store.Remember
+    pub scope: NameScope = .AllLines
+}
+
+/// What the right side of the meetings page shows.
 @derive(Eq)
 pub enum Detail {
     Nothing
     Opening(moustache.store.EntryId)
-    Dictation(moustache.store.Entry)
     Meeting(OpenMeeting)
     Failed { id: moustache.store.EntryId, error: moustache.store.Error }
 }
 
-@derive(Copy, Eq, Show, std.Variants)
-pub enum WordsPart { Terms, Snippets, Tone, Applications }
+/// The snippet that the user writes. Id 0 is a new one.
+@derive(Eq)
+pub struct SnippetDraft {
+    pub id: i64 = 0
+    pub trigger: str = ""
+    /// The text that Moustache types, one field for each line.
+    pub lines: Vec<str> = [""]
+}
 
+/// The term that the user writes. Id 0 is a new one.
+@derive(Eq)
+pub struct TermDraft { pub id: i64 = 0, pub text: str = "", pub misheard: str = "", pub pinned: bool = false }
+
+/// The terms, snippets and rules of the user, and what they type about them.
 @derive(Eq)
 pub struct WordsPage {
     pub terms: Vec<moustache.text.Term> = []
     pub snippets: Vec<moustache.text.Snippet> = []
     pub rules: Vec<moustache.text.AppRule> = []
     pub loading: Loading = .Waiting
-    pub part: WordsPart = .Terms
-    pub reel: Reel = Reel {}
-    pub term: str = ""
-    pub misheard: str = ""
-    pub trigger: str = ""
-    pub expansion: str = ""
+    pub search: str = ""
+    pub term: TermDraft = TermDraft {}
+    pub snippet: SnippetDraft = SnippetDraft {}
     pub pattern: str = ""
+    /// The rule with instructions that are not saved yet.
+    pub unsaved_rule: Option<str> = .None
+    /// Words from the meetings that the user can add.
+    pub suggested: Vec<str> = []
 }
 
-/// The parts of the settings page. One is open, so that the page stays short.
+/// The parts of the settings page, in the menu beside it.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Section { Dictation, Writing, Bar, Meetings, Voices, Models, Help }
+pub enum Section { General, Dictation, Meetings, Voices, Models, Integrations, Help }
+
+/// The models that the user can delete and get again.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum ModelPart { Gemma, Parakeet, Speakers }
+
+@derive(Copy, Eq)
+pub struct Installed { pub gemma: bool = false, pub parakeet: bool = false, pub speakers: bool = false }
+
+pub fn Installed.has(i: Installed, part: ModelPart) -> bool {
+    match part { .Gemma => i.gemma, .Parakeet => i.parakeet, .Speakers => i.speakers }
+}
+
+/// The transcript of a sound file that the user chose.
+@derive(Eq)
+pub enum Import { Idle, Running { file: str, percent: u64 }, Failed { file: str, reason: str } }
+
+/// The connection with Claude Code on this computer.
+@derive(Copy, Eq, Show)
+pub enum Connection { Unknown, Connecting, Connected, Failed }
+
+/// Whether Windows gives the dictation key to Moustache.
+@derive(Copy, Eq, Show)
+pub enum KeyState { Working, Failed }
 
 /// A report leaves the computer only after the user reads it and selects "Send".
 @derive(Eq)
@@ -115,15 +161,26 @@ pub enum Report {
 
 @derive(Eq)
 pub struct SettingsPage {
-    pub open: Option<Section> = .Some(.Dictation)
-    pub more: bool = false
-    pub reel: Reel = Reel {}
+    pub section: Section = .General
+    /// The setting with an open list of choices.
+    pub menu: Option<Setting> = .None
     pub microphones: Vec<str> = []
+    /// The microphone test shows the level.
+    pub is_testing: bool = false
     pub voices: Vec<moustache.store.Voice> = []
+    /// The voice that gets another name.
+    pub renaming: Option<VoiceDraft> = .None
+    pub starts_with_windows: bool = false
+    pub key: KeyState = .Working
+    pub installed: Installed = Installed {}
+    pub connection: Connection = .Unknown
     pub report: Report = .Closed
     pub version: str = ""
     pub update: Update = .Unknown
 }
+
+@derive(Eq)
+pub struct VoiceDraft { pub id: moustache.store.VoiceId, pub name: str }
 
 /// What Moustache knows about a newer version.
 @derive(Eq)
@@ -183,14 +240,19 @@ pub struct State {
     pub clock: Clock = Clock {}
     pub screen: Screen = Screen { x: 0.0, y: 0.0, w: 1280.0, h: 720.0 }
     pub main_open: bool = true
-    pub page: Page = .Timeline
+    pub page: Page = .Home
     pub settings: moustache.store.Settings = moustache.store.Settings {}
     pub bar: moustache.Bar = .Resting
     /// Set while the call-end notice is visible: the seconds before the recording stops.
     pub call_end: Option<u64> = .None
     /// How far the user dragged the bar from its place.
     pub drag: Option<(f32, f32)> = .None
-    pub timeline: Timeline = Timeline {}
+    pub home: Timeline = Timeline { only: .Dictations }
+    /// The dictation that shows its words as heard.
+    pub open_row: Option<moustache.store.EntryId> = .None
+    pub stats: moustache.store.Stats = moustache.store.Stats { words_today: 0, words_total: 0, dictations_total: 0, seconds_saved: 0 }
+    pub meetings: Timeline = Timeline { only: .Meetings }
+    pub import: Import = .Idle
     pub detail: Detail = .Nothing
     pub words: WordsPage = WordsPage {}
     pub settings_page: SettingsPage = SettingsPage {}

@@ -3,7 +3,7 @@
 namespace moustache.platform.probe
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let all = std.sys.Env.arg(1) == .Some("all")
+    let all = std.sys.Env.arg(0) == .Some("all")
     provide { std.Unsafe } {
         provide {
             moustache.platform.Native

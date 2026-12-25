@@ -7,6 +7,10 @@ pub const TRASH_TIME: std.time.Duration = std.time.seconds(30 * 24 * 60 * 60)
 @derive(Copy, Eq, Show)
 pub enum Shelf { Timeline, Trash }
 
+/// The kind of an entry. `.None` in a query gives both.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Kind { Dictations, Meetings }
+
 /// Where the next page starts: after this entry.
 @derive(Copy, Eq)
 pub struct Cursor { pub at: std.time.Timestamp, pub id: EntryId }
@@ -16,6 +20,7 @@ pub struct TimelineQuery {
     /// Each word must start a word somewhere in the entry. Empty text gives all entries.
     pub text: str = ""
     pub shelf: Shelf = .Timeline
+    pub only: Option<Kind> = .None
     pub limit: u64 = 50
     pub after: Option<Cursor> = .None
 }
@@ -64,10 +69,15 @@ priv fn newest(mut c: Connection, q: TimelineQuery) -> Vec<Found> needs { std.sy
     let after = q.after ?? Cursor { at: std.time.Timestamp { ns: std.i64.MAX }, id: EntryId { raw: std.i64.MAX } }
     let rows = query(mut c, """
         SELECT id, at_ms FROM timeline
-        WHERE trashed_ms $trashed AND at_ms <= ?1 AND (at_ms < ?1 OR id < ?2)
+        WHERE trashed_ms $trashed ${kind_filter(q.only, "kind")} AND at_ms <= ?1 AND (at_ms < ?1 OR id < ?2)
         ORDER BY at_ms DESC, id DESC LIMIT ?3
         """, [time(after.at), int(after.id.raw), count(q.limit)])?
     read_found(rows)?
+}
+
+/// `column` is the column with the kind.
+priv fn kind_filter(only: Option<Kind>, column: str) -> str {
+    match only { .None => "", .Some(.Dictations) => "AND $column = 'dictation'", .Some(.Meetings) => "AND $column = 'meeting'" }
 }
 
 priv fn read_found(rows: [bsqlite.OutRow]) -> Vec<Found> fails { Error } {
@@ -82,9 +92,9 @@ priv fn read_found(rows: [bsqlite.OutRow]) -> Vec<Found> fails { Error } {
 /// The entries that contain every word. The words of one meeting can be in different segments.
 priv fn matching(mut c: Connection, q: TimelineQuery, words: [str]) -> Vec<Found> needs { std.sys.Fs } fails { Error } {
     if words.is_empty() { return [] }
-    let kept = entries_with(mut c, words[0], q.shelf)?
+    let kept = entries_with(mut c, words[0], q)?
     for i in 1..words.len() {
-        let also = entries_with(mut c, words[i], q.shelf)?
+        let also = entries_with(mut c, words[i], q)?
         kept.retain { id, _ => also.contains(id) }
     }
     let found: Vec<Found> = []

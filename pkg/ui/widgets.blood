@@ -42,9 +42,9 @@ fn option(mut v: ui.View<Msg>, p: Palette, key: str, label: str, selected: bool,
 /// The words "On" and "Off" show the state, so that color is not the only sign.
 fn switch(mut v: ui.View<Msg>, p: Palette, key: str, label: str, help: str, on: bool, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fill }) { mut v =>
-        v.button_box("action", label, .Fill, .Fill, v.style(named_only(ui.Style { bg: paint(p.surface), hover_bg: paint(p.hover), pressed_bg: paint(p.hover), radius: RADIUS })), move msg)
+        v.button_box("action", label, .Fill, .Fill, v.style(named_only(ui.Style { bg: paint(p.surface), hover_bg: paint(p.surface), pressed_bg: paint(p.hover), radius: RADIUS })), move msg)
         v.describe_switch(on)
-        v.row("looks", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+        v.row("looks", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
             v.decorative()
             v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v => about(mut v, p, label, help) }
             draw_pill(mut v, p, on)
@@ -109,6 +109,66 @@ fn meter(mut v: ui.View<Msg>, key: str, label: str, share: f32, w: f32, back: u3
         if done > 0.0 { v.rect("done", ui.Box { w: .Fixed(std.num.max(done * w, 6.0)), h: .Fixed(6.0), style: fill }) }
     }
     v.describe(0, label)
+}
+
+/// A picture next to a label that says the same.
+fn icon(mut v: ui.View<Msg>, key: str, name: str, ink: u32, size: f32 = 16.0) {
+    v.system_symbol(key, name, size + 4.0, size, 1u8, .Color { color: ui.Color.from_rgb(ink, 1.0) })
+}
+
+/// The widest text column. Longer lines are hard to read.
+const PAGE_WIDTH: f32 = 860.0
+
+/// A page that scrolls, with its title. `page_box` gives the id of its contents.
+@inline
+fn page(mut v: ui.View<Msg>, p: Palette, key: str, name: str, help: str, contents: |mut ui.View<Msg>| -> ()) {
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("contents", ui.Box { w: .Fill, max_w: PAGE_WIDTH, gap: 14.0, pad: ui.Insets { left: 4.0, top: 4.0, right: 14.0, bottom: 24.0, specified: true } }) { mut v =>
+            v.col("page title", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                para(mut v, "name", name, p.text, inter(24.0, ui.FACE_SEMIBOLD))
+                if !help.is_empty() { para(mut v, "help", help, p.muted, inter(14.0)) }
+            }
+            contents(mut v)
+        }
+    }
+}
+
+fn page_box(key: str) -> ui.Id { body().child(key).child("contents") }
+
+/// A small heading above a group of cards.
+fn heading(mut v: ui.View<Msg>, p: Palette, key: str, text: str) { line(mut v, key, text, p.muted, inter(12.0, ui.FACE_SEMIBOLD)) }
+
+/// A card with a column of contents.
+@inline
+fn panel(mut v: ui.View<Msg>, p: Palette, key: str, contents: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(card(p))
+    v.col(key, ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 12.0), style }) { mut v => contents(mut v) }
+}
+
+/// The name of a setting at the left, and its control at the right.
+@inline
+fn setting(mut v: ui.View<Msg>, p: Palette, label: str, help: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row("setting", ui.Box { w: .Fill, gap: 14.0, align: .Center }) { mut v =>
+        v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v => about(mut v, p, label, help) }
+        control(mut v)
+    }
+}
+
+/// One choice of a list, with the message that selects it.
+struct Choice { key: str, label: str, is_chosen: bool, msg: Msg }
+
+/// Choices in rows of `across`, so that all of them fit in the smallest window.
+fn choices(mut v: ui.View<Msg>, p: Palette, key: str, move all: Vec<Choice>, across: u64) {
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.num.min(at + across, all.len())
+            v.row_ix(at, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                for i in at..end { option(mut v, p, all[i].key, all[i].label, all[i].is_chosen, all[i].msg.clone()) }
+            }
+            at = end
+        }
+    }
 }
 
 /// An empty, loading or error state: what is true, and what the user can do.

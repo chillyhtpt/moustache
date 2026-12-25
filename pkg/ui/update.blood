@@ -6,13 +6,15 @@ pub const PAGE_SIZE: u64 = 50
 /// The wait after the last key before a search or a save.
 const TYPING_PAUSE_MS: u64 = 250
 const NOTE_MS: u64 = 8_000
+/// A page shows at most this many entries. The search finds the older ones.
+pub const MOST_SHOWN: u64 = 300
 /// The rows that a held transcript keeps above its end.
 const ROWS_BACK: u64 = 6
 
 /// The first requests of a new window.
 pub fn State.start(mut s: State) -> Vec<Request> {
     let out: Vec<Request> = [.LoadMicrophones, .LoadVoices, .LoadWords]
-    s.load_timeline(mut out)
+    s.load_lists(mut out)
     if s.is_setup() {
         out.push(.Download)
         if s.settings.setup is .Microphone { out.push(.TestMicrophone) }
@@ -23,12 +25,16 @@ pub fn State.start(mut s: State) -> Vec<Request> {
 pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
     let out: Vec<Request> = []
     match move msg {
-        .Go(page) => { s.save_notes(mut out); s.page = page; s.main_open = true },
-        .CloseMain => { s.save_notes(mut out); s.main_open = false },
+        .Go(page) => { s.go(page, mut out); s.main_open = true },
+        .CloseMain => { let here = s.page; s.go(here, mut out); s.main_open = false },
         .OpenMain => { s.main_open = true },
         .Theme(theme) => { s.theme = theme },
         .Motion(motion) => { s.motion = motion },
-        .Tick(clock) => { s.clock = clock },
+        .Tick(clock) => {
+            let is_new_day = clock.day_start() != s.clock.day_start()
+            s.clock = clock
+            if is_new_day { out.push(s.stats_request()) }
+        },
         .Screen(screen) => { s.screen = screen },
 
         .BarStart => out.push(.BarStart),
@@ -37,15 +43,14 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .BarRecover => out.push(.BarRecover),
         .BarCopy => out.push(.BarCopy),
         .BarSettings => {
-            s.page = .Settings
+            s.go(.Settings, mut out)
             s.main_open = true
-            s.settings_page.open = .Some(.Dictation)
-            s.settings_page.reel = Reel {}
+            s.settings_page.section = .Dictation
             out.push(.BarCancel)
         },
         .BarMeeting => {
             s.main_open = true
-            s.page = .Timeline
+            s.go(.Meetings, mut out)
             if s.recording is .Some(id) { s.open(id, mut out) }
         },
         .BarDrag { dx, dy } => {
@@ -58,27 +63,31 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .BarIs(bar) => { s.bar = move bar },
         .CallEnds(seconds) => { s.call_end = seconds },
 
-        .Search(text) => {
-            s.timeline.search = move text
-            s.timeline.turn += 1
-            // The older entries of the old search have no place in the new one.
-            s.timeline.has_more = false
-            out.push(.Wait { ms: TYPING_PAUSE_MS, then: .Search(s.timeline.turn) })
+        .Search { list, text } => {
+            let turn: u64 = 0
+            s.with_list(list) { mut t =>
+                t.search = text.clone()
+                t.turn += 1
+                turn = t.turn
+                // The older entries of the old search have no place in the new one.
+                t.has_more = false
+            }
+            out.push(.Wait { ms: TYPING_PAUSE_MS, then: .Search { list, turn } })
         },
-        .SearchPause(turn) => if turn == s.timeline.turn { s.load_timeline(mut out) },
-        .Shelf(shelf) => {
+        .SearchPause { list, turn } => s.with_list(list) { mut t => if turn == t.turn { out.push(t.reload()) } },
+        .Shelf { list, shelf } => {
             s.save_notes(mut out)
-            s.timeline.shelf = shelf
-            s.detail = .Nothing
-            s.load_timeline(mut out)
+            if list is .Meetings { s.detail = .Nothing } else { s.open_row = .None }
+            s.with_list(list) { mut t => t.shelf = shelf; t.entries = []; out.push(t.reload()) }
         },
-        .Scroll(by) => s.scroll(by, mut out),
+        .ShowOlder(list) => s.with_list(list) { mut t => if t.load_more() is .Some(request) { out.push(request) } },
+        .ToggleRow(id) => { s.open_row = if s.open_row == .Some(id) { .None } else { .Some(id) } },
         .Open(id) => { s.save_notes(mut out); s.open(id, mut out) },
         .CloseDetail => { s.save_notes(mut out); s.detail = .Nothing },
         .Reload => {
             match s.page {
-                .Timeline => s.load_timeline(mut out),
-                .Words => { s.words.loading = .Waiting; out.push(.LoadWords) },
+                .Home | .Meetings => s.load_lists(mut out),
+                .Dictionary | .Snippets | .Style => { s.words.loading = .Waiting; out.push(.LoadWords) },
                 .Settings => { out.push(.LoadMicrophones); out.push(.LoadVoices) },
             }
         },
@@ -90,12 +99,12 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .Untrash(id) => {
             s.forget(id, mut out)
             out.push(.Untrash(id))
-            s.say("Restored to the timeline.", .Some(.Trash(id)), mut out)
+            s.say("Restored.", .Some(.Trash(id)), mut out)
         },
         .DeleteForever(id) => { s.forget(id, mut out); out.push(.DeleteForever(id)) },
         .Copy(text) => { out.push(.Copy(move text)); s.say("Copied.", .None, mut out) },
         .PasteAgain(id) => out.push(.PasteAgain(id)),
-        .UseHeard => s.use_heard(mut out),
+        .UseHeard(id) => s.use_heard(id, mut out),
         .UndoNote => s.undo(mut out),
         .CloseNote => { s.note = .None },
         .NoteTimeout(turn) => if turn == s.note_turn { s.note = .None },
@@ -107,10 +116,10 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .Banner(banner) => if !s.banners.contains(banner) { s.banners.push(move banner) },
         .Said(text) => s.say(move text, .None, mut out),
 
-        .TimelineLoaded { turn, entries } => s.timeline.take_page(turn, move entries),
-        .TimelineChanged => s.load_timeline(mut out),
-        .TimelineFailed { turn, error } => if turn == s.timeline.turn { s.timeline.loading = .Failed(error) },
-        .EntryLoaded(entry) => if s.awaits(entry.id) && entry.content is .Dictation(_) { s.detail = .Dictation(move entry) },
+        .TimelineLoaded { list, turn, entries } => s.with_list(list) { mut t => t.take_page(turn, entries.clone()) },
+        .TimelineChanged => s.load_lists(mut out),
+        .TimelineFailed { list, turn, error } => s.with_list(list) { mut t => if turn == t.turn { t.loading = .Failed(error) } },
+        .StatsAre(stats) => { s.stats = stats },
         .EntryFailed { id, error } => if s.awaits(id) { s.detail = .Failed { id, error } },
         .SaveFailed(error) => s.say("Moustache could not save the change. ${advice(error)}", .None, mut out),
 
@@ -119,19 +128,25 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .MuteMeeting => if s.recording is .Some(_) { s.is_muted = true; out.push(.MuteMeeting) },
         .UnmuteMeeting => { s.is_muted = false; out.push(.UnmuteMeeting) },
         .ImportRecording => out.push(.ImportRecording),
+        .CancelImport => { s.import = .Idle; out.push(.CancelImport) },
+        .CloseImport => { s.import = .Idle },
+        .ImportIs(import) => { s.import = move import },
+        .ExportMeeting => if s.detail is .Meeting(m) {
+            out.push(.Export { name: "${file_name_of(meeting_title(m.record.summary))}.md", text: m.as_text() })
+        },
         .MeetingStarted(id) => {
             s.recording = .Some(id)
             s.is_muted = false
-            s.save_notes(mut out)
+            s.go(.Meetings, mut out)
             s.open(id, mut out)
-            s.load_timeline(mut out)
+            s.load_lists(mut out)
         },
         .MeetingStopped => {
             if s.recording is .Some(id) && s.awaits(id) { out.push(.LoadEntry(id)) }
             s.recording = .None
             s.is_muted = false
             s.call_end = .None
-            s.load_timeline(mut out)
+            s.load_lists(mut out)
         },
 
         .WordsLoaded { terms, snippets, rules } => {
@@ -139,19 +154,43 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
             s.words.snippets = move snippets
             s.words.rules = move rules
             s.words.loading = .Ready
-            s.words.reel = s.words.reel.travel(.Rows(0), s.words.rows().len())
         },
         .WordsFailed(error) => { s.words.loading = .Failed(error) },
 
         .Settings(settings) => { s.settings = settings.clone(); out.push(.SaveSettings(move settings)) },
         .OpenSection(section) => {
-            let is_open = s.settings_page.open == .Some(section)
-            s.settings_page.open = if is_open { .None } else { .Some(section) }
-            s.settings_page.more = false
-            s.settings_page.reel = Reel { first: Section.values().index_of(section) ?? 0 }
+            s.stop_test(mut out)
+            s.settings_page.section = section
+            s.settings_page.menu = .None
         },
-        .ShowMore => { s.settings_page.more = !s.settings_page.more },
+        .ToggleMenu(setting) => { s.settings_page.menu = if s.settings_page.menu == .Some(setting) { .None } else { .Some(setting) } },
+        .StartWithWindows => out.push(.StartWithWindows),
+        .StartsWithWindows(on) => { s.settings_page.starts_with_windows = on },
+        .RetryKey => { s.settings_page.key = .Working; out.push(.RetryKey) },
+        .KeyIs(key) => { s.settings_page.key = key },
+        .TestMicrophone => if s.settings_page.is_testing { s.stop_test(mut out) } else {
+            s.trial = Trial {}
+            s.settings_page.is_testing = true
+            out.push(.TestMicrophone)
+        },
+        .EditVoice(id) => for voice in s.settings_page.voices {
+            if voice.id == id { s.settings_page.renaming = .Some(VoiceDraft { id, name: voice.name.clone() }) }
+        },
+        .EditVoiceName(name) => if s.settings_page.renaming is .Some(draft) {
+            s.settings_page.renaming = .Some(VoiceDraft { id: draft.id, name: move name })
+        },
+        .SaveVoiceName => if std.mem.take(mut s.settings_page.renaming) is .Some(draft) {
+            let name = draft.name.trim()
+            if name.is_empty() { return out }
+            for voice in mut s.settings_page.voices { if voice.id == draft.id { voice.name = name.clone() } }
+            out.push(.RenameVoice { id: draft.id, name })
+        },
+        .CancelVoiceName => { s.settings_page.renaming = .None },
         .DeleteVoice(id) => { s.settings_page.voices.retain { v => v.id != id }; out.push(.DeleteVoice(id)) },
+        .DeleteModel(part) => out.push(.DeleteModel(part)),
+        .InstalledAre(installed) => { s.settings_page.installed = installed },
+        .ConnectClaude => { s.settings_page.connection = .Connecting; out.push(.ConnectClaude) },
+        .ConnectionIs(connection) => { s.settings_page.connection = connection },
         .EnrollVoice => out.push(.EnrollVoice),
         .Do(action) => out.push(.Help(action)),
         .Microphones(names) => { s.settings_page.microphones = move names },
@@ -173,6 +212,7 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .UpdateIs(update) => { s.settings_page.update = move update },
         .Download => { s.download = .Waiting; out.push(.Download) },
         .DownloadIs(download) => { s.download = download },
+        .RunSetup => { s.stop_test(mut out); s.trial = Trial {}; s.go_setup(.Microphone, mut out) },
         .SetupNext => s.go_setup(step_after(s.settings.setup), mut out),
         .SetupBack => s.go_setup(step_before(s.settings.setup), mut out),
         .EditTrial(text) => { s.trial.typed = move text },
@@ -203,7 +243,7 @@ pub fn State.apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Vec<R
 
 fn Request.Later.message(l: Request.Later) -> Msg {
     match l {
-        .Search(turn) => .SearchPause(turn),
+        .Search { list, turn } => .SearchPause { list, turn },
         .SaveNotes(turn) => .NotesPause(turn),
         .CloseNote(turn) => .NoteTimeout(turn),
     }
@@ -219,8 +259,8 @@ fn State.undo(mut s: State, mut out: Vec<Request>) {
     let .Some(note) = std.mem.take(mut s.note) else { return }
     let .Some(undo) = move note.undo else { return }
     match move undo {
-        .Untrash(id) => { out.push(.Untrash(id)); s.load_timeline(mut out) },
-        .Trash(id) => { out.push(.Trash(id)); s.load_timeline(mut out) },
+        .Untrash(id) => { out.push(.Untrash(id)); s.load_lists(mut out) },
+        .Trash(id) => { out.push(.Trash(id)); s.load_lists(mut out) },
         .Words { id, text } => s.set_words(id, move text, mut out),
         .AiNotes(id) => { out.push(.UndoAiNotes(id)); out.push(.LoadEntry(id)) },
         .Term(term) => { out.push(.SaveTerm(moustache.text.Term { id: 0, ..term })); out.push(.LoadWords) },
@@ -229,9 +269,35 @@ fn State.undo(mut s: State, mut out: Vec<Request>) {
     }
 }
 
-// The timeline.
+// The pages.
 
-fn State.load_timeline(mut s: State, mut out: Vec<Request>) { out.push(s.timeline.reload()) }
+fn State.go(mut s: State, page: Page, mut out: Vec<Request>) {
+    s.save_notes(mut out)
+    s.stop_test(mut out)
+    s.settings_page.menu = .None
+    s.page = page
+}
+
+/// The microphone stays open only while the user looks at its level.
+fn State.stop_test(mut s: State, mut out: Vec<Request>) {
+    if !s.settings_page.is_testing { return }
+    s.settings_page.is_testing = false
+    out.push(.StopMicrophoneTest)
+}
+
+// The lists.
+
+fn State.load_lists(mut s: State, mut out: Vec<Request>) {
+    out.push(s.home.reload())
+    out.push(s.meetings.reload())
+    out.push(s.stats_request())
+}
+
+fn State.stats_request(s: State) -> Request { .LoadStats { day_start: s.clock.day_start() } }
+
+fn State.with_list(mut s: State, list: moustache.store.Kind, change: |mut Timeline| -> () from { change }) {
+    match list { .Dictations => change(mut s.home), .Meetings => change(mut s.meetings) }
+}
 
 /// Asks for the first page again. The entries on the screen stay until the answer comes.
 fn Timeline.reload(mut t: Timeline) -> Request {
@@ -243,8 +309,9 @@ fn Timeline.reload(mut t: Timeline) -> Request {
 
 fn Timeline.request(t: Timeline, after: Option<moustache.store.Cursor>) -> Request {
     .LoadTimeline {
+        list: t.only
         turn: t.turn
-        query: moustache.store.TimelineQuery { text: t.search.clone(), shelf: t.shelf, limit: PAGE_SIZE, after }
+        query: moustache.store.TimelineQuery { text: t.search.clone(), shelf: t.shelf, only: .Some(t.only), limit: PAGE_SIZE, after }
     }
 }
 
@@ -258,24 +325,9 @@ fn Timeline.load_more(mut t: Timeline) -> Option<Request> {
 fn Timeline.take_page(mut t: Timeline, turn: u64, move entries: Vec<moustache.store.Entry>) {
     if turn != t.turn { return }
     let is_next = t.has_more
-    t.has_more = entries.len() == PAGE_SIZE
+    t.has_more = entries.len() == PAGE_SIZE && t.entries.len() + PAGE_SIZE < MOST_SHOWN
     t.loading = .Ready
     if is_next { for e in move entries { t.entries.push(move e) } } else { t.entries = move entries }
-    t.reel = t.reel.travel(.Rows(0), t.entries.len())
-}
-
-fn State.scroll(mut s: State, by: Travel, mut out: Vec<Request>) {
-    match s.page {
-        .Words => { s.words.reel = s.words.reel.travel(by, s.words.rows().len()) },
-        .Settings => { s.settings_page.reel = s.settings_page.reel.travel(by, s.setting_rows().len()) },
-        .Timeline => {
-            let count = s.timeline.entries.len()
-            s.timeline.reel = s.timeline.reel.travel(by, count)
-            if s.timeline.reel.first + SHOWN_ROWS >= count {
-                if s.timeline.load_more() is .Some(request) { out.push(request) }
-            }
-        },
-    }
 }
 
 fn State.open(mut s: State, id: moustache.store.EntryId, mut out: Vec<Request>) {
@@ -290,7 +342,6 @@ pub fn Detail.id(d: Detail) -> Option<moustache.store.EntryId> {
     match d {
         .Nothing => .None,
         .Opening(id) => .Some(id),
-        .Dictation(entry) => .Some(entry.id),
         .Meeting(m) => .Some(m.id),
         .Failed { id, .. } => .Some(id),
     }
@@ -299,15 +350,15 @@ pub fn Detail.id(d: Detail) -> Option<moustache.store.EntryId> {
 /// Takes the entry off the screen.
 fn State.forget(mut s: State, id: moustache.store.EntryId, mut out: Vec<Request>) {
     if s.awaits(id) { s.save_notes(mut out); s.detail = .Nothing }
-    s.timeline.entries.retain { e => e.id != id }
-    s.timeline.reel = s.timeline.reel.travel(.Rows(0), s.timeline.entries.len())
+    if s.open_row == .Some(id) { s.open_row = .None }
+    s.home.entries.retain { e => e.id != id }
+    s.meetings.entries.retain { e => e.id != id }
 }
 
-fn State.use_heard(mut s: State, mut out: Vec<Request>) {
-    let .Dictation(entry) = s.detail else { return }
-    let .Dictation(d) = entry.content else { return }
+fn State.use_heard(mut s: State, id: moustache.store.EntryId, mut out: Vec<Request>) {
+    let .Some(at) = s.home.entries.find_index({ e => e.id == id }) else { return }
+    let .Dictation(d) = s.home.entries[at].content else { return }
     if d.heard == d.written { return }
-    let id = entry.id
     let before = d.written.clone()
     let heard = d.heard.clone()
     s.set_words(id, move heard, mut out)
@@ -315,11 +366,16 @@ fn State.use_heard(mut s: State, mut out: Vec<Request>) {
 }
 
 fn State.set_words(mut s: State, id: moustache.store.EntryId, move text: str, mut out: Vec<Request>) {
-    for entry in mut s.timeline.entries { if entry.id == id { entry = with_words(entry, text) } }
-    if s.detail is .Dictation(entry) && entry.id == id {
-        s.detail = .Dictation(with_words(entry, text))
-    }
+    for entry in mut s.home.entries { if entry.id == id { entry = with_words(entry, text) } }
     out.push(.SetWords { id, text })
+}
+
+/// A title as a file name that Windows accepts.
+pub fn file_name_of(title: str) -> str {
+    let out = title.clone()
+    for mark in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] { out = out.replace(mark, "-") }
+    let name = snippet(out, 80).trim()
+    if name.is_empty() { "Meeting" } else { name }
 }
 
 fn with_words(e: moustache.store.Entry, text: str) -> moustache.store.Entry {
@@ -337,8 +393,8 @@ fn State.accept_banner(mut s: State, mut out: Vec<Request>) {
     match banner {
         .Crash { .. } => {
             out.push(.DismissCrash)
-            s.page = .Settings
-            s.settings_page.open = .Some(.Help)
+            s.go(.Settings, mut out)
+            s.settings_page.section = .Help
             s.settings_page.report = .Preparing { dumps: false }
             out.push(.PrepareReport { dumps: false })
         },

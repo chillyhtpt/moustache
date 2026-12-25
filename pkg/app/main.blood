@@ -2,7 +2,7 @@
 namespace moustache.app
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let start: StartMode = if std.sys.Env.arg(1) == .Some(moustache.platform.BACKGROUND_ARGUMENT) { .InBackground } else { .WithWindow }
+    let start: StartMode = if std.sys.Env.arg(0) == .Some(moustache.platform.BACKGROUND_ARGUMENT) { .InBackground } else { .WithWindow }
     let processors = std.num.clamp(std.text.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "4") ?? 4, 1, 8)
     provide { std.Unsafe } { provide {
         moustache.platform.Native, std.sys.Clock.Live, moustache.platform.DataFolders.Live, moustache.platform.SingleInstance.Windows

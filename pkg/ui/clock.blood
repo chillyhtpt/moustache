@@ -24,6 +24,11 @@ pub fn Clock.day(c: Clock, at: std.time.Timestamp) -> str {
 
 pub fn Clock.days_ago(c: Clock, at: std.time.Timestamp) -> i64 { c.day_number(c.now) - c.day_number(at) }
 
+/// Midnight at the place of the user.
+pub fn Clock.day_start(c: Clock) -> std.time.Timestamp {
+    std.time.Timestamp { ns: (c.day_number(c.now) * 86_400 - c.zone_s) * 1_000_000_000 }
+}
+
 priv fn Clock.day_number(c: Clock, at: std.time.Timestamp) -> i64 {
     std.time.days_from_civil(std.time.at_offset(at, c.zone_s).date)
 }

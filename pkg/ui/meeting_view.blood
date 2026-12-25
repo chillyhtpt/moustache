@@ -2,7 +2,10 @@
 namespace moustache.ui
 
 fn draw_meeting(s: State, mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
-    plain_field(mut v, p, "title", "Title of the meeting", m.title.clone() ?? m.record.summary.title.clone(), |move text| .EditTitle(move text))
+    v.row("top", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        plain_field(mut v, p, "title", "Title of the meeting", m.title.clone() ?? m.record.summary.title.clone(), |move text| .EditTitle(move text))
+        button(mut v, p, "close", "Close", .Bare, .CloseDetail)
+    }
     let summary = m.record.summary.clone()
     let long = if summary.duration_ms is .Some(ms) { ", ${length(ms)}" } else { "" }
     line(mut v, "when", "${s.clock.day(m.record.at)}, ${s.clock.time(m.record.at)}$long", p.muted, inter(12.0))
@@ -10,14 +13,16 @@ fn draw_meeting(s: State, mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
         option(mut v, p, "notes", "Notes", m.part is .Notes, .Part(.Notes))
         option(mut v, p, "transcript", "Transcript", m.part is .Transcript, .Part(.Transcript))
         v.space()
-        if s.timeline.shelf is .Trash {
+        if s.meetings.shelf is .Trash {
             button(mut v, p, "restore", "Restore", .Quiet, .Untrash(m.id))
             button(mut v, p, "delete", "Delete forever", .Bare, .DeleteForever(m.id))
         } else {
             button(mut v, p, "copy", "Copy", .Quiet, .Copy(m.as_text()))
-            if !m.is_live() { button(mut v, p, "trash", "Move to trash", .Bare, .Trash(m.id)) }
+            if !m.is_live() {
+                button(mut v, p, "export", "Export", .Quiet, .ExportMeeting)
+                button(mut v, p, "trash", "Delete", .Bare, .Trash(m.id))
+            }
         }
-        button(mut v, p, "close", "Close", .Bare, .CloseDetail)
     }
     match m.part { .Notes => draw_notes(mut v, p, m), .Transcript => draw_transcript(mut v, p, m) }
 }
@@ -93,7 +98,7 @@ fn draw_transcript(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
         }
         return
     }
-    if m.naming is .Some(n) { draw_naming(mut v, p, n) }
+    if m.naming is .Some(n) { draw_naming(mut v, p, m, n) }
     let follows = m.follow is .Newest
     let first = if follows { count.saturating_sub(SHOWN_ROWS) } else { m.transcript_reel.first }
     v.col("transcript", ui.Box { w: .Fill, h: .Fill, gap: 8.0, justify: if follows { .End } else { .Start }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
@@ -125,7 +130,7 @@ fn draw_speaker(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting, segment: mousta
     for speaker in m.record.speakers {
         if segment.speaker != .Some(speaker.id) { continue }
         let sure = if speaker.certainty is .Low { "${speaker.label} (not sure)" } else { speaker.label.clone() }
-        button(mut v, p, "speaker", sure, .Bare, .NameSpeaker(speaker.id))
+        button(mut v, p, "speaker", sure, .Bare, .NameSpeaker { speaker: speaker.id, segment: segment.id })
         v.describe(0, "Change the name")
         return
     }
@@ -143,17 +148,29 @@ fn draw_correction(mut v: ui.View<Msg>, p: Palette, c: moustache.store.Correctio
     }
 }
 
-fn draw_naming(mut v: ui.View<Msg>, p: Palette, n: Naming) {
+/// A new name for a speaker, or another speaker for one line.
+fn draw_naming(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting, n: Naming) {
     let style = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), ..card(p) })
     let keeps = n.remember is .Voice
     v.col("naming", ui.Box { w: .Fill, gap: 8.0, style }) { mut v =>
         entry(mut v, p, "speaker name", "Who is this speaker?", n.name, |move text| .EditSpeaker(move text))
         v.on_key(.Enter, ui.Mods {}, .SaveSpeaker)
-        switch(mut v, p, "remember", "Remember this voice", "Moustache then knows this person in later meetings.", keeps,
-            .RememberVoice(if keeps { .NameOnly } else { .Voice }))
+        let others = [
+            Choice { key: "speaker ${x.id.raw}", label: x.label.clone(), is_chosen: x.label == n.name, msg: .EditSpeaker(x.label.clone()) }
+            for x in m.record.speakers
+        ]
+        if others.len() > 1 { choices(mut v, p, "others", others, 4) }
+        v.row("lines", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            option(mut v, p, "all", "All lines of this speaker", n.scope is .AllLines, .NameLines(.AllLines))
+            option(mut v, p, "one", "Only this line", n.scope is .OneLine, .NameLines(.OneLine))
+        }
+        if n.scope is .AllLines {
+            switch(mut v, p, "remember", "Remember this voice", "Moustache then knows this person in later meetings.", keeps,
+                .RememberVoice(if keeps { .NameOnly } else { .Voice }))
+        }
         v.row("actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            button(mut v, p, "cancel", "Cancel", .Bare, .CancelSpeaker)
             button(mut v, p, "save", "Save the name", .Primary, .SaveSpeaker)
+            button(mut v, p, "cancel", "Cancel", .Bare, .CancelSpeaker)
         }
     }
 }

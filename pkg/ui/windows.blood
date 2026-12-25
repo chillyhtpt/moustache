@@ -40,9 +40,9 @@ fn update_desk(mut d: Desk, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 pub fn State.main_spec(s: State) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(1_040.0, 720.0), min: .Some(ui.app.Size.new(LEAST_WINDOW.w, LEAST_WINDOW.h)), close: .Hide, visible: s.main_open
+            initial_size: ui.app.Size.new(1_120.0, 760.0), min: .Some(ui.app.Size.new(LEAST_WINDOW.w, LEAST_WINDOW.h)), close: .Hide, visible: s.main_open
         }
-        theme: s.theme, motion: s.motion, capacity: 1_024
+        theme: s.theme, motion: s.motion, capacity: 4_096
     }
 }
 

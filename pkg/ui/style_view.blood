@@ -1,0 +1,132 @@
+/// The style page: how the AI writes in each kind of application, and the own rules of the user.
+namespace moustache.ui
+
+fn draw_style(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let w = s.words.clone()
+    let polish = s.settings.polish
+    page(mut v, p, "style", "Style", "How Moustache writes in each kind of application.") { mut v =>
+        panel(mut v, p, "polish") { mut v =>
+            switch(mut v, p, "switch", "Polish the text with AI", if polish.enabled {
+                "Corrects punctuation and small errors on this computer. Moustache always keeps the words as heard."
+            } else { "The AI is off, so the styles below have no effect. Moustache types the words as heard." }, polish.enabled,
+                .Settings(moustache.store.Settings { polish: moustache.store.PolishSettings { enabled: !polish.enabled, ..polish }, ..s.settings.clone() }))
+        }
+        for activity in ACTIVITIES { draw_activity(s, mut v, p, activity) }
+        line(mut v, "rules title", "Your own rules", p.text, inter(16.0, ui.FACE_SEMIBOLD))
+        if draw_words_state(s, mut v, p) { return }
+        panel(mut v, p, "add rule") { mut v =>
+            entry(mut v, p, "pattern", "Web site or program, for example mail.example.com or notepad.exe", w.pattern, |move text| .EditPattern(move text))
+            v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                button(mut v, p, "site", "Add the web site", .Quiet, .AddRule(.Domain))
+                button(mut v, p, "program", "Add the program", .Quiet, .AddRule(.Executable))
+            }
+        }
+        for at in 0..w.rules.len() {
+            let style = v.style(card(p))
+            v.col_at("rule", at, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0), style }) { mut v => draw_rule(mut v, p, w.rules[at], w.unsaved_rule == .Some(w.rules[at].id.clone())) }
+        }
+    }
+}
+
+pub fn style_label(style: moustache.text.Style) -> str {
+    match style { .Natural => "Natural", .Formal => "Formal", .Casual => "Casual", .Concise => "Concise" }
+}
+
+pub fn activity_label(a: moustache.text.Activity) -> str {
+    match a { .WorkChat => "Work chat", .Email => "Email", .Notes => "Notes and documents", .Code => "Code and terminal", .Other => "Everything else" }
+}
+
+fn activity_apps(a: moustache.text.Activity) -> str {
+    match a {
+        .WorkChat => "Slack, Teams, Discord", .Email => "Outlook, Gmail", .Notes => "Word, Notion, OneNote"
+        .Code => "VS Code, Terminal, Cursor", .Other => "All other applications"
+    }
+}
+
+/// The same words before and after the AI step.
+struct Sample { heard: str, natural: str, formal: str, casual: str, concise: str }
+
+fn sample_of(a: moustache.text.Activity) -> Option<Sample> {
+    match a {
+        .WorkChat => .Some(Sample {
+            heard: "um hey so can you uh check the build before lunch", natural: "Hey, can you check the build before lunch?"
+            formal: "Hello, could you please check the build before lunch?", casual: "hey, can you check the build before lunch?"
+            concise: "Can you check the build before lunch?"
+        })
+        .Email => .Some(Sample {
+            heard: "hi anna thanks for the update i think we can uh move the meeting to thursday"
+            natural: "Hi Anna, thanks for the update. I think we can move the meeting to Thursday."
+            formal: "Hi Anna, thank you for the update. I believe we can move the meeting to Thursday."
+            casual: "Hi Anna, thanks for the update! I think we can move the meeting to Thursday."
+            concise: "Hi Anna, thanks. Let's move the meeting to Thursday."
+        })
+        .Notes => .Some(Sample {
+            heard: "so the main risk is uh the supplier delay which could you know push the launch"
+            natural: "The main risk is the supplier delay, which could push the launch."
+            formal: "The main risk is the supplier delay, which could postpone the launch."
+            casual: "Main risk: the supplier delay could push the launch.", concise: "Main risk: supplier delay may push the launch."
+        })
+        .Code => .Some(Sample {
+            heard: "rename the function get user to fetch user and uh update the tests"
+            natural: "Rename the function getUser to fetchUser and update the tests."
+            formal: "Rename the function getUser to fetchUser, then update the tests."
+            casual: "rename getUser to fetchUser and update the tests", concise: "Rename getUser to fetchUser; update tests."
+        })
+        .Other => .None
+    }
+}
+
+fn with_style(all: moustache.text.Styles, a: moustache.text.Activity, style: moustache.text.Style) -> moustache.text.Styles {
+    match a {
+        .WorkChat => moustache.text.Styles { work_chat: style, ..all }
+        .Email => moustache.text.Styles { email: style, ..all }
+        .Notes => moustache.text.Styles { notes: style, ..all }
+        .Code => moustache.text.Styles { code: style, ..all }
+        .Other => moustache.text.Styles { other: style, ..all }
+    }
+}
+
+fn draw_activity(s: State, mut v: ui.View<Msg>, p: Palette, activity: moustache.text.Activity) {
+    let polish = s.settings.polish
+    let chosen = polish.styles.style_for(activity)
+    let name = activity_label(activity)
+    panel(mut v, p, "$activity") { mut v =>
+        setting(mut v, p, name, activity_apps(activity)) { mut v =>
+            for style in STYLES {
+                let next = moustache.store.PolishSettings { styles: with_style(polish.styles, activity, style), ..polish }
+                option(mut v, p, style_label(style), style_label(style), chosen == style, .Settings(moustache.store.Settings { polish: next, ..s.settings.clone() }))
+                v.describe(if chosen == style { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, name)
+            }
+        }
+        if sample_of(activity) is .Some(sample) {
+            let after = match chosen { .Natural => sample.natural, .Formal => sample.formal, .Casual => sample.casual, .Concise => sample.concise }
+            para(mut v, "heard", "You say: ${sample.heard}", p.muted, inter(12.0))
+            para(mut v, "typed", after, p.text, inter(13.0))
+        }
+    }
+}
+
+fn draw_rule(mut v: ui.View<Msg>, p: Palette, rule: moustache.text.AppRule, is_unsaved: bool) {
+    let kind = match rule.kind { .Domain => "Web site", .Executable => "Program", .AppName => "Application" }
+    v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v => about(mut v, p, rule.pattern, kind) }
+        small(mut v, p, "delete", "Delete", rule.pattern, .DeleteRule(rule.id.clone()))
+    }
+    let as_heard = rule.cleanup is .AsHeard
+    v.row("styles", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for style in STYLES {
+            option(mut v, p, style_label(style), style_label(style), !as_heard && rule.style == style, .ChangeRule(moustache.text.AppRule { style, cleanup: .Polish, ..rule.clone() }))
+        }
+        option(mut v, p, "as heard", "As heard", as_heard, .ChangeRule(moustache.text.AppRule { cleanup: .AsHeard, ..rule.clone() }))
+    }
+    if !as_heard {
+        let id = rule.id.clone()
+        entry(mut v, p, "instructions", "Extra instructions for the AI (optional)", rule.instructions, |move text| .EditInstructions { id: id.clone(), text: move text })
+        v.on_key(.Enter, ui.Mods {}, .SaveInstructions)
+        if is_unsaved { button(mut v, p, "save", "Save the instructions", .Primary, .SaveInstructions) }
+    }
+    let presses = rule.after_paste is .PressEnter
+    let after_paste: moustache.text.AfterPaste = if presses { .Nothing } else { .PressEnter }
+    switch(mut v, p, "press", "Press Enter after the paste", "", presses, .ChangeRule(moustache.text.AppRule { after_paste, ..rule.clone() }))
+    switch(mut v, p, "enabled", "Use this rule", "", rule.enabled, .ChangeRule(moustache.text.AppRule { enabled: !rule.enabled, ..rule.clone() }))
+}

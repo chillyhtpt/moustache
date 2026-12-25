@@ -1,0 +1,19 @@
+/// `moustache.pictures`: draws one page of the main window with example data, for a look at the design without Windows
+/// services. `--headless-render FILE.png` of `ui` saves the picture. No part of the installer. No C files; Blood asks for
+/// an `ffi` part in a package that connects the C interface of `ui`.
+Package {
+    name: "moustache.pictures"
+    version: "3.0.0"
+    entry: "moustache.pictures.main"
+    caps: [.Clock, .Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "moustache" }
+        Dep { name: "moustache.text" }
+        Dep { name: "moustache.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "moustache.ui", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["memcpy"] }
+    batches: [Batch { name: "pictures", include: ["pkg/pictures/*.blood"] }]
+}

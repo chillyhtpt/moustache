@@ -34,12 +34,12 @@ priv fn search_words(text: str) -> Vec<str> {
 }
 
 /// The entries with `word`, with the time of each entry in milliseconds.
-priv fn entries_with(mut c: Connection, word: str, shelf: Shelf) -> Map<i64, i64> needs { std.sys.Fs } fails { Error } {
-    let trashed = match shelf { .Timeline => "IS NULL", .Trash => "IS NOT NULL" }
+priv fn entries_with(mut c: Connection, word: str, q: TimelineQuery) -> Map<i64, i64> needs { std.sys.Fs } fails { Error } {
+    let trashed = match q.shelf { .Timeline => "IS NULL", .Trash => "IS NOT NULL" }
     let out: Map<i64, i64> = Map.new()
     for place in search_places() {
         let hits = place_hits(place, word)
-        let rows = query(mut c, "SELECT DISTINCT t.id, t.at_ms ${hits.from} AND t.trashed_ms $trashed", [text(hits.value)])?
+        let rows = query(mut c, "SELECT DISTINCT t.id, t.at_ms ${hits.from} AND t.trashed_ms $trashed ${kind_filter(q.only, "t.kind")}", [text(hits.value)])?
         for found in read_found(rows)? { out.insert(found.id, found.at_ms) }
     }
     out

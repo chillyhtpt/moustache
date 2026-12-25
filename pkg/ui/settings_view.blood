@@ -1,14 +1,14 @@
-/// The settings: one page, one open part, and rare options behind "More options".
+/// The settings: the parts in a menu at the left, and one card for each setting. A change counts at once.
 namespace moustache.ui
 
 pub fn Section.label(s: Section) -> str {
     match s {
-        .Dictation => "Key and microphone"
-        .Writing => "Writing and pasting"
-        .Bar => "Floating bar"
+        .General => "General"
+        .Dictation => "Dictation"
         .Meetings => "Meetings"
         .Voices => "Voices"
-        .Models => "Models on this computer"
+        .Models => "Models"
+        .Integrations => "Integrations"
         .Help => "Help and updates"
     }
 }
@@ -20,57 +20,65 @@ pub const LANGUAGES: [(str, str); 8] = [
 ]
 
 fn draw_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let rows = s.setting_rows()
-    let first = s.settings_page.reel.first
-    v.col("settings", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        for i in first..std.num.min(first + SHOWN_ROWS, rows.len()) {
-            match rows[i] {
-                .Head(section) => draw_head(s, mut v, p, section)
-                .More => {
-                    let is_open = s.settings_page.more
-                    button(mut v, p, "more", if is_open { "Fewer options" } else { "More options" }, .Bare, .ShowMore)
-                    v.describe(if is_open { ui.EXPANDED } else { 0 }, "")
-                }
-                .One(setting) => {
-                    let style = v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0), ..card(p) })
-                    v.col("$setting", ui.Box { w: .Fill, gap: 6.0, style }) { mut v => draw_setting(s, mut v, p, setting) }
-                }
+    v.row("settings", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
+        v.col("sections", ui.Box { w: .Fixed(152.0), h: .Fill, gap: 2.0 }) { mut v =>
+            para(mut v, "name", "Settings", p.text, inter(24.0, ui.FACE_SEMIBOLD))
+            v.spacer("under name", .Fill, .Fixed(8.0))
+            for section in Section.values() { draw_section(mut v, p, section, s.settings_page.section == section) }
+        }
+        // Each part has its own scroll place.
+        page(mut v, p, "part ${s.settings_page.section}", s.settings_page.section.label(), "") { mut v =>
+            for group in s.settings_page.section.groups() {
+                if group.title != s.settings_page.section.label() { heading(mut v, p, "title ${group.title}", group.title) }
+                for one in group.settings { panel(mut v, p, "$one") { mut v => draw_setting(s, mut v, p, one) } }
             }
         }
     }
-    v.on_input(|move e| if wheel(e) is .Some(by) { .Send(.Scroll(by)) } else { .Pass })
 }
 
-fn draw_head(s: State, mut v: ui.View<Msg>, p: Palette, section: Section) {
-    let is_open = s.settings_page.open == .Some(section)
-    let style = v.style(ui.Style {
-        pad: ui.Insets.xy(12.0, 8.0), radius: RADIUS, bg: paint(p.ground), hover_bg: paint(p.hover), pressed_bg: paint(p.hover)
-        color: paint(if is_open { p.accent } else { p.text }), hover_color: paint(p.accent), pressed_color: paint(p.accent)
-        font: inter(15.0, ui.FACE_SEMIBOLD)
-    })
-    v.button_box("head $section", section.label(), .Fill, .Fixed(36.0), style, .OpenSection(section))
-    v.describe(if is_open { ui.EXPANDED } else { 0 }, "")
+fn draw_section(mut v: ui.View<Msg>, p: Palette, section: Section, is_here: bool) {
+    // The menu also has "Meetings". The name for a screen reader tells which one this is.
+    let ink = if is_here { p.accent } else { p.text }
+    let style = v.style(named_only(ui.Style { radius: RADIUS, bg: paint(if is_here { p.hover } else { p.ground }), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken) }))
+    v.stack("section $section", ui.Box { w: .Fill, h: .Fixed(32.0) }) { mut v =>
+        v.button_box("action", "${section.label()} settings", .Fill, .Fill, style, .OpenSection(section))
+        v.describe(if is_here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("looks", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            line(mut v, "label", section.label(), ink, inter(13.0, if is_here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
+        }
+    }
 }
 
 fn toggle_row(mut v: ui.View<Msg>, p: Palette, label: str, help: str, on: bool, move next: moustache.store.Settings) {
     switch(mut v, p, "switch", label, help, on, .Settings(move next))
 }
 
+/// The setting with its value on a button. The button opens the choices below it.
+fn menu_row(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting, label: str, help: str, value: str, move all: Vec<Choice>, across: u64) {
+    let is_open = s.settings_page.menu == .Some(one)
+    setting(mut v, p, label, help) { mut v =>
+        button(mut v, p, "value", snippet(value, 40), .Quiet, .ToggleMenu(one))
+        v.describe(if is_open { ui.EXPANDED } else { 0 }, label)
+        icon(mut v, "arrow", if is_open { "chevron.up" } else { "chevron.down" }, p.muted, 10.0)
+    }
+    if is_open { choices(mut v, p, "choices", move all, across) }
+}
+
 /// A number with its limits.
-struct Range { value: u64, step: i64, least: u64, most: u64, unit: str }
+struct Range { value: u64, step: i64, least: u64, most: u64, unit: str, less: str = "Shorter", more: str = "Longer" }
 
 /// A number that two buttons change by one step.
 fn steps_row(mut v: ui.View<Msg>, p: Palette, label: str, help: str, r: Range, with: |u64| -> moustache.store.Settings) {
     let value = "${r.value} ${r.unit}"
-    v.row("row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-        v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v => about(mut v, p, label, help) }
+    setting(mut v, p, label, help) { mut v =>
         if stepped(r.value, -r.step, r.least, r.most) is .Some(next) {
-            button(mut v, p, "less", "Shorter", .Quiet, .Settings(with(next)))
+            button(mut v, p, "less", r.less, .Quiet, .Settings(with(next)))
             v.describe(0, "$label, $value")
         }
         line(mut v, "value", value, p.text, inter(13.0, ui.FACE_TABULAR_MONO))
         if stepped(r.value, r.step, r.least, r.most) is .Some(next) {
-            button(mut v, p, "more", "Longer", .Quiet, .Settings(with(next)))
+            button(mut v, p, "more", r.more, .Quiet, .Settings(with(next)))
             v.describe(0, "$label, $value")
         }
     }
@@ -82,98 +90,146 @@ pub fn stepped(value: u64, step: i64, least: u64, most: u64) -> Option<u64> {
     if next == value { .None } else { .Some(next) }
 }
 
-fn draw_setting(s: State, mut v: ui.View<Msg>, p: Palette, setting: Setting) {
-    match setting {
-        .Key | .Microphone | .Language | .Fillers | .Hold | .DoublePress | .ShortPress => draw_dictation_setting(s, mut v, p, setting)
-        .Polish | .PasteInto | .BarStays | .BarEdge => draw_writing_setting(s, mut v, p, setting)
-        .OfferOnCall | .MeetingLanguage | .StopWithCall | .Echo | .CheckAgain | .CorrectTerms | .StopAfterSilence =>
-            draw_meeting_setting(s, mut v, p, setting)
-        .Voices | .Models | .Engine | .Updates | .Diagnostics | .Report | .DataFolder => draw_help_setting(s, mut v, p, setting)
-    }
-}
-
 fn State.with_keys(s: State, keys: moustache.store.KeySettings) -> moustache.store.Settings { moustache.store.Settings { keys, ..s.settings.clone() } }
 fn State.with_speech(s: State, move speech: moustache.store.SpeechSettings) -> moustache.store.Settings { moustache.store.Settings { speech, ..s.settings.clone() } }
 fn State.with_paste(s: State, paste: moustache.store.PasteSettings) -> moustache.store.Settings { moustache.store.Settings { paste, ..s.settings.clone() } }
 fn State.with_bar(s: State, bar: moustache.store.BarSettings) -> moustache.store.Settings { moustache.store.Settings { bar, ..s.settings.clone() } }
 fn State.with_meetings(s: State, move meetings: moustache.store.MeetingSettings) -> moustache.store.Settings { moustache.store.Settings { meetings, ..s.settings.clone() } }
 
-fn draw_dictation_setting(s: State, mut v: ui.View<Msg>, p: Palette, setting: Setting) {
-    let keys = s.settings.keys
-    let speech = s.settings.speech.clone()
-    match setting {
-        .Key => {
-            about(mut v, p, "Dictation key", "Hold it to talk. Press it two times to talk without the key. Esc cancels.")
-            draw_keys(s, mut v, p)
-        }
-        .Microphone => { about(mut v, p, "Microphone", ""); draw_microphones(s, mut v, p) }
-        .Language => {
-            about(mut v, p, "Language", "Moustache finds the language of each dictation when you select \"Automatic\".")
-            draw_languages(mut v, p, speech.language) { language => s.with_speech(moustache.store.SpeechSettings { language: language.clone(), ..speech.clone() }) }
-        }
-        .Fillers => toggle_row(mut v, p, "Remove filler words", "Removes words such as \"um\" and \"uh\", also when the AI is off.", speech.remove_fillers,
-            s.with_speech(moustache.store.SpeechSettings { remove_fillers: !speech.remove_fillers, ..speech.clone() }))
-        .Hold => steps_row(mut v, p, "Time before a hold counts", "A shorter press is not a dictation.", Range { value: keys.hold_ms, step: 10, least: 120, most: 800, unit: "ms" }) { next =>
-            s.with_keys(moustache.store.KeySettings { hold_ms: next, ..keys })
-        }
-        .DoublePress => steps_row(mut v, p, "Time between two presses", "", Range { value: keys.double_press_ms, step: 10, least: 150, most: 800, unit: "ms" }) { next =>
-            s.with_keys(moustache.store.KeySettings { double_press_ms: next, ..keys })
-        }
-        _ => {
-            let passes = keys.short_press is .PassToWindows
-            toggle_row(mut v, p, "A short press works as usual", "One short press of Caps Lock still changes to capitals.", passes,
-                s.with_keys(moustache.store.KeySettings { short_press: if passes { .Ignore } else { .PassToWindows }, ..keys }))
-        }
+fn draw_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
+    match one {
+        .StartWithWindows | .BarStays | .BarEdge | .BarPlace | .SetupAgain => draw_general(s, mut v, p, one)
+        .Key | .ShortPress | .Hold | .DoublePress => draw_key_setting(s, mut v, p, one)
+        .Microphone | .Language | .Engine | .Fillers => draw_speech_setting(s, mut v, p, one)
+        .PasteInto | .RestoreClipboard | .RestoreDelay => draw_paste_setting(s, mut v, p, one)
+        .OfferOnCall | .StopWithCall | .StopAfterSilence | .MeetingLanguage | .Echo | .CheckAgain | .CorrectTerms => draw_meeting_setting(s, mut v, p, one)
+        .MyVoice | .Voices => draw_voices(s, mut v, p, one)
+        .Models => draw_models(s, mut v, p)
+        .ClaudeCode | .CommandLine => draw_integration(s, mut v, p, one)
+        .Updates | .LookByItself | .Report | .Diagnostics | .DataFolder | .Uninstall => draw_help(s, mut v, p, one)
     }
 }
 
-fn draw_languages(mut v: ui.View<Msg>, p: Palette, chosen: Option<str>, with: |Option<str>| -> moustache.store.Settings) {
-    v.row("languages", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-        option(mut v, p, "automatic", "Automatic", chosen is .None, .Settings(with(.None)))
-        for i in 0..4 { draw_language(mut v, p, chosen, i, .Settings(with(.Some(LANGUAGES[i].0.clone())))) }
-    }
-    v.row("more languages", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-        for i in 4..LANGUAGES.len() { draw_language(mut v, p, chosen, i, .Settings(with(.Some(LANGUAGES[i].0.clone())))) }
-    }
-}
-
-fn draw_language(mut v: ui.View<Msg>, p: Palette, chosen: Option<str>, at: u64, move msg: Msg) {
-    option(mut v, p, LANGUAGES[at].0, LANGUAGES[at].1, chosen == .Some(LANGUAGES[at].0.clone()), move msg)
-}
-
-fn draw_writing_setting(s: State, mut v: ui.View<Msg>, p: Palette, setting: Setting) {
-    let paste = s.settings.paste
+fn draw_general(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     let bar = s.settings.bar
-    match setting {
-        .Polish => toggle_row(mut v, p, "Polish the text with AI", "Corrects punctuation and small errors. The words as heard always stay in the timeline.", s.settings.polish.enabled,
-            moustache.store.Settings { polish: moustache.store.PolishSettings { enabled: !s.settings.polish.enabled, ..s.settings.polish }, ..s.settings.clone() })
-        .PasteInto => {
-            let is_first = paste.into is .FirstWindow
-            toggle_row(mut v, p, "Paste where you started", "The words go to the window that you used when you pressed the key.", is_first,
-                s.with_paste(moustache.store.PasteSettings { into: if is_first { .CurrentWindow } else { .FirstWindow }, ..paste }))
-        }
-        .BarStays => toggle_row(mut v, p, "Always show the bar", "Select the bar to start a dictation. Drag it to another edge.", bar.stays,
+    match one {
+        .StartWithWindows => switch(mut v, p, "switch", "Start with Windows", "Moustache starts without a window and waits for your key.", s.settings_page.starts_with_windows, .StartWithWindows)
+        .SetupAgain => setting(mut v, p, "Setup", "Test the microphone, the key and the first dictation again.") { mut v => button(mut v, p, "again", "Start setup", .Quiet, .RunSetup) }
+        .BarStays => toggle_row(mut v, p, "Always show the bar", "Select the bar to start a dictation. You can also drag it to another place.", bar.stays,
             s.with_bar(moustache.store.BarSettings { stays: !bar.stays, ..bar }))
+        .BarEdge => setting(mut v, p, "Edge of the screen", "") { mut v =>
+            for edge in moustache.store.BarEdge.values() {
+                let label = match edge { .Bottom => "Bottom", .Left => "Left", .Right => "Right" }
+                option(mut v, p, label, label, edge == bar.edge, .Settings(s.with_bar(moustache.store.BarSettings { edge, ..bar })))
+            }
+        }
         _ => {
-            about(mut v, p, "Edge of the screen", "")
-            v.row("edges", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                for edge in moustache.store.BarEdge.values() {
-                    let label = match edge { .Bottom => "Bottom", .Left => "Left", .Right => "Right" }
-                    option(mut v, p, label, label, edge == bar.edge, .Settings(s.with_bar(moustache.store.BarSettings { edge, ..bar })))
-                }
+            let (less, more) = if bar.edge is .Bottom { ("Left", "Right") } else { ("Up", "Down") }
+            steps_row(mut v, p, "Place along the edge", "The middle is 50 percent.", Range { value: bar.anchor_permille / 10, step: 5, least: 0, most: 100, unit: "%", less, more }) { next =>
+                s.with_bar(moustache.store.BarSettings { anchor_permille: next * 10, ..bar })
             }
         }
     }
 }
 
-fn draw_meeting_setting(s: State, mut v: ui.View<Msg>, p: Palette, setting: Setting) {
+fn draw_key_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
+    let keys = s.settings.keys
+    match one {
+        .Key => {
+            let all = [
+                Choice { key: key_label(key), label: key_label(key), is_chosen: key == keys.key, msg: .Settings(s.with_keys(moustache.store.KeySettings { key, ..keys })) }
+                for key in moustache.store.TriggerKey.values()
+            ]
+            menu_row(s, mut v, p, one, "Dictation key", "Hold it to talk. Press it two times to talk without the key. Esc cancels.", key_label(keys.key), all, 4)
+            if s.settings_page.key is .Failed {
+                v.row("problem", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    para(mut v, "text", "Windows does not give the key to Moustache.", p.warn, inter(13.0))
+                    button(mut v, p, "retry", "Try again", .Quiet, .RetryKey)
+                }
+            }
+        }
+        .ShortPress => {
+            let passes = keys.short_press is .PassToWindows
+            toggle_row(mut v, p, "A short press works as usual", "One short press of Caps Lock still changes to capitals.", passes,
+                s.with_keys(moustache.store.KeySettings { short_press: if passes { .Ignore } else { .PassToWindows }, ..keys }))
+        }
+        .Hold => steps_row(mut v, p, "Time before a hold counts", "A shorter press is not a dictation.", Range { value: keys.hold_ms, step: 10, least: 120, most: 800, unit: "ms" }) { next =>
+            s.with_keys(moustache.store.KeySettings { hold_ms: next, ..keys })
+        }
+        _ => steps_row(mut v, p, "Time between two presses", "Press the key two times within this time to talk without the key.", Range { value: keys.double_press_ms, step: 10, least: 150, most: 800, unit: "ms" }) { next =>
+            s.with_keys(moustache.store.KeySettings { double_press_ms: next, ..keys })
+        }
+    }
+}
+
+/// "Automatic" and the languages of the menus.
+fn language_choices(chosen: Option<str>, with: |Option<str>| -> moustache.store.Settings) -> Vec<Choice> {
+    let out: Vec<Choice> = [Choice { key: "automatic", label: "Automatic", is_chosen: chosen is .None, msg: .Settings(with(.None)) }]
+    for one in LANGUAGES {
+        out.push(Choice { key: one.0.clone(), label: one.1.clone(), is_chosen: chosen == .Some(one.0.clone()), msg: .Settings(with(.Some(one.0.clone()))) })
+    }
+    out
+}
+
+fn language_label(code: Option<str>) -> str {
+    let .Some(wanted) = code else { return "Automatic" }
+    for one in LANGUAGES { if one.0 == wanted { return one.1.clone() } }
+    wanted.clone()
+}
+
+fn draw_speech_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
+    let speech = s.settings.speech.clone()
+    match one {
+        .Microphone => {
+            let all: Vec<Choice> = [Choice { key: "default", label: "Windows default", is_chosen: speech.microphone is .None, msg: s.with_microphone(.None) }]
+            for name in s.settings_page.microphones {
+                all.push(Choice { key: "device $name", label: name.clone(), is_chosen: speech.microphone == .Some(name.clone()), msg: s.with_microphone(.Some(name.clone())) })
+            }
+            menu_row(s, mut v, p, one, "Microphone", "", speech.microphone.clone() ?? "Windows default", all, 1)
+            v.row("test", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                button(mut v, p, "test", if s.settings_page.is_testing { "Stop the test" } else { "Test the microphone" }, .Quiet, .TestMicrophone)
+                if s.settings_page.is_testing {
+                    meter(mut v, "level", "Microphone level", s.trial.level, 200.0, p.line, p.live)
+                    line(mut v, "result", if s.trial.loudest >= HEARD_LEVEL { "Moustache hears you." } else { "Say a few words." }, p.muted, inter(13.0))
+                }
+            }
+        }
+        .Language => {
+            let all = language_choices(speech.language) { language => s.with_speech(moustache.store.SpeechSettings { language: language.clone(), ..speech.clone() }) }
+            menu_row(s, mut v, p, one, "Language", "\"Automatic\" finds the language of each dictation.", language_label(speech.language), all, 4)
+        }
+        .Engine => setting(mut v, p, "Recognizer", "Gemma is the most accurate. Parakeet is the fastest.") { mut v =>
+            option(mut v, p, "accurate", "Gemma", speech.engine is .Gemma, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Gemma, ..speech.clone() })))
+            option(mut v, p, "fast", "Parakeet", speech.engine is .Parakeet, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Parakeet, ..speech.clone() })))
+        }
+        _ => toggle_row(mut v, p, "Remove filler words", "Removes words such as \"um\" and \"uh\", also when the AI is off.", speech.remove_fillers,
+            s.with_speech(moustache.store.SpeechSettings { remove_fillers: !speech.remove_fillers, ..speech.clone() }))
+    }
+}
+
+fn draw_paste_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
+    let paste = s.settings.paste
+    match one {
+        .PasteInto => {
+            let is_first = paste.into is .FirstWindow
+            toggle_row(mut v, p, "Paste where you started", "The words go to the window that you used when you pressed the key.", is_first,
+                s.with_paste(moustache.store.PasteSettings { into: if is_first { .CurrentWindow } else { .FirstWindow }, ..paste }))
+        }
+        .RestoreClipboard => toggle_row(mut v, p, "Bring the clipboard back", "After a paste, the clipboard has your earlier text again.", paste.restore_clipboard,
+            s.with_paste(moustache.store.PasteSettings { restore_clipboard: !paste.restore_clipboard, ..paste }))
+        _ => steps_row(mut v, p, "Wait before the clipboard comes back", "Use a longer time when a slow application pastes the wrong text.",
+            Range { value: paste.restore_delay_ms, step: 50, least: 250, most: 1_000, unit: "ms" }) { next => s.with_paste(moustache.store.PasteSettings { restore_delay_ms: next, ..paste }) }
+    }
+}
+
+fn draw_meeting_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     let m = s.settings.meetings.clone()
-    match setting {
+    match one {
         .OfferOnCall => toggle_row(mut v, p, "Offer notes when a call starts", "Moustache sees that an application uses the microphone. It records only after you select \"Take notes\".", m.offer_on_call,
             s.with_meetings(moustache.store.MeetingSettings { offer_on_call: !m.offer_on_call, ..m.clone() }))
         .MeetingLanguage => {
-            about(mut v, p, "Language of your meetings", "Moustache uses it to find lines in the wrong language.")
-            draw_languages(mut v, p, m.language) { language => s.with_meetings(moustache.store.MeetingSettings { language: language.clone(), ..m.clone() }) }
+            let all = language_choices(m.language) { language => s.with_meetings(moustache.store.MeetingSettings { language: language.clone(), ..m.clone() }) }
+            menu_row(s, mut v, p, one, "Language of your meetings", "Moustache uses it to find lines in the wrong language.", language_label(m.language), all, 4)
         }
         .StopWithCall => toggle_row(mut v, p, "Stop when the call ends", "You get 15 seconds to keep the recording.", m.stop_with_call,
             s.with_meetings(moustache.store.MeetingSettings { stop_with_call: !m.stop_with_call, ..m.clone() }))
@@ -183,56 +239,89 @@ fn draw_meeting_setting(s: State, mut v: ui.View<Msg>, p: Palette, setting: Sett
             s.with_meetings(moustache.store.MeetingSettings { check_again: !m.check_again, ..m.clone() }))
         .CorrectTerms => toggle_row(mut v, p, "Correct your terms in transcripts", "Each change shows in the transcript, and you can undo it.", m.correct_terms,
             s.with_meetings(moustache.store.MeetingSettings { correct_terms: !m.correct_terms, ..m.clone() }))
-        _ => {
-            steps_row(mut v, p, "Silence that ends a meeting", "", Range { value: m.stop_after_silence_s, step: 15, least: 15, most: 600, unit: "s" }) { next =>
-                s.with_meetings(moustache.store.MeetingSettings { stop_after_silence_s: next, ..m.clone() })
+        _ => steps_row(mut v, p, "Silence that ends a meeting", "", Range { value: m.stop_after_silence_s, step: 15, least: 15, most: 600, unit: "s" }) { next =>
+            s.with_meetings(moustache.store.MeetingSettings { stop_after_silence_s: next, ..m.clone() })
+        }
+    }
+}
+
+fn draw_voices(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
+    if one is .MyVoice {
+        setting(mut v, p, "Your voice", "Record it one time, and Moustache knows which words are yours in a room.") { mut v => button(mut v, p, "enroll", "Record my voice", .Quiet, .EnrollVoice) }
+        return
+    }
+    about(mut v, p, "Voices that Moustache knows", "Moustache uses them to name the speakers of a meeting. They stay on this computer.")
+    if s.settings_page.voices.is_empty() { para(mut v, "none", "There are no voices yet. Name a speaker in a transcript, and select \"Remember this voice\".", p.muted, inter(13.0)) }
+    for voice in s.settings_page.voices {
+        v.row_at("voice", voice.id.raw.to_u64(), ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            if s.settings_page.renaming is .Some(draft) && draft.id == voice.id {
+                plain_field(mut v, p, "new name", "Name of this voice", draft.name, |move text| .EditVoiceName(move text))
+                v.on_key(.Enter, ui.Mods {}, .SaveVoiceName)
+                button(mut v, p, "save", "Save", .Primary, .SaveVoiceName)
+                button(mut v, p, "cancel", "Cancel", .Bare, .CancelVoiceName)
+            } else {
+                para(mut v, "name", if voice.owner is .Me { "${voice.name} (you)" } else { voice.name.clone() }, p.text, inter(13.0))
+                small(mut v, p, "rename", "Rename", voice.name, .EditVoice(voice.id))
+                small(mut v, p, "delete", "Delete", voice.name, .DeleteVoice(voice.id))
             }
         }
     }
 }
 
-fn draw_help_setting(s: State, mut v: ui.View<Msg>, p: Palette, setting: Setting) {
-    match setting {
-        .Voices => {
-            about(mut v, p, "Voices that Moustache knows", "Moustache uses them to name the speakers of a meeting. They stay on this computer.")
-            if s.settings_page.voices.is_empty() { para(mut v, "none", "There are no voices yet.", p.muted, inter(13.0)) }
-            for voice in s.settings_page.voices {
-                v.row_at("voice", voice.id.raw.to_u64(), ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    para(mut v, "name", if voice.owner is .Me { "${voice.name} (you)" } else { voice.name.clone() }, p.text, inter(13.0))
-                    button(mut v, p, "delete", "Delete", .Bare, .DeleteVoice(voice.id))
-                    v.describe(0, voice.name)
-                }
-            }
-            button(mut v, p, "enroll", "Record my voice", .Quiet, .EnrollVoice)
-        }
-        .Models => {
-            about(mut v, p, "Speech and writing models", "They work without the internet.")
-            if s.download is .Ready { para(mut v, "ready", "All models are ready.", p.good, inter(13.0)) }
-            if s.download is .Waiting { button(mut v, p, "get", "Download the models", .Quiet, .Download) }
-            draw_download(s, mut v, p, 320.0)
-        }
-        .Engine => {
-            about(mut v, p, "Recognizer for dictations", "")
-            let speech = s.settings.speech.clone()
-            v.row("engines", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                option(mut v, p, "accurate", "Most accurate", speech.engine is .Gemma,
-                    .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Gemma, ..speech.clone() })))
-                option(mut v, p, "fast", "Fastest", speech.engine is .Parakeet,
-                    .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Parakeet, ..speech.clone() })))
+pub fn ModelPart.label(m: ModelPart) -> str {
+    match m { .Gemma => "Gemma 4 E2B", .Parakeet => "Parakeet TDT 0.6B v3", .Speakers => "Speaker models" }
+}
+
+fn draw_models(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let have = s.settings_page.installed
+    let is_busy = s.download is .Running { .. }
+    for part in ModelPart.values() {
+        let help = match part { .Gemma => "Recognizes speech, polishes the text and writes the notes.", .Parakeet => "Recognizes speech fast.", .Speakers => "Find who speaks in a meeting." }
+        v.col("$part", ui.Box { w: .Fill }) { mut v =>
+            setting(mut v, p, part.label(), help) { mut v =>
+                line(mut v, "state", if have.has(part) { "Installed" } else { "Not installed" }, if have.has(part) { p.good } else { p.muted }, inter(13.0))
+                if have.has(part) && !is_busy { small(mut v, p, "delete", "Delete", part.label(), .DeleteModel(part)) }
             }
         }
-        .Updates => {
-            let version = if s.settings_page.version.is_empty() { "" } else { "This is version ${s.settings_page.version}. " }
-            about(mut v, p, "Updates", "${version}Moustache looks for updates by itself and gets them from GitHub. You decide when to install.")
-            draw_update(s, mut v, p)
+    }
+    if !is_busy && !(have.gemma && have.parakeet && have.speakers) { button(mut v, p, "get", "Download the missing models", .Primary, .Download) }
+    draw_download(s, mut v, p, 320.0)
+}
+
+/// The command that adds Moustache to Claude Code.
+pub const CLAUDE_COMMAND: str = "claude mcp add --scope user moustache -- moustache-cli mcp"
+
+fn draw_integration(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
+    if one is .ClaudeCode {
+        setting(mut v, p, "Claude Code", "Claude Code can search your meetings and transcribe files. It reads them on this computer when you ask for it.") { mut v =>
+            if !(s.settings_page.connection is .Connecting) { button(mut v, p, "connect", "Connect", .Primary, .ConnectClaude) }
+            button(mut v, p, "copy", "Copy the command", .Quiet, .Copy(CLAUDE_COMMAND))
         }
-        .Diagnostics => {
-            about(mut v, p, "Diagnostics", "They contain no audio, no dictated text, no window titles and no keys.")
-            v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                button(mut v, p, "copy", "Copy diagnostics", .Quiet, .Do(.CopyDiagnostics))
-            }
+        match s.settings_page.connection {
+            .Unknown => ()
+            .Connecting => para(mut v, "state", "Moustache connects to Claude Code.", p.muted, inter(13.0))
+            .Connected => para(mut v, "state", "Connected. Start Claude Code again to use it.", p.good, inter(13.0))
+            .Failed => para(mut v, "state", "Claude Code did not accept the connection. Install Claude Code, or copy the command and run it in a terminal.", p.warn, inter(13.0))
         }
-        .DataFolder => { about(mut v, p, "Your data", "All data is in one folder on this computer."); button(mut v, p, "open", "Open the data folder", .Quiet, .Do(.OpenDataFolder)) }
+        return
+    }
+    let example = "moustache-cli transcribe meeting.wav --save"
+    setting(mut v, p, "Command line", "Transcribe files and read your meetings in a terminal.") { mut v => button(mut v, p, "copy", "Copy the example", .Quiet, .Copy(example.clone())) }
+    para(mut v, "example", example, p.muted, inter(12.0, ui.FACE_MONO))
+}
+
+fn draw_help(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
+    match one {
+        .Updates => draw_update(s, mut v, p)
+        .LookByItself => toggle_row(mut v, p, "Look for updates automatically", "Moustache asks GitHub for the newest version. You decide when to install it.", s.settings.check_for_updates,
+            moustache.store.Settings { check_for_updates: !s.settings.check_for_updates, ..s.settings.clone() })
+        .Diagnostics => setting(mut v, p, "Diagnostics", "They contain no audio, no dictated text, no window titles and no keys.") { mut v =>
+            button(mut v, p, "copy", "Copy diagnostics", .Quiet, .Do(.CopyDiagnostics))
+        }
+        .DataFolder => setting(mut v, p, "Data folder", "All data is in one folder on this computer.") { mut v => button(mut v, p, "open", "Open the folder", .Quiet, .Do(.OpenDataFolder)) }
+        .Uninstall => setting(mut v, p, "Remove Moustache", "Windows shows the list of applications. Your data stays until you delete the folder.") { mut v =>
+            button(mut v, p, "open", "Open Windows settings", .Quiet, .Do(.OpenWindowsApps))
+        }
         _ => draw_report(s, mut v, p)
     }
 }
@@ -246,18 +335,22 @@ fn draw_update(s: State, mut v: ui.View<Msg>, p: Palette) {
         .Ready { version } => ("Version $version is ready.", p.good)
         .Failed => ("Moustache could not get the update. It tries again later.", p.warn)
     }
-    if !text.is_empty() { para(mut v, "state", text, ink, inter(13.0)) }
-    match s.settings_page.update {
-        .Ready { .. } => button(mut v, p, "install", "Install and restart", .Primary, .InstallUpdate)
-        .Looking | .Loading { .. } => ()
-        _ => button(mut v, p, "look", "Look for updates", .Quiet, .LookForUpdate)
+    setting(mut v, p, "Moustache ${s.settings_page.version}", "") { mut v =>
+        match s.settings_page.update {
+            .Ready { .. } => button(mut v, p, "install", "Install and restart", .Primary, .InstallUpdate)
+            .Looking | .Loading { .. } => ()
+            _ => button(mut v, p, "look", "Look for updates", .Quiet, .LookForUpdate)
+        }
     }
+    if !text.is_empty() { para(mut v, "state", text, ink, inter(13.0)) }
 }
 
 fn draw_report(s: State, mut v: ui.View<Msg>, p: Palette) {
-    about(mut v, p, "Report a problem", "Moustache saves the report as a file on this computer. It sends nothing.")
+    setting(mut v, p, "Report a problem", "Moustache saves the report as a file on this computer. It sends nothing.") { mut v =>
+        if s.settings_page.report is .Closed { button(mut v, p, "report", "Prepare a report", .Quiet, .PrepareReport { dumps: false }) }
+    }
     match s.settings_page.report {
-        .Closed => button(mut v, p, "report", "Prepare a report", .Quiet, .PrepareReport { dumps: false })
+        .Closed => ()
         .Preparing { .. } => para(mut v, "state", "Moustache prepares the report.", p.muted, inter(13.0))
         .Preview { text, .. } => {
             para(mut v, "preview", snippet(text, 1_500), p.muted, inter(12.0, ui.FACE_MONO))

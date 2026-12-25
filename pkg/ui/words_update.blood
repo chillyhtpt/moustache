@@ -1,57 +1,116 @@
-/// The rules of the words page: terms, snippets, tone and applications.
+/// The rules of the dictionary, the snippets and the style page.
 namespace moustache.ui
 
 fn State.update_words(mut s: State, msg: Msg, mut out: Vec<Request>) {
     match msg {
-        .WordsPart(part) => { s.words.part = part; s.words.reel = Reel {} },
-        .EditTerm(text) => { s.words.term = text.clone() },
-        .EditMisheard(text) => { s.words.misheard = text.clone() },
-        .EditTrigger(text) => { s.words.trigger = text.clone() },
-        .EditExpansion(text) => { s.words.expansion = text.clone() },
-        .EditPattern(text) => { s.words.pattern = text.clone() },
-        .AddTerm => {
-            let text = s.words.term.trim()
+        .SearchTerms(text) => { s.words.search = text.clone() },
+        .EditTerm(text) => { s.words.term.text = text.clone() },
+        .EditMisheard(text) => { s.words.term.misheard = text.clone() },
+        .SaveTerm => {
+            let text = s.words.term.text.trim()
             if text.is_empty() { return }
-            let misheard = s.words.misheard.trim()
-            s.words.term = ""
-            s.words.misheard = ""
-            out.push(.SaveTerm(moustache.text.Term { text, misheard: if misheard.is_empty() { .None } else { .Some(misheard) } }))
-            out.push(.LoadWords)
+            let draft = std.mem.replace(mut s.words.term, TermDraft {})
+            let misheard = draft.misheard.trim()
+            out.push(.SaveTerm(moustache.text.Term {
+                id: draft.id, text, misheard: if misheard.is_empty() { .None } else { .Some(misheard) }, pinned: draft.pinned
+            }))
+            out.push(.Focus(term_field()))
         },
-        .PinTerm(at) => if at < s.words.terms.len() {
-            s.words.terms[at].pinned = !s.words.terms[at].pinned
-            out.push(.SaveTerm(s.words.terms[at].clone()))
+        .ChangeTerm(id) => for term in s.words.terms {
+            if term.id != id { continue }
+            s.words.term = TermDraft { id, text: term.text.clone(), misheard: term.misheard.clone() ?? "", pinned: term.pinned }
+            out.push(.Focus(term_field()))
         },
-        .DeleteTerm(at) => if s.words.terms.try_remove(at) is .Some(term) {
-            out.push(.DeleteTerm(term.id))
-            s.say("Deleted the term \"${term.text}\".", .Some(.Term(term.clone())), mut out)
+        .ClearTerm => { s.words.term = TermDraft {} },
+        .PinTerm(id) => for term in mut s.words.terms {
+            if term.id != id { continue }
+            term.pinned = !term.pinned
+            out.push(.SaveTerm(term.clone()))
         },
-        .AddSnippet => {
-            let trigger = s.words.trigger.trim()
-            if trigger.is_empty() || s.words.expansion.trim_view().is_empty() { return }
-            s.words.trigger = ""
-            out.push(.SaveSnippet(moustache.text.Snippet { trigger, expansion: std.mem.take(mut s.words.expansion) }))
-            out.push(.LoadWords)
+        .DeleteTerm(id) => if s.words.terms.find_index({ t => t.id == id }) is .Some(at) {
+            if s.words.terms.try_remove(at) is .Some(term) {
+                out.push(.DeleteTerm(id))
+                s.say("Deleted the term \"${term.text}\".", .Some(.Term(term.clone())), mut out)
+            }
         },
-        .DeleteSnippet(at) => if s.words.snippets.try_remove(at) is .Some(snippet) {
-            out.push(.DeleteSnippet(snippet.id))
-            s.say("Deleted the snippet \"${snippet.trigger}\".", .Some(.Snippet(snippet.clone())), mut out)
+        .ImportTerms => out.push(.ImportTerms),
+        .SuggestTerms => out.push(.SuggestTerms),
+        .Suggested(words) => {
+            s.words.suggested = words.clone()
+            if words.is_empty() { s.say("There are no new names or terms in your last meetings.", .None, mut out) }
         },
+        .AddSuggested(word) => {
+            s.words.suggested.retain { w => w != word }
+            out.push(.SaveTerm(moustache.text.Term { text: word.clone() }))
+        },
+
+        .EditTrigger(text) => { s.words.snippet.trigger = text.clone() },
+        .EditExpansion { at, text } => if at < s.words.snippet.lines.len() { s.words.snippet.lines[at] = text.clone() },
+        .NextExpansion { at } => {
+            let next = std.num.min(at + 1, s.words.snippet.lines.len())
+            let lines: Vec<str> = []
+            for i in 0..s.words.snippet.lines.len() + 1 {
+                if i == next { lines.push("") }
+                if i < s.words.snippet.lines.len() { lines.push(s.words.snippet.lines[i].clone()) }
+            }
+            s.words.snippet.lines = move lines
+            out.push(.Focus(expansion_field(next)))
+        },
+        .InsertField(name) => {
+            let last = s.words.snippet.lines.len().saturating_sub(1)
+            if last < s.words.snippet.lines.len() { s.words.snippet.lines[last] = "${s.words.snippet.lines[last]}$name" }
+            out.push(.Focus(expansion_field(last)))
+        },
+        .SaveSnippet => {
+            let trigger = s.words.snippet.trigger.trim()
+            let expansion = s.words.snippet.text()
+            if trigger.is_empty() || expansion.trim_view().is_empty() { return }
+            out.push(.SaveSnippet(moustache.text.Snippet { id: s.words.snippet.id, trigger, expansion }))
+            s.words.snippet = SnippetDraft {}
+        },
+        .ChangeSnippet(id) => for one in s.words.snippets {
+            if one.id != id { continue }
+            s.words.snippet = SnippetDraft { id, trigger: one.trigger.clone(), lines: [line.clone() for line in one.expansion.split("\n")] }
+            out.push(.Focus(trigger_field()))
+        },
+        .ClearSnippet => { s.words.snippet = SnippetDraft {} },
+        .DeleteSnippet(id) => if s.words.snippets.find_index({ x => x.id == id }) is .Some(at) {
+            if s.words.snippets.try_remove(at) is .Some(gone) {
+                if s.words.snippet.id == id { s.words.snippet = SnippetDraft {} }
+                out.push(.DeleteSnippet(id))
+                s.say("Deleted the snippet \"${gone.trigger}\".", .Some(.Snippet(gone.clone())), mut out)
+            }
+        },
+
+        .EditPattern(text) => { s.words.pattern = text.clone() },
         .AddRule(kind) => {
             let pattern = s.words.pattern.trim().lower()
             if pattern.is_empty() { return }
             s.words.pattern = ""
             out.push(.SaveRule(moustache.text.AppRule { id: "$kind:$pattern", kind, pattern }))
-            out.push(.LoadWords)
         },
         .ChangeRule(rule) => {
             for r in mut s.words.rules { if r.id == rule.id { r = rule.clone() } }
+            if s.words.unsaved_rule == .Some(rule.id.clone()) { s.words.unsaved_rule = .None }
             out.push(.SaveRule(rule.clone()))
         },
-        .DeleteRule(at) => if s.words.rules.try_remove(at) is .Some(rule) {
-            out.push(.DeleteRule(rule.id.clone()))
-            s.say("Deleted the rule for ${rule.pattern}.", .Some(.Rule(rule.clone())), mut out)
+        .EditInstructions { id, text } => for r in mut s.words.rules {
+            if r.id != id { continue }
+            r.instructions = text.clone()
+            s.words.unsaved_rule = .Some(id.clone())
+        },
+        .SaveInstructions => if std.mem.take(mut s.words.unsaved_rule) is .Some(id) {
+            for r in s.words.rules { if r.id == id { out.push(.SaveRule(r.clone())) } }
+        },
+        .DeleteRule(id) => if s.words.rules.find_index({ r => r.id == id }) is .Some(at) {
+            if s.words.rules.try_remove(at) is .Some(rule) {
+                out.push(.DeleteRule(rule.id.clone()))
+                s.say("Deleted the rule for ${rule.pattern}.", .Some(.Rule(rule.clone())), mut out)
+            }
         },
         _ => (),
     }
 }
+
+/// The lines of the snippet as one text.
+pub fn SnippetDraft.text(d: SnippetDraft) -> str { std.text.join(d.lines, "\n") }
