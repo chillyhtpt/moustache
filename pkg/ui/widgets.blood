@@ -92,9 +92,10 @@ fn entry(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str, send
 
 /// A field whose place already shows what it is for.
 fn plain_field(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str, send: |move str| -> Msg) {
+    // An empty field draws its label, which must not look like text of the user.
     let style = v.style(ui.Style {
         pad: ui.Insets.xy(10.0, 6.0), radius: RADIUS, border_w: 1.0, border: paint(p.edge)
-        bg: paint(p.sunken), hover_bg: paint(p.sunken), pressed_bg: paint(p.surface), color: paint(p.text), caret_ink: paint(p.accent)
+        bg: paint(p.sunken), hover_bg: paint(p.sunken), pressed_bg: paint(p.sunken), color: paint(if value.is_empty() { p.muted } else { p.text }), caret_ink: paint(p.accent)
         font: inter(14.0)
     })
     v.field(key, label, value, ui.FieldSpec { style, h: .Fixed(34.0) }, |move text| send(move text))

@@ -360,7 +360,7 @@ jobs:
           # Each page with example data. Only Windows has the font with the icons.
           foreach ($page in "home", "meetings", "notes", "dictionary", "style", "set-general", "set-models", "set-help") {
             $theme = if ($page -in "meetings", "set-models") { "dark" } else { "light" }
-            $one = Start-Process "$env:RUNNER_TEMP\pictures.exe" -ArgumentList $page, $theme -PassThru
+            $one = Start-Process "$env:RUNNER_TEMP\pictures.exe" -ArgumentList $page, $theme -PassThru -NoNewWindow
             Start-Sleep -Seconds 4
             Save-Screen "page-$page"
             Stop-Process -Id $one.Id -ErrorAction SilentlyContinue
