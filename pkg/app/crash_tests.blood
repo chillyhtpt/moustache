@@ -1,0 +1,26 @@
+namespace moustache.app
+
+priv const OLD_FORM: str = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Application Error'/><TimeCreated SystemTime='2026-12-26T09:14:03.1234567Z'/></System><EventData><Data>Moustache.exe</Data><Data>3.0.0.0</Data><Data>694d0000</Data><Data>litert-lm.dll</Data><Data>0.0.0.0</Data><Data>69000000</Data><Data>c0000005</Data><Data>00000000001a2b3c</Data><Data>4d2c</Data></EventData></Event>"
+priv const NEW_FORM: str = "<Event><System><TimeCreated SystemTime=\"2026-12-26T09:14:03Z\"/></System><EventData><Data Name='AppName'>Moustache.exe</Data><Data Name='AppVersion'>3.1.0.0</Data><Data Name='AppTimeStamp'>1</Data><Data Name='ModuleName'>ntdll.dll</Data><Data Name='ModuleVersion'>10</Data><Data Name='ModuleTimeStamp'>2</Data><Data Name='ExceptionCode'>c0000374</Data><Data Name='FaultingOffset'>117f89</Data></EventData></Event>"
+
+test "both forms of a Windows crash record give the faulty file and its code" {
+    assert parse_crash(OLD_FORM) == .Some(CrashRecord { at: "2026-12-26T09:14:03.1234567Z", version: "3.0.0.0", part: "litert-lm.dll", code: "c0000005", offset: "00000000001a2b3c" })
+    assert parse_crash(NEW_FORM) == .Some(CrashRecord { at: "2026-12-26T09:14:03Z", version: "3.1.0.0", part: "ntdll.dll", code: "c0000374", offset: "117f89" })
+}
+
+test "an empty or cut answer of Windows is no crash" {
+    for text in ["", "<Event>", "<Event><System><TimeCreated SystemTime='x'/></System><EventData><Data>Moustache.exe</Data>"] { assert parse_crash(text) is .None }
+}
+
+test "a new crash shows one time, and the diagnostics always have it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        let .Some(crash) = parse_crash(OLD_FORM) else { assert false; return }
+        r.send(.CrashFound { crash: crash.clone(), is_new: false })
+        assert r.state.banners.is_empty()
+        assert r.app.diagnostics().contains("litert-lm.dll")
+        r.send(.CrashFound { crash, is_new: true })
+        assert r.state.banners.len() == 1
+        assert r.state.banners[0] is .Crash { .. }
+    }
+}

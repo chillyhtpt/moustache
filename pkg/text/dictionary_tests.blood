@@ -118,3 +118,13 @@ test "hot words stop at the limit" {
     let terms = Vec.from_fn(MAX_HOTWORDS + 5) { i => Term { text: "term$i" } }
     assert rank_hotwords(terms, []).len() == MAX_HOTWORDS
 }
+
+test "a common word never becomes a name, also when the dictionary says so" {
+    let d = Dictionary.new([Term { text: "Anh", misheard: .Some("and") }, Term { text: "Snijders", misheard: .Some("side") }])
+    assert d.correct("You and me. And the other side.") == "You and me. And the other side."
+    assert d.respellings("You and me. And the other side.").is_empty()
+}
+
+test "a common word can still get the capitals of the term" {
+    assert Dictionary.new([Term { text: "Will", misheard: .Some("will") }]).correct("ask will") == "ask Will"
+}

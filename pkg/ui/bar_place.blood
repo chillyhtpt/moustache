@@ -34,7 +34,8 @@ pub fn nearest_place(place: moustache.store.BarSettings, screen: Screen, x: f32,
 
 /// The place of the bar on the screen, with the drag.
 pub fn State.bar_position(s: State) -> (f32, f32) {
-    let at = bar_origin(s.settings.bar, s.screen, s.bar_extent())
+    let .Some(screen) = s.screen else { return (0.0, 0.0) }
+    let at = bar_origin(s.settings.bar, screen, s.bar_extent())
     let moved = s.drag ?? (0.0, 0.0)
     (at.0 + moved.0, at.1 + moved.1)
 }
@@ -53,6 +54,7 @@ fn State.drop_bar(mut s: State, mut out: Vec<Request>) {
     let at = s.bar_position()
     let size = s.bar_extent()
     s.drag = .None
-    s.settings.bar = nearest_place(s.settings.bar, s.screen, at.0 + size.w / 2.0, at.1 + size.h / 2.0)
+    let .Some(screen) = s.screen else { return }
+    s.settings.bar = nearest_place(s.settings.bar, screen, at.0 + size.w / 2.0, at.1 + size.h / 2.0)
     out.push(.SaveSettings(s.settings.clone()))
 }

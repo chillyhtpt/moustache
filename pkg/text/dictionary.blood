@@ -51,6 +51,13 @@ priv enum Reading {
 /// The words `[at, at + width)` of a text that should read as `written`.
 priv struct Correction { width: u64, core: Span, written: str }
 
+/// What the recognizer writes in place of the term. A common word is never a wrong spelling of a name: with "and" for
+/// "Anh", each "and" of the user would change. Another form of the same word is correct: "teams" for "Teams".
+pub fn Term.replaces(t: Term) -> Option<str> {
+    let heard = t.misheard?.trim()
+    if heard.is_empty() || (is_common_word(heard) && !heard.eq_fold(t.text)) { .None } else { .Some(heard) }
+}
+
 /// `text` with misheard phrases and near spellings replaced by the user's terms. Line breaks,
 /// spaces and punctuation around the words stay.
 pub fn Dictionary.correct(d: Dictionary, text: str) -> str {
@@ -119,12 +126,12 @@ priv struct Hotword { tier: Tier, uses: u64, text: str }
 priv fn with_misheard_replaced(d: Dictionary, text: str) -> str {
     let order: Vec<u64> = []
     for i in 0..d.entries.len() {
-        if d.entries[i].term.misheard is .Some(_) { order.push(i) }
+        if d.entries[i].term.replaces() is .Some(_) { order.push(i) }
     }
     order.sort_by { a, b => misheard_len(d.entries[b]).cmp(misheard_len(d.entries[a])) }
     let out = text.clone()
     for i in order {
-        if d.entries[i].term.misheard is .Some(heard) {
+        if d.entries[i].term.replaces() is .Some(heard) {
             out = replace_every(out, heard, d.entries[i].term.text)
         }
     }
@@ -132,7 +139,7 @@ priv fn with_misheard_replaced(d: Dictionary, text: str) -> str {
 }
 
 priv fn misheard_len(e: Entry) -> u64 {
-    if e.term.misheard is .Some(heard) { heard.len() } else { 0 }
+    if e.term.replaces() is .Some(heard) { heard.len() } else { 0 }
 }
 
 priv fn meeting_correction_at(d: Dictionary, text: str, spans: [Span], at: u64) -> Option<Correction> {
@@ -200,7 +207,7 @@ priv fn core_text(text: str, span: Span) -> str {
 priv fn is_term(d: Dictionary, word: str) -> bool { d.entries.any({ e => e.term.text == word }) }
 
 priv fn term_misheard_as(d: Dictionary, spoken: str) -> Option<u64> {
-    d.entries.find_index { e => if e.term.misheard is .Some(heard) { heard.eq_fold(spoken) } else { false } }
+    d.entries.find_index { e => if e.term.replaces() is .Some(heard) { heard.eq_fold(spoken) } else { false } }
 }
 
 /// The term that `spoken` stands for. A word that is already a term stands for nothing else, and

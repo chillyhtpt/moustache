@@ -31,7 +31,12 @@ priv fn startup_command(program: str) -> str { "\"$program\" $BACKGROUND_ARGUMEN
 @derive(Copy, Eq, Show)
 pub enum Copies { First, Second }
 
+/// `Moustache.exe --quit` ends the copy that runs, in the normal way.
+pub const QUIT_ARGUMENT: str = "--quit"
+
 pub shareable service SingleInstance {
+    /// The first copy gets `TrayEvent.End`. Without a first copy nothing occurs.
+    fn ask_to_end()
     /// `Second` when Moustache already runs. The first copy then gets `TrayEvent.Open`, and this one must end.
     fn claim() -> Copies fails { SystemError }
 }

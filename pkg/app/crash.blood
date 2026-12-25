@@ -1,0 +1,49 @@
+/// The last crash, as Windows recorded it. Windows writes the time, the faulty file and a code, and nothing of the user.
+namespace moustache.app
+
+/// `at` is a UTC time as Windows writes it, so a later crash has a greater text.
+@derive(Eq)
+pub struct CrashRecord { pub at: str, pub version: str, pub part: str, pub code: str, pub offset: str }
+
+/// One record is enough. Older records than 14 days do not help.
+priv const CRASH_QUERY: str = "*[System[Provider[@Name='Application Error'] and TimeCreated[timediff(@SystemTime) <= 1209600000]] and EventData[Data='Moustache.exe']]"
+priv const CRASH_TIME_NS: u64 = 10_000_000_000
+
+/// Asks Windows for the last crash. `seen` is a file with the time of the crash that the user already knows.
+pub fn look_for_crash(seen: str) -> Vec<News> needs { std.sys.Fs, std.sys.Process } {
+    let command = std.sys.command("wevtutil.exe")
+    for a in ["qe", "Application", "/q:$CRASH_QUERY", "/c:1", "/rd:true", "/f:xml"] { command.args.push(a.clone()) }
+    command.timeout_ns = CRASH_TIME_NS
+    let .Ok(answer) = move (try std.sys.Process.run_status(command)) else { return [] }
+    let .Some(crash) = parse_crash(answer.stdout) else { return [] }
+    let known: Option<str> = try std.sys.Fs.read_text(seen)
+    let is_new = known != .Some(crash.at.clone())
+    if is_new { let _ = try std.sys.Fs.write(seen, std.bytes.of_str(crash.at)) }
+    [.CrashFound { crash, is_new }]
+}
+
+/// Windows gives the values in a fixed order: program, version, date, faulty file, its version, its date, code, offset.
+pub fn parse_crash(xml: str) -> Option<CrashRecord> {
+    let at = between_marks(xml, "SystemTime='", "'") ?? between_marks(xml, "SystemTime=\"", "\"")?
+    let values: Vec<str> = []
+    let from: u64 = 0
+    while values.len() < 8 {
+        let start = xml.find_from("<Data", from) catch { NotFound {} => break }
+        // `<Data>` or `<Data Name='AppName'>`.
+        let open = xml.find_from(">", start) catch { NotFound {} => break }
+        let close = xml.find_from("</Data>", open) catch { NotFound {} => break }
+        values.push(xml[open + 1..close].trim())
+        from = close + 7
+    }
+    if values.len() < 8 { return .None }
+    .Some(CrashRecord { at, version: values[1].clone(), part: values[3].clone(), code: values[6].clone(), offset: values[7].clone() })
+}
+
+priv fn between_marks(text: str, before: str, after: str) -> Option<str> {
+    let start = text.find_from(before, 0) catch { NotFound {} => return .None }
+    let end = text.find_from(after, start + before.len()) catch { NotFound {} => return .None }
+    .Some(text[start + before.len()..end].clone())
+}
+
+/// One line for the diagnostics.
+pub fn CrashRecord.line(c: CrashRecord) -> str { "Last crash: ${c.at}, version ${c.version}, in ${c.part}, code ${c.code}, offset ${c.offset}" }

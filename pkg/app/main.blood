@@ -11,6 +11,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             std.sys.Stdio.eprintln("error: Moustache needs Windows and a folder for its data")
             return 1
         }
+        if std.sys.Env.arg(0) == .Some(moustache.platform.QUIT_ARGUMENT) {
+            moustache.platform.SingleInstance.ask_to_end()
+            return 0
+        }
         // The first copy opens its window.
         if (try moustache.platform.SingleInstance.claim()) is .Ok(.Second) { return 0 }
         for folder in [folders.data.clone(), folders.models.clone(), folders.recovery.clone()] { let _ = try std.sys.Fs.make_dir_all(folder) }
@@ -133,6 +137,8 @@ priv fn Owner.turn(mut o: Owner, lines: Lines) -> bool needs { OwnerTools } {
         o.look_at_computer()
     }
     if !o.desk.next(mut o.runner) { return false }
+    // Before the first turn there is no window that can tell the screen, and without a screen the bar does not show.
+    if o.desk.state.screen is .None { o.look_at_screen() }
     for request in move std.mem.take(mut o.desk.requests) { o.hear(lines, .Ask(move request)) }
     while moustache.platform.Keyboard.next(std.time.millis(0)) is .Some(event) { o.hear(lines, .Key(event)) }
     while moustache.platform.NotificationArea.next(std.time.millis(0)) is .Some(event) { o.hear(lines, .Tray(event)) }
@@ -192,6 +198,10 @@ priv fn Owner.look_at_computer(mut o: Owner) needs { OwnerTools } {
     o.tell(.Tick(clock))
     let colors = moustache.platform.Appearance.colors() ?? moustache.platform.AppColors.Light
     o.tell(.Theme(match colors { .Light => .Light, .Dark => .Dark }))
+    o.look_at_screen()
+}
+
+priv fn Owner.look_at_screen(mut o: Owner) needs { OwnerTools } {
     let screen: Option<ui.DisplayMetrics> = .None
     let _ = o.runner.with_window(.Bar) { mut window => screen = window.display_at_pointer() }
     if screen is .Some(metrics) {

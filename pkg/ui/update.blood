@@ -35,7 +35,7 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
             s.clock = clock
             if is_new_day { out.push(s.stats_request()) }
         },
-        .Screen(screen) => { s.screen = screen },
+        .Screen(screen) => { s.screen = .Some(screen) },
 
         .BarStart => out.push(.BarStart),
         .BarStop => out.push(.BarStop),

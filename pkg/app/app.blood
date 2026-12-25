@@ -59,6 +59,8 @@ pub struct App {
     /// The sound file that gets its transcript now, and its name.
     priv importing: Option<RunningImport> = .None
     priv update: Option<ReadyUpdate> = .None
+    /// The last crash that Windows recorded, for the diagnostics.
+    priv crash: Option<CrashRecord> = .None
     /// The time of the next look for a new version.
     priv look_at: Option<std.time.Instant> = .None
 }
@@ -82,7 +84,7 @@ pub fn key_options(keys: moustache.store.KeySettings) -> moustache.platform.KeyO
 
 /// The first work of a start.
 pub fn App.start(a: App) -> Vec<Work> {
-    [.Keys(key_options(a.settings.keys)), .Sound(.Choose(a.settings.speech.microphone.clone())), .Data(.LoadBasics), .Sound(.FindLost)]
+    [.Keys(key_options(a.settings.keys)), .Sound(.Choose(a.settings.speech.microphone.clone())), .Data(.LoadBasics), .Sound(.FindLost), .File(.LookForCrash { seen: "${a.folders.data}/last-crash.txt" })]
 }
 
 pub fn App.set_clock(mut a: App, clock: moustache.ui.Clock) { a.clock = clock }
@@ -128,6 +130,10 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
             // The user closed the banner of this version, or still sees it.
             if a.update != .Some(ready.clone()) { out.push(.Tell(.Banner(.Update { version: ready.version.clone() }))) }
             a.update = .Some(move ready)
+        },
+        .CrashFound { crash, is_new } => {
+            if is_new { out.push(.Tell(.Banner(.Crash { summary: "Windows recorded a fault in ${crash.part}.", details: crash.line(), open: false }))) }
+            a.crash = .Some(move crash)
         },
         .KeysFailed => out.push(.Tell(.KeyIs(.Failed))),
         .PasteAgain(text) => out.push(.Desk(.PasteAgain { target: a.last_target.clone(), text, earlier: earlier_clipboard(a.settings.paste) })),
@@ -211,6 +217,7 @@ pub fn tray_look(icon: [u8], start: moustache.platform.StartWithWindows) -> mous
 priv fn App.take_tray(mut a: App, event: moustache.platform.TrayEvent, now: std.time.Instant, mut out: Vec<Work>) {
     let choice = match event {
         .Open => MenuChoice.Open,
+        .End => MenuChoice.Quit,
         .Chosen(id) => {
             let all = MenuChoice.values()
             let .Some(at) = all.find_index({ c => c.id() == id }) else { return }
@@ -297,9 +304,10 @@ priv fn App.help(a: App, action: moustache.ui.HelpAction, mut out: Vec<Work>) {
 /// Facts about the program. No audio, dictated text, window title or key.
 pub fn App.diagnostics(a: App) -> str {
     let engine = match a.settings.speech.engine { .Gemma => "Gemma", .Parakeet => "Parakeet" }
+    let crash = match a.crash { .Some(c) => c.line(), .None => "Last crash: none in the last 14 days" }
     let lines: Vec<str> = [
         "Moustache $VERSION", "Recognizer: $engine", "Gemma: ${installed(a.models.gemma)}", "Parakeet: ${installed(a.models.parakeet)}",
-        "Speaker models: ${installed(a.models.speakers)}", "AI polish: ${if a.settings.polish.enabled { "on" } else { "off" }}", "",
+        "Speaker models: ${installed(a.models.speakers)}", "AI polish: ${if a.settings.polish.enabled { "on" } else { "off" }}", crash, "",
     ]
     std.text.join(lines, "\n")
 }

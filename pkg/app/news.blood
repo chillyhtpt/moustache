@@ -8,6 +8,8 @@ pub enum News {
     Ask(moustache.ui.Request)
 
     // From the workers.
+    /// Windows recorded a crash. `is_new` when the user did not see it yet.
+    CrashFound { crash: CrashRecord, is_new: bool }
     /// An answer for the dictation session.
     Session(moustache.flow.Event)
     /// A part of a running dictation is complete and can get its words now.

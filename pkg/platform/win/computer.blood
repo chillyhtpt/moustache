@@ -70,6 +70,8 @@ pub layer SingleInstance.Windows(): SingleInstance needs { Native } {
     let slot: std.sync.Mutex<LockSlot> = std.sync.Mutex.new(LockSlot {})
     defer release_lock(slot)
 
+    fn ask_to_end() { end_first_copy() }
+
     fn claim() -> Copies fails { SystemError } {
         if !(std.os.target() is .Windows) { fail .Unsupported }
         slot.with_try { mut s =>
@@ -98,6 +100,12 @@ priv fn release_lock(slot: std.sync.Mutex<LockSlot>) needs { Kernel32 } {
 priv fn close_lock(handle: u64) needs { Kernel32 } {
     if !(std.os.target() is .Windows) || handle == 0 { return }
     let _ = Kernel32.close_handle(handle)
+}
+
+priv fn end_first_copy() needs { User32 } {
+    if !(std.os.target() is .Windows) { return }
+    let window = User32.find_window(wide(TRAY_CLASS), 0)
+    if window != 0 { let _ = User32.post_message(window, END_NOW, 0, 0) }
 }
 
 /// Only the copy that the user started now may give the focus away.

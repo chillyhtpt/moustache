@@ -52,7 +52,7 @@ pub fn State.bar_spec(s: State) -> ui.app.WindowSpec {
     let at = s.bar_position()
     ui.app.WindowSpec {
         kind: .OverlayHud {
-            size: ui.app.Size.new(size.w, size.h), origin: .Some(ui.app.Point.new(at.0, at.1)), visible: !(s.bar_face() is .Hidden)
+            size: ui.app.Size.new(size.w, size.h), origin: .Some(ui.app.Point.new(at.0, at.1)), visible: s.screen is .Some(_) && !(s.bar_face() is .Hidden)
         }
         theme: s.theme, motion: s.motion
     }

@@ -10,6 +10,8 @@ pub enum FileJob {
     /// Asks for a place and writes the text there.
     Export { name: str, text: str }
     ConnectClaude
+    /// Asks Windows whether Moustache crashed. `seen` keeps what the user already knows.
+    LookForCrash { seen: str }
 }
 
 pub bundle FileWork = { moustache.platform.FileDialogs, std.sys.Fs, std.sys.Process }
@@ -31,6 +33,7 @@ pub fn do_file(move job: FileJob) -> Vec<News> needs { FileWork } {
             .Ok(.None) => [],
             .Err(_) => [no_dialog()],
         },
+        .LookForCrash { seen } => look_for_crash(seen),
         .ConnectClaude => [.Tell(.ConnectionIs(if connect_claude() { .Connected } else { .Failed }))],
     }
 }

@@ -9,8 +9,12 @@ fn State.update_words(mut s: State, msg: Msg, mut out: Vec<Request>) {
         .SaveTerm => {
             let text = s.words.term.text.trim()
             if text.is_empty() { return }
+            let misheard = s.words.term.misheard.trim()
+            if !misheard.is_empty() && (moustache.text.Term { text: text.clone(), misheard: .Some(misheard.clone()) }).replaces() is .None {
+                s.say("\"$misheard\" is a common word. Moustache would change it in every text, so choose another word.", .None, mut out)
+                return
+            }
             let draft = std.mem.replace(mut s.words.term, TermDraft {})
-            let misheard = draft.misheard.trim()
             out.push(.SaveTerm(moustache.text.Term {
                 id: draft.id, text, misheard: if misheard.is_empty() { .None } else { .Some(misheard) }, pinned: draft.pinned
             }))

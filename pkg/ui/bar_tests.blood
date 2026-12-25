@@ -121,7 +121,7 @@ test "the bar stays on the screen at both ends of an edge" {
 }
 
 test "a dropped bar goes to the nearest edge and stays there" {
-    let s = State { screen: Screen { x: 0.0, y: 0.0, w: 1_000.0, h: 600.0 } }
+    let s = State { screen: .Some(Screen { x: 0.0, y: 0.0, w: 1_000.0, h: 600.0 }) }
     let _ = s.update(.BarDrag { dx: 480.0, dy: -300.0 })
     let sent = s.update(.BarDrop)
     assert s.settings.bar.edge is .Right

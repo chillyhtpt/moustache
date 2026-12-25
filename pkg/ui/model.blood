@@ -240,7 +240,8 @@ pub struct State {
     pub theme: ui.tokens.Theme = .Light
     pub motion: ui.MotionPref = .Full
     pub clock: Clock = Clock {}
-    pub screen: Screen = Screen { x: 0.0, y: 0.0, w: 1280.0, h: 720.0 }
+    /// `.None` until Windows tells it. The bar has no place before that, so it does not show.
+    pub screen: Option<Screen> = .None
     pub main_open: bool = true
     pub page: Page = .Home
     pub settings: moustache.store.Settings = moustache.store.Settings {}

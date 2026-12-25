@@ -366,21 +366,13 @@ jobs:
             Stop-Process -Id $one.Id -ErrorAction SilentlyContinue
           }
 
-      - name: Keep the pictures
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: v3-windows-pictures
-          path: ${{ runner.temp }}/pictures
-          if-no-files-found: warn
-          retention-days: 7
-
       # The libraries of the tests go away first, so the installed files must be complete.
       - name: Install, update and remove Moustache
         run: |
           foreach ($file in Get-ChildItem "$env:RUNNER_TEMP\native\*.dll") {
             Remove-Item "$env:SystemRoot\$($file.Name)", "$env:RUNNER_TEMP\$($file.Name)" -ErrorAction SilentlyContinue
           }
+          ./scripts/windows/v3-user-flows.ps1 -Installer (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName -Pictures "$env:RUNNER_TEMP\pictures"
           ./scripts/windows/v3-verify-installer.ps1 -Installer (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName
 
       # The probe only reads settings and lists. This computer has no microphone and perhaps no sound service,
@@ -392,3 +384,12 @@ jobs:
           & "$env:RUNNER_TEMP\probe.exe"
           Write-Host "Services that failed: $LASTEXITCODE"
           exit $LASTEXITCODE
+
+      - name: Keep the pictures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: v3-windows-pictures
+          path: ${{ runner.temp }}/pictures
+          if-no-files-found: warn
+          retention-days: 7

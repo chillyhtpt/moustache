@@ -3,7 +3,7 @@
 ;
 ; Put the files of the program in one folder, and give the full path of that folder:
 ;   makensis -DVERSION=3.0.0 -DPROGRAM=C:\path\to\files -DOUTPUT=C:\path\to\setup.exe moustache.nsi
-; Moustache starts the installer of a new version with "/S /UPDATE" (pkg/app/updates.blood). The installer then waits
+; Moustache starts the installer of a new version with "/UPDATE" (pkg/app/updates.blood). Version 3.1.0 and older also give "/S". The installer then waits
 ; until Moustache ended, installs without questions, and starts Moustache again.
 ; The folder must have Moustache.exe, moustache-cli.exe and the libraries that native_archives in
 ; pkg/speech/catalog.blood gives for Windows, and vcruntime140.dll. The models are not in the installer. Moustache downloads them.
@@ -51,12 +51,21 @@ Var DeleteAppDataCheckboxState
 !define MUI_WELCOMEFINISHPAGE_BITMAP "${V2}\windows\nsis-sidebar.bmp"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Moustache.exe"
 
+; An update has no questions: only the page with the progress shows, and it closes by itself.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipInUpdate
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipInUpdate
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function SkipInUpdate
+  ${If} $IsUpdate = 1
+    Abort
+  ${EndIf}
+FunctionEnd
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -69,6 +78,7 @@ Function .onInit
   ${GetOptions} $R0 "/UPDATE" $R1
   ${IfNot} ${Errors}
     StrCpy $IsUpdate 1
+    SetAutoClose true
   ${EndIf}
 FunctionEnd
 
@@ -116,6 +126,7 @@ FunctionEnd
 Section
   SetShellVarContext current
   ${If} $IsUpdate = 1
+    DetailPrint "Moustache saves your words and closes."
     Call WaitForMoustache
   ${EndIf}
   !insertmacro REMOVE_OLD_PROGRAM

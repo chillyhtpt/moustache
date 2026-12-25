@@ -6,6 +6,8 @@ priv const TRAY_CLASS: str = "MoustacheTray"
 priv const TRAY_MESSAGE: u32 = 0x8010
 /// A second start of Moustache sends this message.
 priv const OPEN_AGAIN: u32 = 0x8011
+/// `Moustache.exe --quit` sends this message.
+priv const END_NOW: u32 = 0x8013
 /// The new look is in the word of this message.
 priv const NEW_LOOK: u32 = 0x8012
 priv const USER_DATA: i32 = -21
@@ -62,6 +64,10 @@ pub fn tray_window(window: u64, message: u32, word: u64, long: i64) -> i64 {
 priv fn tray_message(window: u64, state: u64, message: u32, word: u64, long: i64) -> KeyPath needs { TrayNative } {
     if message == OPEN_AGAIN {
         send_tray_event(state, .Open)
+        return .Swallow
+    }
+    if message == END_NOW {
+        send_tray_event(state, .End)
         return .Swallow
     }
     if message == NEW_LOOK {

@@ -22,6 +22,8 @@ pub enum TrayEvent {
     /// A click on the icon, or a second start of Moustache.
     Open
     Chosen { id: u32 }
+    /// The installer or a script asks Moustache to end.
+    End
 }
 
 pub shareable service NotificationArea {
