@@ -52,8 +52,13 @@ priv fn stop_running(running: std.sync.Mutex<ThreadSlot>) needs { Native } {
 /// Opens a window that is never visible. 0 when Windows refuses.
 priv fn open_window(class: str, procedure: u64) -> u64 needs { Kernel32, User32, Memory } {
     if !(std.os.target() is .Windows) { return 0 }
-    let name = wide_memory(wide(class))
-    defer { let _ = Kernel32.free(name) }
+    let memory = wide_memory(wide(class))
+    // The memory can move, so its handle is not its address. Windows reads the name at the address and keeps a copy.
+    let name = Kernel32.lock(memory)
+    defer {
+        let _ = Kernel32.unlock(memory)
+        let _ = Kernel32.free(memory)
+    }
     let module = Kernel32.module(0)
     let _ = User32.register_class(WindowClass { procedure, module, name })
     User32.create_window(0, wide(class), 0, 0, 0, 0, 0, 0, 0, 0, module, 0)

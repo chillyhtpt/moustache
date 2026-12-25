@@ -66,6 +66,8 @@ pub shareable extern service User32 {
     fn dispatch(message: Message) -> i64 = "DispatchMessageW"
     fn post_message(window: u64, message: u32, word: u64, long: i64) -> i32 = "PostMessageW"
     fn post_thread_message(thread: u32, message: u32, word: u64, long: i64) -> i32 = "PostThreadMessageW"
+    fn start_timer(window: u64, id: u64, ms: u32, entry: u64) -> u64 = "SetTimer"
+    fn stop_timer(window: u64, id: u64) -> i32 = "KillTimer"
     fn icon_from(@ptr png: [u8], bytes: u32, icon: i32, version: u32, width: i32, height: i32, flags: u32) -> u64 = "CreateIconFromResourceEx"
     fn system_icon(module: u64, name: u64) -> u64 = "LoadIconW"
     fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"

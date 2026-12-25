@@ -10,6 +10,10 @@ priv const OPEN_AGAIN: u32 = 0x8011
 priv const END_NOW: u32 = 0x8013
 /// The new look is in the word of this message.
 priv const NEW_LOOK: u32 = 0x8012
+/// `WM_TIMER`
+priv const TIMER: u32 = 0x113
+/// Windows can refuse the icon, for example while it starts. The next try is after this time.
+priv const TRY_AGAIN_MS: u32 = 3_000
 priv const USER_DATA: i32 = -21
 priv const ICON_ADD: u32 = 0
 priv const ICON_CHANGE: u32 = 1
@@ -29,6 +33,8 @@ priv linear struct TrayThread {
     look: TrayLook
     /// The handle of the icon picture.
     icon: u64
+    /// Windows shows the icon.
+    is_there: bool
     /// Windows sends this message when the notification area starts again.
     area_started: u32
     events: std.sync.Sink<TrayEvent>
@@ -74,6 +80,10 @@ priv fn tray_message(window: u64, state: u64, message: u32, word: u64, long: i64
         change_look(window, state, word)
         return .Swallow
     }
+    if message == TIMER {
+        add_icon(window, state)
+        return .Swallow
+    }
     if message == TRAY_MESSAGE {
         match tray_gesture(long) {
             .Some(.Click) => send_tray_event(state, .Open),
@@ -83,7 +93,7 @@ priv fn tray_message(window: u64, state: u64, message: u32, word: u64, long: i64
         return .Swallow
     }
     let area_started = std.hot.try_with_box<TrayThread, u32>(state) { s => s.area_started } ?? 0
-    if message == area_started && message != 0 { let _ = put_icon(window, state, ICON_ADD) }
+    if message == area_started && message != 0 { add_icon(window, state) }
     .Pass
 }
 
@@ -115,6 +125,14 @@ priv fn add_menu_item(menu: u64, item: TrayItem) needs { User32 } {
     }
 }
 
+/// Adds the icon. When Windows refuses, the timer of the window tries again.
+priv fn add_icon(window: u64, state: u64) needs { TrayNative } {
+    if !(std.os.target() is .Windows) { return }
+    let is_there = put_icon(window, state, ICON_ADD) != 0
+    let _ = std.hot.try_with_box_mut<TrayThread, ()>(state) { mut s => s.is_there = is_there }
+    if is_there { let _ = User32.stop_timer(window, 1) } else { let _ = User32.start_timer(window, 1, TRY_AGAIN_MS, 0) }
+}
+
 /// Adds or changes the icon. The answer is 0 when Windows refuses.
 priv fn put_icon(window: u64, state: u64, action: u32) -> i32 needs { TrayNative } {
     if !(std.os.target() is .Windows) { return 0 }
@@ -141,11 +159,12 @@ priv fn run_tray(state: u64) needs { TrayNative, TrayEntries } {
     let window = open_window(TRAY_CLASS, TrayEntries.window().raw())
     let _ = User32.set_window_data(window, USER_DATA, state)
     let _ = std.hot.try_with_box_mut<TrayThread, ()>(state) { mut s => s.area_started = area_started }
-    let shown = window != 0 && put_icon(window, state, ICON_ADD) != 0
-    let answer = if shown { 0 } else { std.num.max(Kernel32.last_error().cast_signed(), 1) }
+    let answer = if window != 0 { 0 } else { std.num.max(Kernel32.last_error().cast_signed(), 1) }
     let _ = std.hot.try_with_box<TrayThread, ()>(state) { s => let _ = s.ready.send(answer) }
+    // Without the icon the window still hears a second start and `--quit`.
+    if window != 0 { add_icon(window, state) }
     let message = Message {}
-    while shown && User32.get_message(mut message, 0, 0, 0) > 0 {
+    while window != 0 && User32.get_message(mut message, 0, 0, 0) > 0 {
         let _ = User32.dispatch(message)
     }
     let _ = Shell32.tray(ICON_DELETE, TrayRecord { window, flags: 0, message: 0, icon: 0, tip: [0; 128] })
@@ -155,11 +174,12 @@ priv fn run_tray(state: u64) needs { TrayNative, TrayEntries } {
 priv fn change_look(window: u64, state: u64, look: u64) needs { TrayNative } {
     let .Some(new) = std.hot.try_box_into_inner<TrayLook>(look) else { return }
     let _ = std.hot.try_with_box_mut<TrayThread, ()>(state) { mut s => s.look = new.clone() }
-    let _ = put_icon(window, state, ICON_CHANGE)
+    let is_there = std.hot.try_with_box<TrayThread, bool>(state) { s => s.is_there } ?? false
+    if is_there { let _ = put_icon(window, state, ICON_CHANGE) }
 }
 
 priv fn release_tray_thread(move owned: TrayThread) {
-    let TrayThread { look: _, icon: _, area_started: _, events, ready } = move owned
+    let TrayThread { look: _, icon: _, is_there: _, area_started: _, events, ready } = move owned
     std.sync.Sink.release(move events)
     std.sync.Sink.release(move ready)
 }
@@ -199,7 +219,7 @@ priv fn send_look(look: TrayLook) needs { Native } fails { SystemError } {
 priv fn start_tray(look: TrayLook, move events: std.sync.Sink<TrayEvent>) -> MessageThread needs { Native } fails { SystemError } {
     let ready: std.sync.Channel<i32> = std.sync.Channel.unbounded<i32>()
     defer std.sync.Channel.release(move ready)
-    let state = match move std.hot.try_box_new_shared<TrayThread>(TrayThread { look: look.clone(), icon: 0, area_started: 0, events: move events, ready: ready.sink() }) {
+    let state = match move std.hot.try_box_new_shared<TrayThread>(TrayThread { look: look.clone(), icon: 0, is_there: false, area_started: 0, events: move events, ready: ready.sink() }) {
         .Ok(handle) => handle,
         .Err(back) => {
             release_tray_thread(move back)
