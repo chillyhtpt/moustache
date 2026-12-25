@@ -14,6 +14,7 @@ Package {
         Dep { name: "moustache.speech", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
         Dep { name: "moustache.platform", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
         Dep { name: "moustache.ui", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "moustache.cli", caps: [.Fs, .Clock, .Stdio, .Env, .Process], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }

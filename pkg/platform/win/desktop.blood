@@ -168,8 +168,8 @@ pub layer moustache.Desktop.Live(): moustache.Desktop needs { Native, std.sys.Cl
     let turn: std.sync.Mutex<PasteTurn> = std.sync.Mutex.new(PasteTurn {})
 
     fn target() -> moustache.Target fails { moustache.DesktopError } { window_with_focus()? }
-    fn paste(target: moustache.Target, text: str) fails { moustache.DesktopError } {
-        turn.with_try { _ => paste_in(target.window, text)? }
+    fn paste(target: moustache.Target, text: str, earlier: moustache.EarlierClipboard) fails { moustache.DesktopError } {
+        turn.with_try { _ => paste_in(target.window, text, earlier)? }
     }
     fn press_enter(target: moustache.Target) fails { moustache.DesktopError } { enter_in(target.window)? }
     fn copy(text: str) fails { moustache.DesktopError } { turn.with_try { _ => let _ = write_clipboard(wide(text))? } }
@@ -185,9 +185,9 @@ priv fn enter_in(window: u64) needs { DesktopNative } fails { moustache.DesktopE
 @derive(Copy)
 priv struct PasteTurn {}
 
-priv fn paste_in(window: u64, text: str) needs { DesktopNative, std.sys.Clock } fails { moustache.DesktopError } {
+priv fn paste_in(window: u64, text: str, earlier: moustache.EarlierClipboard) needs { DesktopNative, std.sys.Clock } fails { moustache.DesktopError } {
     match paste_way(restore_focus(window), window_privilege(window)) {
-        .Paste => provide { PasteBoard.Windows } { paste_and_restore(wide(text))? },
+        .Paste => provide { PasteBoard.Windows } { paste_and_restore(wide(text), earlier)? },
         .CopyOnly(reason) => {
             let _ = write_clipboard(wide(text))?
             fail reason

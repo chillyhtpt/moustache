@@ -117,3 +117,18 @@ test "the JSON of a report has the names of version 2" {
     assert root.field("sampleRate")?.as_u64()? == 16_000
     assert json.contains("\"durationSeconds\":1")
 }
+
+test "Windows gets the formats that Moustache cannot read, and the error has the name of the format" {
+    provide { std.sys.MemFs, moustache.platform.MediaFiles.None } {
+        std.sys.Fs.write("/a.wav", wave_file(16_000, 1, tone(16_000, 1, 200.0, 0.3, 1_000)))?
+        std.sys.Fs.write("/a.mp3", b"ID3 and more bytes than sixteen")?
+        std.sys.Fs.write("/a.txt", b"words")?
+        assert look_at_sound("/a.wav")? is .Moustache
+        assert look_at_sound("/a.mp3")? == .Windows { kind: .Some("MP3") }
+        assert look_at_sound("/a.txt")? == .Windows { kind: .None }
+        assert (try look_at_sound("/no.wav")) is .Err(.FileNotFound { .. })
+        assert speech_of("/a.wav", .Moustache)?.len() == 16_000
+        assert (try speech_of("/a.mp3", .Windows { kind: .Some("MP3") })) is .Err(.UnsupportedSound { kind }) && kind == "MP3"
+        assert (try speech_of("/a.txt", .Windows { kind: .None })) is .Err(.DamagedSound { .. })
+    }
+}

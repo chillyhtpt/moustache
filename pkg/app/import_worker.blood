@@ -1,0 +1,55 @@
+/// The transcript of a sound file that the user chose. It has its own worker, because it can take an hour.
+namespace moustache.app
+
+pub struct ImportJob { pub ticket: Ticket, pub path: str }
+
+/// The number of all imports, in the place of the number of a dictation. The numbers of dictations start at 1.
+pub const IMPORT_NUMBER: u64 = 0
+
+pub bundle Importing = {
+    moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, moustache.platform.MediaFiles, moustache.store.Store, std.sys.Fs, std.sys.Clock
+}
+
+/// Sends the progress to the owner thread, and only when the number changes.
+pub layer ImportProgress.To(news: std.sync.Channel<News>, ticket: Ticket): moustache.cli.Progress {
+    let last: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn report(_stage: moustache.cli.Stage, percent: f64) {
+        let now = std.num.clamp(percent, 0.0, 100.0).to_u64()
+        if last.swap(now, .AcqRel) != now { let _ = news.try_send(.ImportProgress { ticket, percent: now }) }
+    }
+    fn say(_line: str) {}
+}
+
+/// Writes the transcript and the notes to the store. The caller cancels the task to stop it.
+pub fn import_recording(job: ImportJob, news: std.sync.Channel<News>) needs { Importing, moustache.cli.Models } {
+    let result = try {
+        provide { ImportProgress.To(news, job.ticket) } { write_transcript(job.path)? }
+    }
+    let problem: Option<str> = match move result {
+        .Ok(_) => .None,
+        .Err(fault) => .Some(import_problem(fault)),
+    }
+    let _ = news.try_send(.ImportEnded { ticket: job.ticket, problem })
+}
+
+priv fn write_transcript(path: str) needs { Importing, moustache.cli.Models, moustache.cli.Progress } fails { moustache.cli.Fault } {
+    let profile = moustache.cli.load_profile() catch { e => fail .Data(e) }
+    let done = moustache.cli.transcribe(moustache.cli.Request { path: path.clone(), notes: .On }, profile)?
+    let _ = moustache.cli.store_transcription(done, std.sys.Clock.wall()) catch { e => fail .NotSaved(e) }
+}
+
+/// What the user can do about it.
+pub fn import_problem(f: moustache.cli.Fault) -> str {
+    match f {
+        .FileNotFound { .. } => "Moustache cannot open the file. Check that it still exists and that no other program uses it.",
+        .UnsupportedSound { kind } => "Windows cannot read the sound of this $kind file. Save it as MP3, M4A or WAV, and try again.",
+        .DamagedSound { .. } => "This file has no sound that Moustache can read.",
+        .TooLongForMeeting => "The recording is longer than 3 hours. Divide it into shorter files.",
+        .ModelMissing(_) | .Speech(.ModelMissing) => "A model is missing. Download the models in Settings.",
+        .Speech(.Cancelled) => "The import was cancelled.",
+        .Speech(_) => "The recognizer stopped with an error. Try again.",
+        .Data(e) | .NotSaved(e) => "Moustache could not save the transcript. ${moustache.ui.advice(e)}",
+        _ => "The import stopped with an error. Try again.",
+    }
+}

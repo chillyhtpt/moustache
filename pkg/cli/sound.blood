@@ -1,4 +1,4 @@
-/// Sound files. WAV and FLAC are read in Blood. Each other format gives its name and what to do.
+/// Sound files. Moustache reads WAV and FLAC itself. Windows reads each other format, or its name shows in the error.
 namespace moustache.cli
 
 /// Decoded FLAC sound can use this much memory. It is 5 hours of stereo sound at 48 kHz.
@@ -29,9 +29,42 @@ pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
     std.sys.Fs.read(path) catch { _ => fail .FileNotFound { path: path.clone() } }
 }
 
+/// Who can read a file.
+@derive(Eq)
+pub enum Reader {
+    Moustache
+    /// `kind` is the name of the format, when Moustache knows it.
+    Windows { kind: Option<str> }
+}
+
+/// Reads only the start, because a video can be very large.
+pub fn look_at_sound(path: str) -> Reader needs { std.sys.Fs } fails { Fault } {
+    let start = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.read_at(file, 0, 16, mut start)?
+    } catch { _ => fail .FileNotFound { path: path.clone() } }
+    let bytes = start.view_of()
+    if is_wave(bytes) || is_flac(bytes) { .Moustache } else { .Windows { kind: known_format(bytes) } }
+}
+
+/// The complete sound of a file as the recognizers take it.
+pub fn speech_of(path: str, reader: Reader) -> Vec<f32> needs { moustache.platform.MediaFiles, std.sys.Fs } fails { Fault } {
+    let .Windows { kind } = reader else { return decode_sound(read_file(path)?)?.for_speech() }
+    moustache.platform.MediaFiles.decode(path) catch {
+        moustache.platform.MediaError.Cancelled => fail .Speech(.Cancelled),
+        moustache.platform.MediaError.Damaged => fail .DamagedSound { detail: "the file is not complete." },
+        moustache.platform.MediaError.NoDecoder => if kind is .Some(name) { fail .UnsupportedSound { kind: name.clone() } } else { fail .DamagedSound { detail: "the format is not known. Use a WAV or FLAC file." } },
+    }
+}
+
+priv fn is_wave(file: [u8]) -> bool { has_at(file, 0, "RIFF") && has_at(file, 8, "WAVE") }
+priv fn is_flac(file: [u8]) -> bool { has_at(file, 0, "fLaC") }
+
 pub fn decode_sound(file: [u8]) -> Sound fails { Fault } {
-    if has_at(file, 0, "RIFF") && has_at(file, 8, "WAVE") { return decode_wave(file)? }
-    if has_at(file, 0, "fLaC") { return decode_flac(file)? }
+    if is_wave(file) { return decode_wave(file)? }
+    if is_flac(file) { return decode_flac(file)? }
     if known_format(file) is .Some(kind) { fail .UnsupportedSound { kind } }
     fail .DamagedSound { detail: "the format is not known. Use a WAV or FLAC file." }
 }

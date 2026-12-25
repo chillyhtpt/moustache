@@ -16,12 +16,12 @@ fn draw_host_bar(h: Host, mut v: ui.View<Msg>) { draw_bar(h.state, mut v) }
 struct Stage { host: Host, window: Window, scene: ui.Scene<Msg>, shell: ui.FakeShell }
 
 fn stage(move state: State, window: Window) -> Stage {
-    let size = match window { .Main => Extent { w: 1_040.0, h: 720.0 }, .Bar => state.bar_extent() }
+    let size = match window { .Main => Extent { w: 1_120.0, h: 760.0 }, .Bar => state.bar_extent() }
     sized_stage(move state, window, size)
 }
 
 fn sized_stage(move state: State, window: Window, size: Extent) -> Stage {
-    let s = Stage { host: Host { state }, window, scene: ui.Scene.open<Msg>(1_024, size.w, size.h), shell: ui.FakeShell {} }
+    let s = Stage { host: Host { state }, window, scene: ui.Scene.open<Msg>(4_096, size.w, size.h), shell: ui.FakeShell {} }
     s.scene.prefer(.Instant)
     s.step()
     s
@@ -149,11 +149,12 @@ fn point(text: str, source: i64) -> moustache.store.AiNote {
     moustache.store.AiNote { kind: .Point, text: text.clone(), sources: [moustache.store.SegmentId { raw: source }] }
 }
 
-/// A state after setup, with the entries that the store gave.
+/// A state after setup, with the entries that the store gave: each kind in its own list.
 fn ready(move entries: Vec<moustache.store.Entry>) -> State {
     let s = State { settings: moustache.store.Settings { setup: .Finished }, clock: Clock { now: moment(0) }, download: .Ready }
     let _ = s.start()
-    let _ = s.update(.TimelineLoaded { turn: 1, entries })
+    let _ = s.update(.TimelineLoaded { list: .Dictations, turn: 1, entries: [e.clone() for e in entries if e.content is .Dictation(_)] })
+    let _ = s.update(.TimelineLoaded { list: .Meetings, turn: 1, entries: [e.clone() for e in entries if e.content is .Meeting(_)] })
     let _ = s.update(.WordsLoaded { terms: [], snippets: [], rules: [] })
     s
 }
@@ -161,6 +162,7 @@ fn ready(move entries: Vec<moustache.store.Entry>) -> State {
 /// The same state with this meeting open.
 fn in_meeting(move record: moustache.store.Meeting) -> State {
     let s = ready([met(7)])
+    s.page = .Meetings
     let _ = s.update(.Open(id_of(7)))
     let _ = s.update(.MeetingLoaded { id: id_of(7), record })
     s

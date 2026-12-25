@@ -10,6 +10,32 @@ test "the data is there after the next start" {
     }
 }
 
+test "another program can use the file while Moustache rests" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("rest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${std.r#test.TempDir.path(tmp)}/moustache3.db"
+        provide { Store.Live(.File(file.clone())) } {
+            let _ = Store.add_dictation(spoken("first"), at(10))?
+            Store.rest()
+            Store.rest()
+            provide { Store.Live(.File(file.clone())) } {
+                assert shown(Store.timeline(find("first"))?) == ["first"]
+                let _ = Store.add_dictation(spoken("second"), at(20))?
+            }
+            assert shown(Store.timeline(find("second"))?) == ["second"]
+        }
+    }
+}
+
+test "the data in memory stays there after a rest" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.add_dictation(spoken("here"), at(10))?
+        Store.rest()
+        assert shown(Store.timeline(find("here"))?) == ["here"]
+    }
+}
+
 test "another SQLite finds no error in the file" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("integrity")?

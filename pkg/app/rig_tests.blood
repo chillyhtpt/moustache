@@ -21,9 +21,11 @@ struct Rig {
     /// Work for the owner thread that has no other effect here.
     passed_keys: u64 = 0
     has_quit: bool = false
+    deleted_models: Vec<moustache.ui.ModelPart> = []
+    looks_for_updates: u64 = 0
 }
 
-bundle World = { Computer, Recording, Speech, Meetings, Switch, std.sys.Process, std.sys.Clock.TestControl }
+bundle World = { Computer, Recording, Speech, Meetings, FileWork, moustache.platform.MediaFiles, Switch, std.sys.Process, std.sys.Clock.TestControl }
 
 fn test_folders() -> moustache.platform.Folders { moustache.platform.Folders { root: "/m", models: "/m/models", data: "/m/data", recovery: "/m/recovery" } }
 
@@ -84,8 +86,21 @@ fn Rig.carry(mut r: Rig, move work: Work) needs { World } {
         .Scribe(job) => r.take_all(r.scribe.work(move job)),
         .PassKey => r.passed_keys += 1,
         .Quit => r.has_quit = true,
-        .InstallModels | .LookForUpdate | .RunInstaller(_) | .SaveReport { .. } | .Keys(_) | .ToggleStart => (),
+        .File(job) => r.take_all(do_file(move job)),
+        .Import(job) => r.import(move job),
+        .DeleteModel(part) => { r.deleted_models.push(part); r.take(.ModelsAre(Models { gemma: !(part is .Gemma), parakeet: !(part is .Parakeet), speakers: !(part is .Speakers) })) },
+        .LookForUpdate => r.looks_for_updates += 1,
+        .InstallModels | .RunInstaller(_) | .SaveReport { .. } | .Keys(_) | .ToggleStart => (),
     }
+}
+
+/// An import does its complete work at once.
+fn Rig.import(mut r: Rig, move job: ImportJob) needs { World } {
+    if Switch.is_stopped(.Some(job.ticket)) { return }
+    let news = std.sync.Channel.unbounded<News>()
+    provide { moustache.cli.Models.Fixed([.Gemma, .Parakeet, .Segmentation, .Voiceprint]) } { import_recording(job, news) }
+    loop { match move news.try_recv() { .Ok(item) => r.take(move item), .Err(_) => break } }
+    std.sync.Channel.release(move news)
 }
 
 fn Rig.follow_listener(mut r: Rig, move news: Vec<News>, move pages: Vec<ScribeJob>) needs { World } {

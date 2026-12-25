@@ -101,9 +101,12 @@ pub shareable service Store {
     fn save_settings(s: Settings) fails { Error }
     /// Copies the data of version 2 one time. Never changes the file at `path`.
     fn import_v2(path: str, now: std.time.Timestamp) -> ImportResult fails { Error }
+    /// Gives the file free, so another program can use it. The next call opens it again.
+    fn rest()
 }
 
-/// Opens or creates the file, and closes it at the end of the `provide` block. Only one process can use a file.
+/// Opens or creates the file, and closes it at the end of the `provide` block. On Windows only one
+/// process can use the file at a time. A process that works for a long time must call `rest` between its work.
 /// `.Memory` runs the same statements without a file, so a test with it tests the real queries.
 pub layer Store.Live(place: Place): Store needs { std.sys.Fs } fails { Error } {
     let conn: std.sync.Mutex<Connection> = connect(place)?
@@ -166,4 +169,5 @@ pub layer Store.Live(place: Place): Store needs { std.sys.Fs } fails { Error } {
     fn settings() -> Settings fails { Error } { conn.with_try { mut c => load_settings(mut c)? } }
     fn save_settings(s: Settings) fails { Error } { conn.with_try { mut c => save_settings(mut c, s)? } }
     fn import_v2(path: str, now: std.time.Timestamp) -> ImportResult fails { Error } { conn.with_try { mut c => import_v2(mut c, path, now)? } }
+    fn rest() { conn.with { mut c => give_free(mut c) } }
 }

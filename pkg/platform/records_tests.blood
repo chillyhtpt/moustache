@@ -13,6 +13,7 @@ priv shareable extern service RecordBytes {
     fn wave(@ptr mut to: [u8], from: WaveFormat, bytes: u64) -> u64 = "memcpy"
     fn property_key(@ptr mut to: [u8], from: PropertyKey, bytes: u64) -> u64 = "memcpy"
     fn property(@ptr mut to: [u8], from: PropertyValue, bytes: u64) -> u64 = "memcpy"
+    fn dialog(@ptr mut to: [u8], from: DialogRecord, bytes: u64) -> u64 = "memcpy"
     fn point(@ptr mut to: [u8], from: ScreenPoint, bytes: u64) -> u64 = "memcpy"
 }
 
@@ -135,6 +136,20 @@ test "PropertyValue is PROPVARIANT" {
         let b = Vec.filled<u8>(24, 0)
         let _ = RecordBytes.property(mut b, PropertyValue { kind: 1, value: 2, value_2: 3 }, 24)
         assert fields_are_at(b, [0, 8, 16])
+    }
+}
+
+test "DialogRecord is OPENFILENAMEW" {
+    assert std.mem.size_of<DialogRecord>() == 152
+    provide { RecordBytes } {
+        let b = Vec.filled<u8>(152, 0)
+        let record = DialogRecord {
+            size: 1, owner: 2, module: 3, filter: 4, own_filter: 5, own_filter_units: 6, filter_index: 7, path: 8, path_units: 9, name: 10
+            name_units: 11, folder: 12, title: 13, flags: 14, name_at: 15, extension_at: 16, extension: 17, data: 18, hook: 19, template: 20
+            reserved: 21, reserved_2: 22, flags_ex: 23
+        }
+        let _ = RecordBytes.dialog(mut b, record, 152)
+        assert fields_are_at(b, [0, 8, 16, 24, 32, 40, 44, 48, 56, 64, 72, 80, 88, 96, 100, 102, 104, 112, 120, 128, 136, 144, 148])
     }
 }
 

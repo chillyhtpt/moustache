@@ -1,7 +1,7 @@
 /// One window with example data: `pictures PAGE light|dark --headless-render FILE.png --frames 20`.
 namespace moustache.pictures
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env } {
     let wanted = std.sys.Env.arg(0) ?? "home"
     let theme: ui.tokens.Theme = if std.sys.Env.arg(1) == .Some("dark") { .Dark } else { .Light }
     let is_small = std.sys.Env.arg(2) == .Some("small")

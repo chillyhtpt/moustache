@@ -40,7 +40,7 @@ test "a short line in another language is a language switch" {
 test "one engine is measured against the reference" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, Engines.Ready, Recognizer.Scripted(["de leen is leeg"], .None), Polisher.LastLine
-        Speakers.Scripted([]), Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet), std.sys.Stdio.Capture
+        Speakers.Scripted([]), Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None, std.sys.Stdio.Capture
     } {
         write_bench_files()?
         let raw = measure_engine(bench_options(["--engine", "gemma", "--transcript-out", "/t.md"])?, .Gemma)?
@@ -66,7 +66,7 @@ test "the folder of an online meeting has two sides" {
 }
 
 test "an engine that is not installed is skipped and the summary has all runs" {
-    provide { std.sys.MemFs, Process.Exits(3), std.sys.Clock.Test, std.sys.Stdio.Capture, Progress.Lines(.Quiet) } {
+    provide { std.sys.MemFs, Process.Exits(3), std.sys.Clock.Test, std.sys.Stdio.Capture, Progress.Lines(.Quiet), moustache.platform.MediaFiles.None } {
         write_bench_files()?
         let rows = compare(bench_options([])?, test_home())?
         assert [r.setup.clone() for r in rows] == ["1-parakeet", "2-parakeet-dict", "3-gemma", "4-gemma-dict"]
@@ -78,7 +78,7 @@ test "an engine that is not installed is skipped and the summary has all runs" {
 }
 
 test "a run that fails tells where its log is" {
-    provide { std.sys.MemFs, Process.Exits(1), std.sys.Clock.Test, std.sys.Stdio.Capture, Progress.Lines(.Quiet) } {
+    provide { std.sys.MemFs, Process.Exits(1), std.sys.Clock.Test, std.sys.Stdio.Capture, Progress.Lines(.Quiet), moustache.platform.MediaFiles.None } {
         write_bench_files()?
         let rows = compare(bench_options([])?, test_home())?
         assert rows[0].outcome is .Failed { note } && note == "Exit status 1. See 1-parakeet.stderr.log."

@@ -56,34 +56,79 @@ test "setup goes back one step" {
     assert s.settings.setup is .Key
 }
 
-test "the settings page has one open part and hides rare options" {
+priv fn in_section(section: Section) -> State {
     let s = ready([])
     s.page = .Settings
-    let shown = stage(move s, .Main)
+    s.settings_page.section = section
+    s
+}
+
+test "the settings have a menu, and one part shows" {
+    let shown = stage(in_section(.Dictation), .Main)
     assert shown.shows("Dictation key")
-    assert !shown.shows("Time before a hold counts")
-    assert shown.press("More options")
     assert shown.shows("Time before a hold counts")
-    assert shown.press("Fewer options")
-    assert shown.press("Meetings")
+    assert shown.press("Meetings settings")
     assert !shown.shows("Dictation key")
     assert shown.shows("Offer notes when a call starts")
 }
 
 test "each setting has its place on the page one time" {
     let all: Vec<Setting> = []
-    for section in Section.values() { for list in [section.first(), section.more()] { for one in list { all.push(one) } } }
+    for section in Section.values() { for group in section.groups() { for one in group.settings { all.push(one) } } }
     assert all.len() == Setting.values().len()
     for one in Setting.values() { assert all.contains(one) }
 }
 
 test "a switch saves the complete settings" {
-    let s = ready([])
-    s.page = .Settings
-    let shown = stage(move s, .Main)
+    let shown = stage(in_section(.Dictation), .Main)
     assert shown.press("Remove filler words")
     assert !shown.host.state.settings.speech.remove_fillers
     assert shown.host.sent == [.SaveSettings(shown.host.state.settings.clone())]
+}
+
+test "a list of choices opens, saves the choice, and closes with Escape" {
+    let shown = stage(in_section(.Dictation), .Main)
+    assert !shown.has("Dutch")
+    assert shown.press("Automatic")
+    assert shown.press("Dutch")
+    assert shown.host.state.settings.speech.language == .Some("nl")
+    shown.key(.Escape)
+    assert shown.host.state.settings_page.menu is .None
+}
+
+test "a key that Windows does not give has its next step" {
+    let state = in_section(.Dictation)
+    let _ = state.update(.KeyIs(.Failed))
+    let shown = stage(move state, .Main)
+    assert shown.shows("Windows does not give the key to Moustache.")
+    assert shown.press("Try again")
+    assert shown.host.sent == [.RetryKey]
+}
+
+test "the microphone test ends when the user leaves" {
+    let s = in_section(.Dictation)
+    assert s.update(.TestMicrophone) == [.TestMicrophone]
+    assert s.update(.Go(.Home)) == [.StopMicrophoneTest]
+    assert s.update(.Go(.Settings)) == []
+}
+
+test "a voice gets another name" {
+    let s = in_section(.Voices)
+    let id = moustache.store.VoiceId { raw: 3 }
+    s.settings_page.voices = [moustache.store.Voice { id, name: "Speaker", owner: .Other, samples: 1, changed_at: moment(0) }]
+    let _ = s.update(.EditVoice(id))
+    let _ = s.update(.EditVoiceName(" Anna "))
+    assert s.update(.SaveVoiceName) == [.RenameVoice { id, name: "Anna" }]
+    assert s.settings_page.voices[0].name == "Anna"
+}
+
+test "only installed models can be deleted, and missing ones have a download" {
+    let state = in_section(.Models)
+    let _ = state.update(.InstalledAre(Installed { gemma: true }))
+    let shown = stage(move state, .Main)
+    assert shown.press("Delete")
+    assert shown.press("Download the missing models")
+    assert shown.host.sent == [.DeleteModel(.Gemma), .Download]
 }
 
 test "a time stops at its limits" {
@@ -94,10 +139,7 @@ test "a time stops at its limits" {
 }
 
 test "a report is saved only after the user sees it and selects Save" {
-    let s = ready([])
-    s.page = .Settings
-    s.settings_page.open = .Some(.Help)
-    let shown = stage(move s, .Main)
+    let shown = stage(in_section(.Help), .Main)
     assert shown.press("Prepare a report")
     let _ = shown.host.state.update(.ReportReady("PREVIEW_TEXT_MARKER"))
     shown.scene.invalidate()
@@ -118,7 +160,7 @@ test "crash dumps are off, and a change makes a new preview" {
 
 priv fn words_with_all() -> State {
     let s = ready([])
-    s.page = .Words
+    s.page = .Dictionary
     let _ = s.update(.WordsLoaded {
         terms: [moustache.text.Term { id: 3, text: "Daisugi", misheard: .Some("dai sugi") }]
         snippets: [moustache.text.Snippet { id: 4, trigger: "my address", expansion: "Main Street 1" }]
@@ -130,42 +172,85 @@ priv fn words_with_all() -> State {
 test "a new term is saved without outer spaces" {
     let s = words_with_all()
     let _ = s.update(.EditTerm(" Hoofddorp "))
-    let sent = s.update(.AddTerm)
-    assert sent == [.SaveTerm(moustache.text.Term { text: "Hoofddorp" }), .LoadWords]
-    assert s.words.term == ""
+    let sent = s.update(.SaveTerm)
+    assert sent[0] == .SaveTerm(moustache.text.Term { text: "Hoofddorp" })
+    assert s.words.term == TermDraft {}
+}
+
+test "a term changes with its own id" {
+    let s = words_with_all()
+    let _ = s.update(.ChangeTerm(3))
+    let _ = s.update(.EditTerm("Daisugi BV"))
+    assert s.update(.SaveTerm)[0] == .SaveTerm(moustache.text.Term { id: 3, text: "Daisugi BV", misheard: .Some("dai sugi") })
+}
+
+test "a search finds a term by its text and by what Moustache hears" {
+    let s = words_with_all()
+    for (wanted, count) in [("SUGI", 1u64), ("dai s", 1), ("other", 0), ("", 1)] {
+        let _ = s.update(.SearchTerms(wanted.clone()))
+        assert s.words.found_terms().len() == count
+    }
+}
+
+test "suggested words become terms one by one" {
+    let s = words_with_all()
+    let _ = s.update(.Suggested(["Splunk", "Anna"]))
+    assert s.update(.AddSuggested("Splunk")) == [.SaveTerm(moustache.text.Term { text: "Splunk" })]
+    assert s.words.suggested == ["Anna"]
 }
 
 test "an empty term, snippet or rule is not saved" {
     let s = words_with_all()
-    assert s.update(.AddTerm) == []
-    assert s.update(.AddSnippet) == []
+    assert s.update(.SaveTerm) == []
+    assert s.update(.SaveSnippet) == []
     assert s.update(.AddRule(.Domain)) == []
 }
 
 test "a deleted term comes back with one action" {
     let s = words_with_all()
-    assert s.update(.DeleteTerm(0))[0] == .DeleteTerm(3)
+    assert s.update(.DeleteTerm(3))[0] == .DeleteTerm(3)
     assert s.words.terms.is_empty()
     assert s.update(.UndoNote)[0] == .SaveTerm(moustache.text.Term { text: "Daisugi", misheard: .Some("dai sugi") })
 }
 
-test "each part of the words page shows its entries" {
+test "a snippet can have more lines and the date" {
+    let s = words_with_all()
+    let _ = s.update(.EditTrigger("my sign off"))
+    let _ = s.update(.EditExpansion { at: 0, text: "Kind regards," })
+    assert s.update(.NextExpansion { at: 0 }) == [.Focus(expansion_field(1))]
+    let _ = s.update(.InsertField("{{date}}"))
+    let sent = s.update(.SaveSnippet)
+    assert sent[0] == .SaveSnippet(moustache.text.Snippet { trigger: "my sign off", expansion: "Kind regards,\n{{date}}" })
+    assert s.words.snippet == SnippetDraft {}
+}
+
+test "each words page shows its entries" {
     let s = stage(words_with_all(), .Main)
     assert s.shows("Daisugi")
     assert s.press("Snippets")
     assert s.shows("Main Street 1")
-    assert s.press("Tone")
+    assert s.press("Style")
     assert s.shows("Everything else")
-    assert s.press("Applications")
     assert s.shows("mail.example.com")
 }
 
-test "the tone of one activity changes only that activity" {
+test "the fields that an update focuses are on their pages" {
     let s = words_with_all()
-    s.words.part = .Tone
+    assert stage(s.clone(), .Main).scene.control(term_field()) is .Some(_)
+    s.page = .Snippets
     let shown = stage(move s, .Main)
+    assert shown.scene.control(trigger_field()) is .Some(_)
+    assert shown.scene.control(expansion_field(0)) is .Some(_)
+}
+
+test "the style of one activity changes only that activity, and the example follows" {
+    let s = words_with_all()
+    s.page = .Style
+    let shown = stage(move s, .Main)
+    assert shown.shows("hey, can you check the build before lunch?")
     assert shown.press("Concise")
     assert shown.host.state.settings.polish.styles == moustache.text.Styles { work_chat: .Concise }
+    assert !shown.shows("hey, can you check the build before lunch?")
 }
 
 /// Every page and state of the main window.
@@ -177,36 +262,60 @@ priv fn all_states() -> Vec<State> {
     list.note = .Some(Note { text: "Moved to the trash.", undo: .Some(.Untrash(id_of(2))) })
     list.banners = [.Crash { summary: "s", details: "d", open: true }, .SavedAudio, .CallOffer { app: "Teams" }, .Update { version: "3.0.1" }]
     list.download = .Running { done: 1, total: 3 }
-    list.detail = .Dictation(dictated(1, "um hello", "Hello."))
+    list.open_row = .Some(id_of(1))
+    list.stats = moustache.store.Stats { words_today: 1_200, words_total: 1_234_567, dictations_total: 9, seconds_saved: 400_000 }
+    list.import = .Running { file: "a recording with a long name of the weekly plan.mp3", percent: 40 }
     out.push(move list)
+    let deleted_row = ready([moustache.store.Entry { trashed_at: .Some(moment(0)), ..dictated(1, "um hello", "Hello.") }])
+    deleted_row.home.shelf = .Trash
+    deleted_row.import = .Failed { file: "a.mp3", reason: "The file is damaged." }
+    out.push(move deleted_row)
     for error in [moustache.store.Error.Damaged, moustache.store.Error.NotFound] {
         let failed = ready([])
-        failed.timeline.loading = .Failed(error)
+        failed.home.loading = .Failed(error)
+        failed.meetings.loading = .Failed(error)
+        failed.words.loading = .Failed(error)
         failed.detail = .Failed { id: id_of(1), error }
-        out.push(move failed)
+        for page in Page.values() {
+            failed.page = page
+            out.push(failed.clone())
+        }
     }
     let record = moustache.store.Meeting { ai_notes: [point("The date is fixed.", 2)], ..meeting(.Ready, 8) }
     out.push(in_meeting(record.clone()))
     let transcript = in_meeting(record)
     let _ = transcript.update(.Part(.Transcript))
-    let _ = transcript.update(.NameSpeaker(moustache.store.SpeakerId { raw: 2 }))
+    let _ = transcript.update(.NameSpeaker { speaker: moustache.store.SpeakerId { raw: 2 }, segment: moustache.store.SegmentId { raw: 1 } })
     out.push(move transcript)
     let deleted = in_meeting(meeting(.Ready, 2))
-    deleted.timeline.shelf = .Trash
+    deleted.meetings.shelf = .Trash
     out.push(move deleted)
     out.push(in_meeting(meeting(.Recording, 3)))
-    for part in WordsPart.values() {
+    for page in [Page.Dictionary, Page.Snippets, Page.Style] {
         let words = words_with_all()
-        words.words.part = part
+        words.words.suggested = ["Splunk", "Anna"]
+        words.words.term = TermDraft { id: 3, text: "Daisugi" }
+        words.words.snippet = SnippetDraft { id: 4, trigger: "my address", lines: ["Main Street 1", ""] }
+        words.words.unsaved_rule = .Some("r")
+        words.page = page
         out.push(move words)
     }
     for section in Section.values() {
-        let settings = ready([])
-        settings.page = .Settings
-        settings.settings_page.open = .Some(section)
-        settings.settings_page.more = true
+        let settings = in_section(section)
         settings.settings_page.report = .Preview { text: "report", dumps: false }
+        settings.settings_page.key = .Failed
+        settings.settings_page.is_testing = true
+        settings.settings_page.installed = Installed { gemma: true }
+        settings.settings_page.connection = .Failed
+        settings.settings_page.update = .Ready { version: "3.0.1" }
+        settings.settings_page.microphones = ["Headset with a long name (2- USB Audio Device)"]
+        settings.settings_page.voices = [moustache.store.Voice { id: moustache.store.VoiceId { raw: 3 }, name: "Anna", owner: .Other, samples: 1, changed_at: moment(0) }]
         out.push(move settings)
+    }
+    for menu in [Setting.Key, Setting.Microphone, Setting.Language] {
+        let open = in_section(.Dictation)
+        open.settings_page.menu = .Some(menu)
+        out.push(move open)
     }
     out
 }

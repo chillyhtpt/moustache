@@ -194,19 +194,26 @@ priv fn transcript_of(m: moustache.store.Meeting) -> str {
 }
 
 pub fn read_profile(home: Home) -> Profile needs { std.sys.Fs } fails { moustache.store.Error } {
-    provide { moustache.store.Store.Live(home.place()) } {
-        let voices = [
-            moustache.flow.EnrolledVoice {
-                profile: v.voice.raw.to_u64(), name: v.name.clone(), owner: if v.owner is .Me { .User } else { .Other }, print: v.values.clone(),
-            }
-            for v in moustache.store.Store.voiceprints()?
-        ]
-        Profile { terms: moustache.store.Store.terms()?, voices, speech: moustache.store.Store.settings()?.speech }
-    }
+    provide { moustache.store.Store.Live(home.place()) } { load_profile()? }
+}
+
+pub fn load_profile() -> Profile needs { moustache.store.Store } fails { moustache.store.Error } {
+    let voices = [
+        moustache.flow.EnrolledVoice {
+            profile: v.voice.raw.to_u64(), name: v.name.clone(), owner: if v.owner is .Me { .User } else { .Other }, print: v.values.clone(),
+        }
+        for v in moustache.store.Store.voiceprints()?
+    ]
+    Profile { terms: moustache.store.Store.terms()?, voices, speech: moustache.store.Store.settings()?.speech }
+}
+
+pub fn save_transcription(home: Home, t: Transcription, now: std.time.Timestamp) -> i64 needs { std.sys.Fs } fails { moustache.store.Error } {
+    std.sys.Fs.make_dir_all("${home.root}/data") catch { _ => fail .Disk }
+    provide { moustache.store.Store.Live(.File(home.data_file())) } { store_transcription(t, now)?.raw }
 }
 
 /// Saves the transcript and its notes. The sources of the notes are positions in `lines`.
-pub fn save_transcription(home: Home, t: Transcription, now: std.time.Timestamp) -> i64 needs { std.sys.Fs } fails { moustache.store.Error } {
+pub fn store_transcription(t: Transcription, now: std.time.Timestamp) -> moustache.store.EntryId needs { moustache.store.Store } fails { moustache.store.Error } {
     let recording = moustache.store.ImportedRecording {
         title: t.title.clone(), file_name: t.file_name.clone(), mode: .InPerson, duration_ms: t.duration_ms,
         language: t.language.clone(), speakers: t.speakers.clone(),
@@ -218,17 +225,14 @@ pub fn save_transcription(home: Home, t: Transcription, now: std.time.Timestamp)
             for l in t.lines
         ],
     }
-    std.sys.Fs.make_dir_all("${home.root}/data") catch { _ => fail .Disk }
-    provide { moustache.store.Store.Live(.File(home.data_file())) } {
-        let id = moustache.store.Store.save_recording(recording, now)?
-        if t.notes is .Written { points, .. } {
-            let saved = moustache.store.Store.meeting(id)?.segments
-            let notes = [
-                moustache.store.AiNote { kind: p.kind, text: p.text.clone(), sources: [saved[at].id for at in p.sources if at < saved.len()] }
-                for p in points
-            ]
-            moustache.store.Store.replace_ai_notes(id, notes)?
-        }
-        id.raw
+    let id = moustache.store.Store.save_recording(recording, now)?
+    if t.notes is .Written { points, .. } {
+        let saved = moustache.store.Store.meeting(id)?.segments
+        let notes = [
+            moustache.store.AiNote { kind: p.kind, text: p.text.clone(), sources: [saved[at].id for at in p.sources if at < saved.len()] }
+            for p in points
+        ]
+        moustache.store.Store.replace_ai_notes(id, notes)?
     }
+    id
 }

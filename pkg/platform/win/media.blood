@@ -1,0 +1,114 @@
+/// The sound of a media file through Media Foundation. It decodes, mixes to one channel and changes the rate itself.
+/// Some editions of Windows do not have Media Foundation, so its libraries open only when they are needed.
+namespace moustache.platform
+
+priv bundle MediaNative = { Kernel32, Ole32, Memory, Com }
+
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32`
+priv const ONLY_SYSTEM_FOLDER: u32 = 0x800
+priv const MEDIA_VERSION: u32 = 0x0002_0070
+/// `MFSTARTUP_NOSOCKET`
+priv const WITHOUT_NETWORK: u32 = 1
+priv const FIRST_SOUND: u32 = 0xFFFF_FFFD
+priv const ALL_STREAMS: u32 = 0xFFFF_FFFE
+/// `MF_SOURCE_READERF_ERROR` and `MF_SOURCE_READERF_ENDOFSTREAM`
+priv const READ_ERROR: u32 = 1
+priv const END_OF_FILE: u32 = 2
+
+/// `MF_MT_MAJOR_TYPE`
+priv const KEY_MAJOR: Guid = Guid { a: 0x48EB_A18E, b: 0xF8C9, c: 0x4687, d: [0xBF, 0x11, 0x0A, 0x74, 0xC9, 0xF9, 0x6A, 0x8F] }
+/// `MF_MT_SUBTYPE`
+priv const KEY_MINOR: Guid = Guid { a: 0xF7E3_4C9A, b: 0x42E8, c: 0x4714, d: [0xB7, 0x4B, 0xCB, 0x29, 0xD7, 0x2C, 0x35, 0xE5] }
+/// `MFMediaType_Audio`
+priv const MEDIA_SOUND: Guid = Guid { a: 0x7364_7561, b: 0, c: 0x10, d: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71] }
+/// `MFAudioFormat_PCM`
+priv const MEDIA_PCM: Guid = Guid { a: 1, b: 0, c: 0x10, d: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71] }
+/// `MF_MT_AUDIO_NUM_CHANNELS`
+priv const KEY_CHANNELS: Guid = Guid { a: 0x37E4_8BF5, b: 0x645E, c: 0x4C5B, d: [0x89, 0xDE, 0xAD, 0xA9, 0xE2, 0x9B, 0x69, 0x6A] }
+/// `MF_MT_AUDIO_SAMPLES_PER_SECOND`
+priv const KEY_RATE: Guid = Guid { a: 0x5FAE_EAE7, b: 0x0290, c: 0x4C31, d: [0x9E, 0x8A, 0xC5, 0x34, 0xF6, 0x8D, 0x9D, 0xBA] }
+/// `MF_MT_AUDIO_BITS_PER_SAMPLE`
+priv const KEY_BITS: Guid = Guid { a: 0xF2DE_B57F, b: 0x40FA, c: 0x4764, d: [0xAA, 0x33, 0xED, 0x4F, 0x2D, 0x1F, 0xF6, 0x69] }
+/// `MF_MT_AUDIO_BLOCK_ALIGNMENT`
+priv const KEY_FRAME_BYTES: Guid = Guid { a: 0x322D_E230, b: 0x9EEB, c: 0x43BD, d: [0xAB, 0x7A, 0xFF, 0x41, 0x22, 0x51, 0x54, 0x1D] }
+/// `MF_MT_AUDIO_AVG_BYTES_PER_SECOND`
+priv const KEY_BYTES_PER_SECOND: Guid = Guid { a: 0x1AAB_75C8, b: 0xCFEF, c: 0x451C, d: [0xAB, 0x95, 0xAC, 0x03, 0x4B, 0x8E, 0x17, 0x31] }
+
+pub layer MediaFiles.Windows(): MediaFiles needs { Native } {
+    fn decode(path: str) -> Vec<f32> fails { MediaError } { decode_media(path)? }
+}
+
+/// The addresses of the functions of Media Foundation.
+@derive(Copy)
+priv struct MediaCalls { start: u64, stop: u64, new_type: u64, new_reader: u64 }
+
+/// `None` when this Windows does not have Media Foundation.
+priv fn find_media_calls() -> Option<MediaCalls> needs { Kernel32 } {
+    if !(std.os.target() is .Windows) { return .None }
+    let base = Kernel32.load_library(wide("mfplat.dll"), 0, ONLY_SYSTEM_FOLDER)
+    let readers = Kernel32.load_library(wide("mfreadwrite.dll"), 0, ONLY_SYSTEM_FOLDER)
+    if base == 0 || readers == 0 { return .None }
+    let calls = MediaCalls {
+        start: Kernel32.function(base, b"MFStartup\x00"), stop: Kernel32.function(base, b"MFShutdown\x00")
+        new_type: Kernel32.function(base, b"MFCreateMediaType\x00"), new_reader: Kernel32.function(readers, b"MFCreateSourceReaderFromURL\x00")
+    }
+    if calls.start == 0 || calls.stop == 0 || calls.new_type == 0 || calls.new_reader == 0 { .None } else { .Some(calls) }
+}
+
+priv fn decode_media(path: str) -> Vec<f32> needs { MediaNative } fails { MediaError } {
+    let .Some(calls) = find_media_calls() else { fail .NoDecoder }
+    let cookie = start_com() catch { _ => fail .NoDecoder }
+    defer stop_com(cookie)
+    if Com.start_media(calls.start, MEDIA_VERSION, WITHOUT_NETWORK) < 0 { fail .NoDecoder }
+    defer { let _ = Com.stop_media(calls.stop) }
+    let reader = open_media(calls, path) catch { _ => fail .NoDecoder }
+    defer release(reader)
+    let out: Vec<f32> = []
+    while read_media(reader, mut out)? { if std.tasks.scope_cancelled() { fail .Cancelled } }
+    out
+}
+
+/// A reader that gives the first sound of the file as the recognizers need it. Release it.
+priv fn open_media(calls: MediaCalls, path: str) -> u64 needs { MediaNative } fails { SystemError } {
+    let reader: u64 = 0
+    check_result(Com.new_reader(calls.new_reader, wide(path), 0, mut reader))?
+    errdefer release(reader)
+    check_result(Com.select_stream(method(reader, 4), reader, ALL_STREAMS, 0))?
+    check_result(Com.select_stream(method(reader, 4), reader, FIRST_SOUND, 1))?
+    let wanted: u64 = 0
+    check_result(Com.new_media_type(calls.new_type, mut wanted))?
+    defer release(wanted)
+    check_result(Com.set_guid(method(wanted, 24), wanted, KEY_MAJOR, MEDIA_SOUND))?
+    check_result(Com.set_guid(method(wanted, 24), wanted, KEY_MINOR, MEDIA_PCM))?
+    let rate = moustache.SAMPLE_RATE.to_u32()
+    for pair in [(KEY_CHANNELS, 1u32), (KEY_RATE, rate), (KEY_BITS, 16u32), (KEY_FRAME_BYTES, 2u32), (KEY_BYTES_PER_SECOND, rate * 2)] {
+        check_result(Com.set_number(method(wanted, 21), wanted, pair.0, pair.1))?
+    }
+    check_result(Com.set_media_type(method(reader, 7), reader, FIRST_SOUND, 0, wanted))?
+    reader
+}
+
+/// Adds the next piece of sound. `false` at the end of the file.
+priv fn read_media(reader: u64, mut out: Vec<f32>) -> bool needs { Memory, Com } fails { MediaError } {
+    let flags: u32 = 0
+    let sample: u64 = 0
+    if Com.read_sample(method(reader, 9), reader, FIRST_SOUND, 0, 0, mut flags, 0, mut sample) < 0 || flags & READ_ERROR != 0 {
+        release(sample)
+        fail .Damaged
+    }
+    defer release(sample)
+    // Without a sample there is a gap or a change of the stream, and the next call continues.
+    if sample != 0 {
+        let buffer: u64 = 0
+        if Com.object(method(sample, 41), sample, mut buffer) < 0 { fail .Damaged }
+        defer release(buffer)
+        let data: u64 = 0
+        let count: u32 = 0
+        if Com.lock_buffer(method(buffer, 3), buffer, mut data, 0, mut count) < 0 { fail .Damaged }
+        let bytes = Vec.filled<u8>(count.to_u64(), 0)
+        let _ = Memory.read_bytes(mut bytes, data, count.to_u64())
+        let _ = Com.plain(method(buffer, 4), buffer)
+        add_pcm(bytes, mut out)
+    }
+    flags & END_OF_FILE == 0
+}

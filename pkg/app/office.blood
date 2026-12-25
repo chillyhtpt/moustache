@@ -12,21 +12,24 @@ pub struct Lines {
     listen: std.sync.Channel<ListenJob>
     scribe: std.sync.Channel<ScribeJob>
     models: std.sync.Channel<ModelsJob>
+    files: std.sync.Channel<FileJob>
+    imports: std.sync.Channel<ImportJob>
 }
 
 @derive(Copy, Eq, Show)
-priv enum ModelsJob { Find, Install, LookForUpdate }
+priv enum ModelsJob { Find, Install, Delete(moustache.ui.ModelPart), LookForUpdate }
 
 pub fn Lines.open() -> Lines {
     Lines {
         news: std.sync.Channel.unbounded<News>(), sound: std.sync.Channel.unbounded<SoundJob>(), speech: std.sync.Channel.unbounded<SpeechJob>(),
         desk: std.sync.Channel.unbounded<DeskJob>(), data: std.sync.Channel.unbounded<DataJob>(), listen: std.sync.Channel.unbounded<ListenJob>(),
         scribe: std.sync.Channel.unbounded<ScribeJob>(), models: std.sync.Channel.unbounded<ModelsJob>(),
+        files: std.sync.Channel.unbounded<FileJob>(), imports: std.sync.Channel.unbounded<ImportJob>(),
     }
 }
 
 pub fn Lines.release(move lines: Lines) {
-    let Lines { news, sound, speech, desk, data, listen, scribe, models } = move lines
+    let Lines { news, sound, speech, desk, data, listen, scribe, models, files, imports } = move lines
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move sound)
     std.sync.Channel.release(move speech)
@@ -35,6 +38,8 @@ pub fn Lines.release(move lines: Lines) {
     std.sync.Channel.release(move listen)
     std.sync.Channel.release(move scribe)
     std.sync.Channel.release(move models)
+    std.sync.Channel.release(move files)
+    std.sync.Channel.release(move imports)
 }
 
 /// Gives work to its worker. The work that comes back belongs to the owner thread.
@@ -47,6 +52,9 @@ pub fn Lines.hand_out(lines: Lines, move work: Work) -> Option<Work> needs { Swi
         .Data(job) => { let _ = lines.data.try_send(job); .None },
         .Listen(job) => { let _ = lines.listen.try_send(job); .None },
         .Scribe(job) => { let _ = lines.scribe.try_send(job); .None },
+        .File(job) => { let _ = lines.files.try_send(job); .None },
+        .Import(job) => { let _ = lines.imports.try_send(job); .None },
+        .DeleteModel(part) => { let _ = lines.models.try_send(.Delete(part)); .None },
         .InstallModels => { let _ = lines.models.try_send(.Install); .None },
         .LookForUpdate => { let _ = lines.models.try_send(.LookForUpdate); .None },
         .Stop(ticket) => { Switch.stop(ticket); .None },
@@ -68,7 +76,7 @@ priv const MEETING_NS: u64 = 100_000_000
 priv const IDLE_NS: u64 = 1_000_000_000
 priv const REST_NS: u64 = 30_000_000_000
 
-pub bundle Tools = { Recording, Speech, Meetings, moustache.Fetch, moustache.Sha256, moustache.platform.Signature, std.sys.Process, Switch, std.tasks.Tasks }
+pub bundle Tools = { Recording, Speech, Meetings, FileWork, moustache.platform.MediaFiles, moustache.Fetch, moustache.Sha256, moustache.platform.Signature, std.sys.Process, Switch, std.tasks.Tasks }
 
 /// Runs the workers during `body`, and then ends them in the order of their work, so all words reach the store.
 @inline
@@ -82,6 +90,8 @@ pub fn with_workers(lines: Lines, places: Places, body: || -> () from { body }) 
             let desk = fork { desk_worker(lines) }
             let listen = fork { listen_worker(lines, places.meeting) }
             let models = fork { models_worker(lines, places) }
+            let files = fork { files_worker(lines) }
+            let imports = fork { import_worker(lines, places.models) }
             let _ = lines.models.try_send(.Find)
             body()
             Switch.close()
@@ -90,11 +100,15 @@ pub fn with_workers(lines: Lines, places: Places, body: || -> () from { body }) 
             std.sync.Channel.close(lines.desk)
             std.sync.Channel.close(lines.listen)
             std.sync.Channel.close(lines.models)
+            std.sync.Channel.close(lines.files)
+            std.sync.Channel.close(lines.imports)
             std.tasks.Task.join_ok(move sound)
             std.tasks.Task.join_ok(move speech)
             std.tasks.Task.join_ok(move desk)
             std.tasks.Task.join_ok(move listen)
             std.tasks.Task.join_ok(move models)
+            std.tasks.Task.join_ok(move files)
+            std.tasks.Task.join_ok(move imports)
         }
         std.sync.Channel.close(lines.scribe)
         std.tasks.Task.join_ok(move scribe)
@@ -157,6 +171,32 @@ priv fn data_worker(lines: Lines) needs { Tools } {
     loop {
         match move lines.data.recv_timeout(IDLE_NS) {
             .Ok(job) => lines.report(clerk.work(move job)),
+            // The command line and Claude Code can use the file while Moustache does nothing with it.
+            .Err(e) => if e is .Closed { return } else { moustache.store.Store.rest() },
+        }
+    }
+}
+
+/// An open file window ends this worker only when the user closes it.
+priv fn files_worker(lines: Lines) needs { Tools } {
+    loop {
+        match move lines.files.recv_timeout(IDLE_NS) {
+            .Ok(job) => lines.report(do_file(move job)),
+            .Err(e) => if e is .Closed { return },
+        }
+    }
+}
+
+priv fn write_import(lines: Lines, models: str, job: ImportJob) needs { Tools } {
+    provide { moustache.cli.Models.InFolder(models.clone()) } {
+        stoppable(.Some(job.ticket)) { import_recording(job, lines.news) }
+    }
+}
+
+priv fn import_worker(lines: Lines, models: str) needs { Tools } {
+    loop {
+        match move lines.imports.recv_timeout(IDLE_NS) {
+            .Ok(job) => write_import(lines, models, job),
             .Err(e) => if e is .Closed { return },
         }
     }
@@ -212,6 +252,7 @@ priv fn models_worker(lines: Lines, places: Places) needs { Tools } {
     loop {
         match lines.models.recv_timeout(IDLE_NS) {
             .Ok(.Find) => lines.report([.ModelsAre(find_models(places.models))]),
+            .Ok(.Delete(part)) => lines.report(delete_model(part, places.models)),
             .Ok(.Install) => install(lines, places.models),
             .Ok(.LookForUpdate) => look(lines, places.updates),
             .Err(e) => if e is .Closed { return },

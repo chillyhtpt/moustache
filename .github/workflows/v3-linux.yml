@@ -59,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           blood pkg fetch
-          for p in core text flow platform speech store ui app cli; do blood check "pkg/$p"; blood lint "pkg/$p"; done
+          for p in core text flow platform speech store ui app cli pictures; do blood check "pkg/$p"; blood lint "pkg/$p"; done
 
       - name: Test
         env:

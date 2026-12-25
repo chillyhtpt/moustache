@@ -6,13 +6,12 @@ priv fn main_stage(move state: State) -> Stage { stage(move state, .Main) }
 
 priv fn with_open_dictation(heard: str, written: str) -> State {
     let s = ready([dictated(1, heard, written)])
-    let _ = s.update(.Open(id_of(1)))
-    let _ = s.update(.EntryLoaded(dictated(1, heard, written)))
+    let _ = s.update(.ToggleRow(id_of(1)))
     s
 }
 
-test "the main window has exactly three destinations" {
-    assert [page.label() for page in Page.values()] == ["Timeline", "Words", "Settings"]
+test "the menu has a place for each page" {
+    assert [page.label() for page in Page.values()] == ["Home", "Meetings", "Dictionary", "Snippets", "Style", "Settings"]
     let s = main_stage(ready([]))
     for page in Page.values() {
         assert s.press(page.label())
@@ -20,73 +19,101 @@ test "the main window has exactly three destinations" {
     }
 }
 
-test "dictations and meetings are in one list with the day above them" {
-    let s = main_stage(ready([dictated(1, "hello", "Hello."), met(7)]))
-    assert s.shows("Hello.")
-    assert s.shows("Weekly plan")
-    assert s.shows("Today")
+test "home has the numbers, the test field, the import and the dictations with their day" {
+    let state = ready([dictated(1, "hello", "Hello."), met(7)])
+    let _ = state.update(.StatsAre(moustache.store.Stats { words_today: 412, words_total: 12_480, dictations_total: 90, seconds_saved: 12_000 }))
+    let s = main_stage(move state)
+    for text in ["412", "12,480", "3 h 20 min", "Today", "Hello."] { assert s.shows(text) }
+    assert s.has("Test field")
+    assert !s.shows("Weekly plan")
+    assert s.press("Import a recording")
+    assert s.host.sent == [.ImportRecording]
+}
+
+test "numbers and times are easy to read" {
+    assert [grouped(n) for n in [0u64, 999, 1_000, 1_005, 12_480, 3_000_042]] == ["0", "999", "1,000", "1,005", "12,480", "3,000,042"]
+    assert [spent(n) for n in [45u64, 750, 12_000]] == ["45 s", "12 min", "3 h 20 min"]
+}
+
+test "the numbers of today start again on a new day" {
+    let s = ready([])
+    assert s.update(.Tick(Clock { now: moment(-60) })) == []
+    let tomorrow = Clock { now: moment(-86_400) }
+    assert s.update(.Tick(tomorrow)) == [.LoadStats { day_start: tomorrow.day_start() }]
 }
 
 test "a search waits for a pause in the typing" {
     let s = ready([])
-    let first = s.update(.Search("bud"))
-    let _ = s.update(.Search("budget"))
+    let first = s.update(.Search { list: .Dictations, text: "bud" })
+    let _ = s.update(.Search { list: .Dictations, text: "budget" })
     assert loads(first) == 0
-    assert loads(s.update(.SearchPause(2))) == 0
-    let sent = s.update(.SearchPause(3))
+    assert loads(s.update(.SearchPause { list: .Dictations, turn: 2 })) == 0
+    let sent = s.update(.SearchPause { list: .Dictations, turn: 3 })
     assert sent.len() == 1
-    assert sent[0] is .LoadTimeline { query, .. } && query.text == "budget"
+    assert sent[0] is .LoadTimeline { query, .. } && query.text == "budget" && query.only == .Some(.Dictations)
+}
+
+test "a search in one list does not change the other list" {
+    let s = ready([dictated(1, "a", "A"), met(7)])
+    let _ = s.update(.Search { list: .Meetings, text: "budget" })
+    assert s.home.search == ""
+    assert s.meetings.search == "budget"
+    let _ = s.update(.TimelineLoaded { list: .Dictations, turn: 1, entries: [] })
+    assert s.meetings.entries.len() == 1
 }
 
 test "a late answer to an old search does not show" {
     let s = ready([dictated(1, "a", "A")])
-    let _ = s.update(.Search("b"))
-    let _ = s.update(.TimelineLoaded { turn: 1, entries: [] })
-    assert s.timeline.entries.len() == 1
+    let _ = s.update(.Search { list: .Dictations, text: "b" })
+    let _ = s.update(.TimelineLoaded { list: .Dictations, turn: 1, entries: [] })
+    assert s.home.entries.len() == 1
 }
 
-test "the list asks for older entries near its end, one time" {
+test "older entries come below the others, and one answer counts one time" {
     let s = ready(many(50))
-    let first = s.update(.Scroll(.Rows(20)))
-    let second = s.update(.Scroll(.Rows(1)))
-    assert loads(first) == 1
-    assert loads(second) == 0
-    let _ = s.update(.TimelineLoaded { turn: 2, entries: [dictated(60, "b", "B")] })
-    assert s.timeline.entries.len() == 51
+    assert loads(s.update(.ShowOlder(.Dictations))) == 1
+    assert loads(s.update(.ShowOlder(.Dictations))) == 0
+    let _ = s.update(.TimelineLoaded { list: .Dictations, turn: 2, entries: [dictated(60, "b", "B")] })
+    assert s.home.entries.len() == 51
+    assert s.home.entries[50].id == id_of(60)
+    assert loads(s.update(.ShowOlder(.Dictations))) == 0
 }
 
-test "an empty timeline, an empty search and an empty trash say different things" {
+test "an empty list, an empty search and an empty trash say different things" {
     let s = ready([])
-    assert main_stage(s.clone()).shows("Speak in any application")
-    s.timeline.search = "budget"
+    assert main_stage(s.clone()).shows("There are no dictations yet")
+    s.home.search = "budget"
     assert main_stage(s.clone()).shows("Nothing found")
-    s.timeline.search = ""
-    s.timeline.shelf = .Trash
-    assert main_stage(move s).shows("The trash is empty")
+    s.home.search = ""
+    s.home.shelf = .Trash
+    assert main_stage(s.clone()).shows("The trash is empty")
+    s.page = .Meetings
+    assert main_stage(move s).shows("There are no meetings yet")
 }
 
-test "the timeline shows that it loads, and an error with its next step" {
+test "a list shows that it loads, and an error with its next step" {
     let s = ready([])
-    s.timeline.loading = .Waiting
+    s.home.loading = .Waiting
     assert main_stage(s.clone()).shows("Loading")
-    s.timeline.loading = .Failed(.DiskFull)
+    s.home.loading = .Failed(.DiskFull)
     let failed = main_stage(move s)
     assert failed.shows("The disk is full. Free some space and try again.")
     assert failed.press("Try again")
-    assert loads(failed.host.sent) == 1
+    assert loads(failed.host.sent) == 2
 }
 
-test "a dictation shows the final words above the words as heard" {
-    let s = main_stage(with_open_dictation("um send the plan", "Send the plan."))
-    let heard = s.top_of("um send the plan") ?? 0.0
-    let title = s.top_of("As heard") ?? 0.0
-    assert title > 0.0
-    assert heard > title
+test "Details shows the words as heard below the final words" {
+    let s = main_stage(ready([dictated(1, "um send the plan", "Send the plan.")]))
+    assert !s.shows("um send the plan")
+    assert s.press("Details")
+    assert (s.top_of("um send the plan") ?? 0.0) > (s.top_of("Send the plan.") ?? 9_999.0)
+    assert s.press("Less")
+    assert !s.shows("um send the plan")
 }
 
 test "the words as heard come back with one action, and one more action takes that back" {
     let s = main_stage(with_open_dictation("um send the plan", "Send the plan."))
-    assert s.press("Use these words")
+    assert s.press("Use the words as heard")
     assert s.host.sent.contains(.SetWords { id: id_of(1), text: "um send the plan" })
     assert s.press("Undo")
     assert s.host.sent.contains(.SetWords { id: id_of(1), text: "Send the plan." })
@@ -101,10 +128,10 @@ test "a dictation can be copied and pasted again" {
 }
 
 test "a deleted entry goes to the trash and has an undo" {
-    let s = main_stage(with_open_dictation("send it", "Send it."))
-    assert s.press("Move to trash")
+    let s = main_stage(ready([dictated(1, "send it", "Send it.")]))
+    assert s.press("Delete")
     assert s.host.sent.contains(.Trash(id_of(1)))
-    assert s.host.state.timeline.entries.is_empty()
+    assert s.host.state.home.entries.is_empty()
     assert s.press("Undo")
     assert s.host.sent.contains(.Untrash(id_of(1)))
 }
@@ -137,14 +164,16 @@ test "a call never records before the user accepts" {
     assert s.update(.AcceptBanner) == [.StartMeeting(.OnlineCall)]
 }
 
-test "the keyboard reaches the pages, scrolls and closes" {
-    let s = main_stage(with_open_dictation("send it", "Send it."))
+test "the keyboard reaches the pages and closes a meeting" {
+    let s = main_stage(in_meeting(meeting(.Ready, 2)))
     s.key(.Escape)
     assert s.host.state.detail is .Nothing
-    s.key(.Char { ch: '3' }, ui.Mods { cmd: true })
+    s.key(.Char { ch: '1' }, ui.Mods { cmd: true })
+    assert s.host.state.page is .Home
+    s.key(.Char { ch: '5' }, ui.Mods { cmd: true })
+    assert s.host.state.page is .Style
+    s.key(.Char { ch: ',' }, ui.Mods { cmd: true })
     assert s.host.state.page is .Settings
-    s.key(.PageDown)
-    assert s.host.state.settings_page.reel.first > 0
 }
 
 test "Tab gives the focus to controls in the main window" {
@@ -156,12 +185,6 @@ test "Tab gives the focus to controls in the main window" {
         if !id.is_none() && !seen.contains(id) { seen.push(id) }
     }
     assert seen.len() == 8
-}
-
-test "the wheel scrolls the list" {
-    let s = main_stage(ready(many(30)))
-    s.input(.Wheel { x: 300.0, y: 400.0, dy: 120.0 })
-    assert s.host.state.timeline.reel.first == 3
 }
 
 test "a slow wheel adds up to a row" {
@@ -187,15 +210,47 @@ test "banners show one at a time" {
     assert s.shows("Version 3.0.1 is ready.")
 }
 
-test "a row in the list has one name with its words, source and time" {
-    let s = main_stage(ready([dictated(1, "hello", "Hello.")]))
-    assert s.press("Hello., Notes, ${s.host.state.clock.time(moment(99))}")
-    assert s.host.sent == [.LoadEntry(id_of(1))]
+test "a row of the meetings has one name with its title, source and time" {
+    let state = ready([met(7)])
+    state.page = .Meetings
+    let s = main_stage(move state)
+    assert s.press("Weekly plan, Meeting, 30:00, ${s.host.state.clock.time(moment(90_000))}")
+    assert s.host.sent == [.LoadEntry(id_of(7))]
 }
 
-test "a scroll during the typing pause does not lose the search" {
-    let s = ready(many(50))
-    let _ = s.update(.Search("budget"))
-    let _ = s.update(.Scroll(.Rows(30)))
-    assert loads(s.update(.SearchPause(2))) == 1
+test "the buttons of a dictation tell a screen reader which one" {
+    let s = main_stage(ready([dictated(1, "hello", "Hello.")]))
+    let row = s.host.state.entry_name(dictated(1, "hello", "Hello."))
+    assert row == "Hello., Notes, ${s.host.state.clock.time(moment(99))}"
+    assert s.spoken().any({ said => said.starts_with("Copy, ") && said.contains(row) })
+}
+
+test "programs have the names that people use" {
+    assert [app_label(x) for x in ["WINWORD.EXE", "olk.exe", "slack.exe", "Obsidian.exe", ""]] == ["Word", "Outlook", "Slack", "Obsidian", "Unknown application"]
+}
+
+test "the menu shows the state of Moustache" {
+    let s = ready([])
+    assert s.status() == ("Ready", StatusKind.Good)
+    let _ = s.update(.KeyIs(.Failed))
+    assert s.status().1 is .Problem
+    s.recording = .Some(id_of(1))
+    assert s.status().1 is .Busy
+}
+
+test "an import shows its progress on each page, and an error with a new try" {
+    let s = ready([])
+    let _ = s.update(.ImportIs(.Running { file: "talk.mp3", percent: 40 }))
+    for page in Page.values() {
+        s.page = page
+        assert main_stage(s.clone()).shows("Moustache writes the transcript of talk.mp3. 40%")
+    }
+    let shown = main_stage(s.clone())
+    assert shown.press("Cancel the import")
+    assert shown.host.sent == [.CancelImport]
+    let _ = s.update(.ImportIs(.Failed { file: "talk.mp3", reason: "The file is damaged." }))
+    let failed = main_stage(move s)
+    assert failed.shows("talk.mp3: The file is damaged.")
+    assert failed.press("Choose a file")
+    assert failed.host.sent == [.ImportRecording]
 }

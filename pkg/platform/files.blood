@@ -1,0 +1,52 @@
+/// The windows that ask for a file, and the sound of the media files that Windows can play.
+namespace moustache.platform
+
+@derive(Copy, Eq, Show)
+pub enum FileKind { Recording, TermList }
+
+/// The window stays open until the user answers, so call this on a task that may wait.
+pub shareable service FileDialogs {
+    /// The path of a file that exists. `None` when the user cancels.
+    fn choose_file(kind: FileKind) -> Option<str> fails { SystemError }
+    /// The path for a new file. Windows asks before it replaces a file.
+    fn place_for(name: str) -> Option<str> fails { SystemError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaError {
+    /// Windows has no decoder for this file, or the file has no sound.
+    NoDecoder
+    Damaged
+    Cancelled
+}
+
+/// Reads the sound of MP3, M4A, MP4 and the other formats that Windows can play.
+pub shareable service MediaFiles {
+    /// Mono sound at `moustache.SAMPLE_RATE`. Stops early when the task of the caller is cancelled.
+    fn decode(path: str) -> Vec<f32> fails { MediaError }
+}
+
+/// A computer without decoders.
+pub layer MediaFiles.None: MediaFiles { fn decode(_path: str) -> Vec<f32> fails { MediaError } { fail .NoDecoder } }
+
+/// The choices in the list of file types: a name and its patterns, with a zero after each text.
+fn file_types(kind: FileKind) -> Vec<u16> {
+    let (name, patterns) = match kind {
+        .Recording => ("Recordings and videos", "*.wav;*.flac;*.mp3;*.m4a;*.mp4;*.aac;*.wma;*.mov;*.wmv;*.ogg;*.webm;*.mkv;*.avi")
+        .TermList => ("Text files", "*.txt;*.csv")
+    }
+    list_of([name, patterns, "All files", "*.*"])
+}
+
+/// Texts with a zero after each one, and one more zero at the end.
+fn list_of(texts: [str]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for text in texts { out.append_move(wide(text)) }
+    out.push(0)
+    out
+}
+
+/// Signed little-endian 16-bit samples.
+fn add_pcm(bytes: [u8], mut out: Vec<f32>) {
+    for i in 0..bytes.len() / 2 { out.push(std.bytes.load_i16_le(bytes, i * 2).to_f32() / 32_768.0) }
+}

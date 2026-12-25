@@ -1,0 +1,185 @@
+/// The functions behind the main window: files, words, voices, models and settings.
+namespace moustache.app
+
+fn imported() -> Vec<moustache.store.MeetingSummary> needs { moustache.store.Store } fails { moustache.store.Error } {
+    let out: Vec<moustache.store.MeetingSummary> = []
+    for entry in moustache.store.Store.timeline(moustache.store.TimelineQuery {})? { if entry.content is .Meeting(m) { out.push(m.clone()) } }
+    out
+}
+
+test "a sound file becomes a meeting with a transcript" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        std.sys.Fs.write("/weekly plan.mp3", b"ID3 not a real file")?
+        Computer.will_hear(["We start with the budget."])
+        Computer.change(.File(.Some("/weekly plan.mp3")))
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.ImportRecording)
+        assert r.state.import is .Idle
+        assert r.said.contains("The transcript of weekly plan.mp3 is in Meetings.")
+        let all = imported()?
+        assert all.len() == 1
+        assert all[0].title == "weekly plan"
+        assert all[0].duration_ms == .Some(4_000)
+        assert r.state.meetings.entries.len() == 1
+        assert r.state.home.entries.is_empty()
+    }
+}
+
+test "a file without a decoder says what to do, and nothing is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        std.sys.Fs.write("/talk.ogg", b"OggS and more")?
+        Computer.change(.File(.Some("/talk.ogg")))
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.ImportRecording)
+        assert r.state.import is .Failed { file, reason } && file == "talk.ogg" && reason.contains("Save it as MP3, M4A or WAV")
+        assert imported()?.is_empty()
+    }
+}
+
+test "Cancel in the file window does nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.ImportRecording)
+        assert r.state.import is .Idle
+        assert r.said.is_empty()
+    }
+}
+
+test "an import needs its models, and one file at a time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.change(.File(.Some("/a.mp3")))
+        let r = open_rig(Models {})?
+        r.press(.ImportRecording)
+        assert r.said == ["Download the models first. They are in Settings."]
+        r.send(.ModelsAre(EVERY_MODEL))
+        let first = r.app.take(time_now(), .RecordingChosen("/a.mp3"))
+        assert first.any { work => work is .Import(_) }
+        let second = r.app.take(time_now(), .RecordingChosen("/b.mp3"))
+        assert !(second.any { work => work is .Import(_) })
+    }
+}
+
+test "a cancelled import stops, and its late news does not show" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        let ticket: Option<Ticket> = .None
+        for work in move r.app.take(time_now(), .RecordingChosen("/a.mp3")) {
+            if work is .Import(job) { ticket = .Some(job.ticket) }
+            if work is .Tell(msg) { r.show(msg) }
+        }
+        let .Some(running) = ticket else { fail moustache.store.Error.NotFound }
+        r.send(.ImportProgress { ticket: running, percent: 30 })
+        assert r.state.import == .Running { file: "a.mp3", percent: 30 }
+        r.press(.CancelImport)
+        assert Switch.is_stopped(.Some(running))
+        r.send(.ImportProgress { ticket: running, percent: 31 })
+        r.send(.ImportEnded { ticket: running, problem: .Some("The import was cancelled.") })
+        assert r.state.import is .Idle
+    }
+}
+
+test "a list of terms from a file joins the dictionary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let _ = moustache.store.Store.save_term(moustache.text.Term { text: "Splunk" })?
+        std.sys.Fs.write("/terms.csv", b"term,misheard\nsplunk\nDaisugi,dai sugi\n# a note\n")?
+        Computer.change(.File(.Some("/terms.csv")))
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.ImportTerms)
+        assert r.said == ["Added 1 term."]
+        assert r.state.words.terms.len() == 2
+        assert r.state.words.terms.any { t => t.text == "Daisugi" && t.misheard == .Some("dai sugi") }
+    }
+}
+
+test "terms from a file: separators, quotes, comments and double lines" {
+    let terms = parse_terms("\u{feff}Anna\n\"Hoofddorp\";\"hoofd dorp\"\nanna\n\n#x\nPLC\tpee el see\n")
+    assert [t.text.clone() for t in terms] == ["Anna", "Hoofddorp", "PLC"]
+    assert terms[1].misheard == .Some("hoofd dorp")
+    assert terms[2].misheard == .Some("pee el see")
+}
+
+test "suggestions are names and terms that the meetings repeat" {
+    let text = "The plan is ready. We ask Anna about Splunk. Then Anna calls. The PLC stops. PLC and Splunk. A PLC for Splunk and Anna. It was Maybe good, maybe not, Maybe, Maybe."
+    let known = [moustache.text.Term { text: "splunk" }]
+    assert suggest_terms(["Jan Peters", "an"], [text], known) == ["Jan", "Peters", "Anna", "PLC"]
+}
+
+test "a meeting goes to the file that the user chose" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.change(.File(.Some("/plan.md")))
+        let r = open_rig(EVERY_MODEL)?
+        r.send(.Ask(.Export { name: "plan.md", text: "# Plan\n" }))
+        assert std.sys.Fs.read_text("/plan.md")? == "# Plan\n"
+        assert r.said == ["Saved: /plan.md"]
+    }
+}
+
+test "a paste follows the clipboard settings" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["one", "two"])
+        let r = open_rig(EVERY_MODEL)?
+        r.dictate(1_000)
+        assert Computer.last_earlier() == .Some(earlier_clipboard(moustache.store.PasteSettings {}))
+        r.press(.Settings(moustache.store.Settings { paste: moustache.store.PasteSettings { restore_clipboard: false }, ..r.state.settings.clone() }))
+        r.wait(1_000)
+        r.dictate(1_000)
+        assert Computer.last_earlier() == .Some(.Drop)
+        assert earlier_clipboard(moustache.store.PasteSettings { restore_delay_ms: 700 }) == .Restore { after_ms: 700 }
+    }
+}
+
+test "Moustache looks for updates only when the user wants that" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.Settings(moustache.store.Settings { check_for_updates: false, ..r.state.settings.clone() }))
+        let first_look = time_now().ns + FIRST_LOOK.ns.to_u64() + 1
+        let _ = r.app.tick(time_now())
+        assert !(r.app.tick(std.time.Instant { ns: first_look }).any { work => work is .LookForUpdate })
+        r.press(.Settings(moustache.store.Settings { check_for_updates: true, ..r.state.settings.clone() }))
+        assert r.app.tick(std.time.Instant { ns: first_look + LOOK_AGAIN.ns.to_u64() }).any { work => work is .LookForUpdate }
+        r.press(.LookForUpdate)
+        assert r.looks_for_updates == 1
+    }
+}
+
+test "a model goes away only when nothing uses it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.key(.Down)
+        r.press(.DeleteModel(.Parakeet))
+        assert r.deleted_models.is_empty()
+        r.key(.Escape)
+        r.wait(500)
+        r.press(.DeleteModel(.Parakeet))
+        assert r.deleted_models == [.Parakeet]
+        assert !r.state.settings_page.installed.parakeet
+        assert r.state.settings_page.installed.gemma
+    }
+}
+
+test "a key that Windows does not give shows in the menu" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.send(.KeysFailed)
+        assert r.state.settings_page.key is .Failed
+        assert r.app.take(time_now(), .Ask(.RetryKey)).any { work => work is .Keys(_) }
+    }
+}
+
+test "without Claude Code the connection fails with a message" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig(EVERY_MODEL)?
+        r.press(.ConnectClaude)
+        assert r.state.settings_page.connection is .Failed
+    }
+}
+
+test "the numbers of the home page come from the store" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["three more words"])
+        let r = open_rig(EVERY_MODEL)?
+        r.dictate(1_000)
+        assert r.state.stats.words_total == 3
+        assert r.state.stats.dictations_total == 1
+    }
+}

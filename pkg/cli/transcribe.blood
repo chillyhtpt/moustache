@@ -56,11 +56,11 @@ pub struct Transcription {
     pub times: Times
 }
 
-pub bundle SpeechWork = { moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, Models, Progress }
+pub bundle SpeechWork = { moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, moustache.platform.MediaFiles, Models, Progress }
 
 pub fn transcribe(request: Request, profile: Profile) -> Transcription
     needs { SpeechWork, std.sys.Fs, std.sys.Clock } fails { Fault } {
-    let file = read_file(request.path)?
+    let kind = look_at_sound(request.path)?
     let plan = plan_engine(request.engine, profile.speech.engine, request.language)?
     if request.mode is .Meeting {
         for id in [moustache.speech.ModelId.Segmentation, moustache.speech.ModelId.Voiceprint] {
@@ -71,8 +71,7 @@ pub fn transcribe(request: Request, profile: Profile) -> Transcription
     Progress.report(.Reading, 0.0)
     let times = Times {}
     let timer = std.time.Timer.start()
-    let samples = decode_sound(file)?.for_speech()
-    file = []
+    let samples = speech_of(request.path, kind)?
     times.decode = timer.elapsed_ms()
     let duration_ms = samples.len() / SAMPLES_PER_MS
     if request.mode is .Meeting && duration_ms > MOST_MEETING_MS { fail .TooLongForMeeting }

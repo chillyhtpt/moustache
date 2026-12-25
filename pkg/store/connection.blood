@@ -49,8 +49,37 @@ priv fn reopen(mut c: Connection) needs { std.sys.Fs } fails { Error } {
             .Err(_) => ()
         }
     }
-    let db = open_database(c.place)?
+    let db = open_when_free(c.place)?
     c.open.push_linear(move db)
+}
+
+priv fn give_free(mut c: Connection) needs { std.sys.Fs } {
+    // The data in memory lives only as long as its handle.
+    if c.place is .Memory { return }
+    while !c.open.is_empty_linear() {
+        match move (try c.open.pop_linear()) {
+            .Ok(db) => bsqlite.Database.close(move db)
+            .Err(_) => ()
+        }
+    }
+}
+
+priv const WAIT_NS: u64 = 50_000_000
+/// Together 5 seconds.
+priv const MOST_WAITS: u64 = 100
+
+/// Another program, for example the command line, can hold the file for a moment.
+priv fn open_when_free(place: Place) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    let bell = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move bell)
+    for _ in 0..MOST_WAITS {
+        match move (try open_database(place)) {
+            .Ok(db) => return move db
+            .Err(e) => if !(e is .Busy) { fail e }
+        }
+        let _ = bell.wait_timeout(WAIT_NS)
+    }
+    fail .Busy
 }
 
 /// The default rollback journal stays. On Windows a writer locks the file for itself in each journal

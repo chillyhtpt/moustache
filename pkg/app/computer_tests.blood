@@ -24,6 +24,8 @@ struct ComputerState {
     polish: PolishScript = .AddsPeriod
     call: Option<str> = .None
     signs: moustache.platform.CallSigns = moustache.platform.CallSigns {}
+    file: Option<str> = .None
+    earlier: Option<moustache.EarlierClipboard> = .None
 }
 
 /// The hands and the voice of the user in a test.
@@ -33,6 +35,8 @@ shareable service Computer {
     fn will_hear(texts: [str])
     fn change(state: ComputerChange)
     fn pasted() -> Vec<str>
+    /// What the last paste had to do with the earlier clipboard.
+    fn last_earlier() -> Option<moustache.EarlierClipboard>
     fn clipboard() -> str
     fn enters() -> u64
     fn heard() -> Vec<moustache.Engine>
@@ -51,10 +55,12 @@ enum ComputerChange {
     Polish(PolishScript)
     Call(Option<str>)
     Signs(moustache.platform.CallSigns)
+    /// The file that the user chooses in the next file windows. `None` is Cancel.
+    File(Option<str>)
 }
 
 layer Computer.InMemory: Computer, moustache.Microphone, moustache.Desktop, moustache.platform.SoundDevices,
-    moustache.platform.CallProbe, moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, Engines {
+    moustache.platform.CallProbe, moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, moustache.platform.FileDialogs, moustache.platform.MediaFiles, Engines {
     let c: std.sync.Mutex<ComputerState> = std.sync.Mutex.new(ComputerState {})
 
     fn speak(samples: [f32]) { c.with { mut s => s.voice.append_move(samples.to_vec()) } }
@@ -70,9 +76,15 @@ layer Computer.InMemory: Computer, moustache.Microphone, moustache.Desktop, mous
                 .Polish(script) => s.polish = script,
                 .Call(call) => s.call = call.clone(),
                 .Signs(signs) => s.signs = signs,
+                .File(path) => { s.file = path.clone() },
             }
         }
     }
+    fn last_earlier() -> Option<moustache.EarlierClipboard> { c.with { s => s.earlier } }
+    fn choose_file(_kind: moustache.platform.FileKind) -> Option<str> fails { moustache.platform.SystemError } { c.with { s => s.file.clone() } }
+    fn place_for(_name: str) -> Option<str> fails { moustache.platform.SystemError } { c.with { s => s.file.clone() } }
+    fn decode(path: str) -> Vec<f32> fails { moustache.platform.MediaError } { if path.ends_with(".mp3") { voice(4_000) } else { fail .NoDecoder } }
+    fn let_go(_part: moustache.ui.ModelPart) {}
     fn pasted() -> Vec<str> { c.with { s => s.pasted.clone() } }
     fn clipboard() -> str { clipboard_of(c) }
     fn enters() -> u64 { c.with { s => s.enters } }
@@ -104,10 +116,11 @@ layer Computer.InMemory: Computer, moustache.Microphone, moustache.Desktop, mous
     fn stop() fails { moustache.AudioError } { c.with { mut s => s.recording = false } }
 
     fn target() -> moustache.Target fails { moustache.DesktopError } { c.with { s => s.window.clone() } }
-    fn paste(_target: moustache.Target, text: str) fails { moustache.DesktopError } {
+    fn paste(_target: moustache.Target, text: str, earlier: moustache.EarlierClipboard) fails { moustache.DesktopError } {
         c.with_try { mut s =>
             // As in Windows, the words are on the clipboard when the paste is not possible.
             s.clipboard = text.clone()
+            s.earlier = .Some(earlier)
             if s.paste_error is .Some(error) { fail error }
             s.pasted.push(text.clone())
         }

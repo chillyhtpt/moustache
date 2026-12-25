@@ -1,0 +1,64 @@
+/// The file dialogs of Windows.
+namespace moustache.platform
+
+priv bundle DialogNative = { Kernel32, User32, Ole32, Comdlg32, Memory }
+
+/// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`: the dialogs do not work well in the other kind of thread.
+priv const DIALOG_THREAD: u32 = 6
+/// `OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST`
+priv const ANY_DIALOG: u32 = 0x0008_080C
+/// `OFN_FILEMUSTEXIST`
+priv const MUST_EXIST: u32 = 0x1000
+/// `OFN_OVERWRITEPROMPT`
+priv const ASK_TO_REPLACE: u32 = 2
+/// The longest path that the dialog can give, with its zero.
+priv const PATH_UNITS: u64 = 32_768
+/// `GPTR`: memory that starts with zeros and does not move.
+priv const FIXED_MEMORY: u32 = 0x40
+
+@derive(Copy, Eq)
+priv enum Dialog { Open, Save }
+
+pub layer FileDialogs.Windows(): FileDialogs needs { Native } {
+    fn choose_file(kind: FileKind) -> Option<str> fails { SystemError } { ask(.Open, file_types(kind), "", "")? }
+    fn place_for(name: str) -> Option<str> fails { SystemError } { ask(.Save, list_of(["Markdown", "*.md", "All files", "*.*"]), name, "md")? }
+}
+
+priv fn ask(dialog: Dialog, types: [u16], name: str, extension: str) -> Option<str> needs { DialogNative } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    check_result(Ole32.start_thread(0, DIALOG_THREAD))?
+    defer Ole32.end_thread()
+    let path = Vec.filled<u16>(PATH_UNITS, 0)
+    let start = wide(name)
+    for i in 0..std.num.min(start.len(), PATH_UNITS) { path[i] = start[i] }
+    let filter_at = fixed_copy(types)?
+    defer { let _ = Kernel32.free(filter_at) }
+    let extension_at = fixed_copy(wide(extension))?
+    defer { let _ = Kernel32.free(extension_at) }
+    let path_at = fixed_copy(path)?
+    defer { let _ = Kernel32.free(path_at) }
+    // The dialog belongs to the window that the user uses now, but only when that is a window of Moustache.
+    let front = User32.foreground()
+    let owner = if front != 0 && window_process(front) == Kernel32.current_process() { front } else { 0 }
+    let record = DialogRecord {
+        owner, filter: filter_at, path: path_at, path_units: PATH_UNITS.to_u32(), extension: extension_at
+        flags: ANY_DIALOG | (match dialog { .Open => MUST_EXIST, .Save => ASK_TO_REPLACE })
+    }
+    let accepted = match dialog { .Open => Comdlg32.open_file(mut record), .Save => Comdlg32.save_file(mut record) }
+    if accepted == 0 {
+        let code = Comdlg32.last_error()
+        // Without a code the user cancelled.
+        if code == 0 { return .None }
+        fail .Windows { code: code.cast_signed() }
+    }
+    .Some(text_at(path_at))
+}
+
+/// A copy for Windows at an address that does not change. Free it with `Kernel32.free`.
+priv fn fixed_copy(units: [u16]) -> u64 needs { Kernel32, Memory } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let memory = Kernel32.alloc(FIXED_MEMORY, units.len() * 2)
+    if memory == 0 { fail last_failure() }
+    let _ = Memory.write_units(memory, units, units.len() * 2)
+    memory
+}

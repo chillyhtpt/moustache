@@ -37,11 +37,15 @@ pub shareable service Microphone {
 @derive(Copy, Eq)
 pub enum DesktopError { NoTarget, ElevatedTarget, ClipboardBusy, Unsupported, Failed { code: i32 } }
 
+/// The text that was on the clipboard before a paste. The other program needs some time to read ours first.
+@derive(Copy, Eq, Show)
+pub enum EarlierClipboard { Restore { after_ms: u64 }, Drop }
+
 pub shareable service Desktop {
     fn target() -> Target fails { DesktopError }
-    /// Pastes and restores the clipboard. `ElevatedTarget` and `NoTarget` leave the text on the clipboard. This
+    /// Pastes, and brings the earlier clipboard back when `earlier` says so. `ElevatedTarget` and `NoTarget` leave the text on the clipboard. This
     /// waits about 0.35 s, and longer when the focus or the clipboard is busy, so call it on a worker task.
-    fn paste(target: Target, text: str) fails { DesktopError }
+    fn paste(target: Target, text: str, earlier: EarlierClipboard) fails { DesktopError }
     /// Presses Enter in `target`. Fails with `NoTarget` when another window has the focus now.
     fn press_enter(target: Target) fails { DesktopError }
     fn copy(text: str) fails { DesktopError }

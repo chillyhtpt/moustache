@@ -29,7 +29,7 @@ priv fn result_text(r: Reply) -> str { if r.result is .Some(v) { std.json.encode
 test "an agent reads a recording, saves it and finds it again" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Engines.Ready, Recognizer.Scripted(heard(), .None), Polisher.LastLine
-        Speakers.Scripted(two_turns()), Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+        Speakers.Scripted(two_turns()), Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         write_two_voices("/call.wav")?
         std.sys.Stdio.Capture.feed_text(SESSION)
@@ -58,7 +58,7 @@ test "an agent reads a recording, saves it and finds it again" {
 /// One answer from a computer that has no models and no data.
 priv fn ask(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     provide {
-        Engines.Ready, Recognizer.Scripted(["x"], .None), Polisher.LastLine, Speakers.Scripted([]), Models.Fixed([]), Progress.Lines(.Quiet)
+        Engines.Ready, Recognizer.Scripted(["x"], .None), Polisher.LastLine, Speakers.Scripted([]), Models.Fixed([]), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } { answer_line(std.bytes.of_str(line), test_home()) ?? "" }
 }
 

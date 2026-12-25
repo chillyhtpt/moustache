@@ -10,6 +10,8 @@ pub enum SpeechJob {
     Rewrite { ticket: Ticket, part: u64, instructions: str, text: str }
     Recover { recording: moustache.platform.LostRecording, recipe: Recipe }
     LearnVoice { samples: Vec<f32> }
+    /// Closes the files of a model, so the user can delete it.
+    Unload(moustache.ui.ModelPart)
 }
 
 /// The parts of the engines that `moustache.Recognizer` does not have.
@@ -17,6 +19,8 @@ pub shareable service Engines {
     fn warm(engine: moustache.Engine) fails { moustache.SpeechError }
     /// Takes models out of the memory that nobody used for some minutes.
     fn rest()
+    /// Closes the files of one model.
+    fn let_go(part: moustache.ui.ModelPart)
 }
 
 pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech.Parakeet, moustache.speech.Speakers } {
@@ -28,6 +32,9 @@ pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech
         let _ = moustache.speech.Parakeet.unload_if_idle()
         let _ = moustache.speech.Speakers.unload_if_idle()
     }
+    fn let_go(part: moustache.ui.ModelPart) {
+        match part { .Gemma => moustache.speech.Gemma.unload(), .Parakeet => moustache.speech.Parakeet.unload(), .Speakers => moustache.speech.Speakers.unload() }
+    }
 }
 
 pub bundle Speech = { moustache.Recognizer, moustache.Polisher, moustache.speech.Speakers, Engines, Tapes, std.sys.Fs, std.sys.Clock }
@@ -35,7 +42,7 @@ pub bundle Speech = { moustache.Recognizer, moustache.Polisher, moustache.speech
 pub fn SpeechJob.ticket(job: SpeechJob) -> Option<Ticket> {
     match job {
         .Prepare { ticket, .. } | .Recognize { ticket, .. } | .Rewrite { ticket, .. } => .Some(ticket),
-        .Warm(_) | .Recover { .. } | .LearnVoice { .. } => .None,
+        .Warm(_) | .Recover { .. } | .LearnVoice { .. } | .Unload(_) => .None,
     }
 }
 
@@ -47,6 +54,7 @@ pub fn do_speech(move job: SpeechJob) -> Vec<News> needs { Speech } {
         .Recognize { ticket, recipe } => [recognize(ticket.dictation, recipe)],
         .Rewrite { ticket, part, instructions, text } => [rewrite(ticket.dictation, part, instructions, text)],
         .Recover { recording, recipe } => [recover(move recording, recipe)],
+        .Unload(part) => { Engines.let_go(part); [.ModelUnloaded(part)] },
         .LearnVoice(samples) => match move (try moustache.speech.Speakers.voiceprint(samples)) {
             .Ok(.Some(print)) => [.VoiceprintIs(print)],
             .Ok(.None) => [.Tell(.Said("Moustache heard too little speech. Try again."))],

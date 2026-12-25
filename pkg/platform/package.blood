@@ -16,9 +16,9 @@ Package {
             "UnhookWindowsHookEx", "CallNextHookEx", "Register*", "CreateWindowExW", "Destroy*", "DefWindowProcW",
             "DispatchMessageW", "Post*", "CreateIconFromResourceEx", "LoadIconW", "CreatePopupMenu", "AppendMenuW",
             "TrackPopupMenu", "Co*", "PropVariantClear", "Shell_NotifyIconW", "ShellExecuteW", "SHGetKnownFolderPath", "WTS*", "Cred*", "Reg*",
-            "WinHttp*", "BCrypt*",
+            "WinHttp*", "BCrypt*", "LoadLibraryExW", "CommDlgExtendedError",
         ]
-        windows: Link { libs: ["user32", "kernel32", "ole32", "advapi32", "winhttp", "bcrypt", "shell32", "wtsapi32"] }
+        windows: Link { libs: ["user32", "kernel32", "ole32", "advapi32", "winhttp", "bcrypt", "shell32", "wtsapi32", "comdlg32"] }
     }
     batches: [
         Batch { name: "platform", include: ["pkg/platform/*.blood", "pkg/platform/win/*.blood"], exclude: ["pkg/platform/*_tests.blood"] }

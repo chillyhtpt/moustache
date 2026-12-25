@@ -20,6 +20,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             moustache.platform.SingleInstance.Windows
             moustache.platform.Credentials.Live
             moustache.platform.DataFolders.Live
+            moustache.platform.FileDialogs.Windows
+            moustache.platform.MediaFiles.Windows
             moustache.Fetch.Windows
             moustache.Sha256.Windows
         } {
@@ -56,7 +58,7 @@ fn line(name: str) -> u8 needs { std.sys.Stdio } {
 fn use_all() needs {
     moustache.Microphone, moustache.Desktop, moustache.platform.SoundDevices, moustache.platform.MeetingSound
     moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.SingleInstance, moustache.Fetch
-    moustache.platform.Startup, moustache.platform.Credentials, moustache.platform.CallProbe, std.sys.Stdio
+    moustache.platform.Startup, moustache.platform.Credentials, moustache.platform.CallProbe, moustache.platform.FileDialogs, moustache.platform.MediaFiles, std.sys.Stdio
 } {
     let sound: Vec<f32> = []
     let speakers: Vec<f32> = []
@@ -85,9 +87,11 @@ fn use_all() needs {
     if (try moustache.platform.SoundDevices.set_microphone_switch(.On)) is .Err(_) { let _ = line("microphone switch") }
     if (try moustache.platform.SoundDevices.microphone_switch()) is .Err(_) { let _ = line("read the microphone switch") }
     if (try moustache.platform.CallProbe.signs("Zoom")) is .Err(_) { let _ = line("signs of a call") }
+    if (try moustache.platform.FileDialogs.choose_file(.Recording)) is .Err(_) { let _ = line("file dialog") }
+    if (try moustache.platform.MediaFiles.decode("example.mp3")) is .Err(_) { let _ = line("media file") }
     if (try moustache.Desktop.copy("Moustache")) is .Err(_) { let _ = line("copy") }
     match move (try moustache.Desktop.target()) {
-        .Ok(target) => { if (try moustache.Desktop.paste(target, "Moustache")) is .Err(_) { let _ = line("paste") } },
+        .Ok(target) => { if (try moustache.Desktop.paste(target, "Moustache", .Drop)) is .Err(_) { let _ = line("paste") } },
         .Err(_) => { let _ = line("target") },
     }
 }

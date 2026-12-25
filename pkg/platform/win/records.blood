@@ -134,6 +134,34 @@ pub struct PropertyValue {
     pub value_2: u64 = 0
 }
 
+/// `OPENFILENAMEW`
+@repr(C)
+pub struct DialogRecord {
+    pub size: u32 = 152
+    pub owner: u64 = 0
+    pub module: u64 = 0
+    pub filter: u64 = 0
+    pub own_filter: u64 = 0
+    pub own_filter_units: u32 = 0
+    pub filter_index: u32 = 1
+    pub path: u64 = 0
+    pub path_units: u32 = 0
+    pub name: u64 = 0
+    pub name_units: u32 = 0
+    pub folder: u64 = 0
+    pub title: u64 = 0
+    pub flags: u32 = 0
+    pub name_at: u16 = 0
+    pub extension_at: u16 = 0
+    pub extension: u64 = 0
+    pub data: u64 = 0
+    pub hook: u64 = 0
+    pub template: u64 = 0
+    pub reserved: u64 = 0
+    pub reserved_2: u32 = 0
+    pub flags_ex: u32 = 0
+}
+
 /// `POINT`
 @derive(Copy)
 @repr(C)

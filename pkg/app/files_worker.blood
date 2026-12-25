@@ -1,0 +1,75 @@
+/// The files that the user chooses, and the connection with Claude Code. A file dialog stays open as long as the user
+/// wants, so this has its own worker.
+namespace moustache.app
+
+pub enum FileJob {
+    /// Asks for a sound file.
+    ChooseRecording
+    /// Asks for a list of terms and reads it.
+    ChooseTerms
+    /// Asks for a place and writes the text there.
+    Export { name: str, text: str }
+    ConnectClaude
+}
+
+pub bundle FileWork = { moustache.platform.FileDialogs, std.sys.Fs, std.sys.Process }
+
+pub fn do_file(move job: FileJob) -> Vec<News> needs { FileWork } {
+    match move job {
+        .ChooseRecording => match move (try moustache.platform.FileDialogs.choose_file(.Recording)) {
+            .Ok(.Some(path)) => [.RecordingChosen(path)],
+            .Ok(.None) => [],
+            .Err(_) => [no_dialog()],
+        },
+        .ChooseTerms => match move (try moustache.platform.FileDialogs.choose_file(.TermList)) {
+            .Ok(.Some(path)) => [read_terms(path)],
+            .Ok(.None) => [],
+            .Err(_) => [no_dialog()],
+        },
+        .Export { name, text } => match move (try moustache.platform.FileDialogs.place_for(name)) {
+            .Ok(.Some(path)) => [.Tell(.Said(if (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) { "Saved: $path" } else { "Windows did not save the file. Choose another folder." }))],
+            .Ok(.None) => [],
+            .Err(_) => [no_dialog()],
+        },
+        .ConnectClaude => [.Tell(.ConnectionIs(if connect_claude() { .Connected } else { .Failed }))],
+    }
+}
+
+priv fn no_dialog() -> News { .Tell(.Said("Windows did not open the file window. Try again.")) }
+
+priv fn read_terms(path: str) -> News needs { std.sys.Fs } {
+    let content: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = content else { return .Tell(.Said("Moustache cannot read this file. Save it as a text file with UTF-8, and try again.")) }
+    let terms = parse_terms(text)
+    if terms.is_empty() { .Tell(.Said("The file has no terms. Put one term on each line.")) } else { .TermsChosen(terms) }
+}
+
+/// The program for the command line. The installer puts it next to Moustache.
+pub fn command_line_path() -> str needs { std.sys.Process } {
+    let .Ok(program) = (try std.sys.Process.self_path()) else { return "moustache-cli" }
+    "${folder_of(program)}moustache-cli.exe"
+}
+
+/// The folder of a file, with the last separator.
+pub fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' || path.byte(i) == '/' { end = i + 1 } }
+    path[..end].clone()
+}
+
+priv const CLAUDE_TIME_NS: u64 = 60_000_000_000
+
+/// `cmd` finds both forms of Claude Code: a program and a script. An old connection can point to another folder, so
+/// it goes away first.
+priv fn connect_claude() -> bool needs { std.sys.Process } {
+    let _ = run_claude(["mcp", "remove", "--scope", "user", "moustache"])
+    run_claude(["mcp", "add", "--scope", "user", "moustache", "--", command_line_path(), "mcp"])
+}
+
+priv fn run_claude(arguments: [str]) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("cmd.exe")
+    for a in ["/d", "/c", "claude"] { command.args.push(a.clone()) }
+    for a in arguments { command.args.push(a.clone()) }
+    command.timeout_ns = CLAUDE_TIME_NS
+    match move (try std.sys.Process.run_status(command)) { .Ok(done) => done.status is .Code(code) && code == 0, .Err(_) => false }
+}

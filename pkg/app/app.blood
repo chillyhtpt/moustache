@@ -29,6 +29,8 @@ priv struct RunningMeeting {
     stops_at: Option<std.time.Instant> = .None
 }
 
+priv struct RunningImport { ticket: Ticket, file: str }
+
 priv enum MeetingState { None, Starting, Running(RunningMeeting) }
 
 pub struct App {
@@ -54,6 +56,8 @@ pub struct App {
     /// The call application that uses the microphone now.
     priv call: Option<str> = .None
     priv meeting: MeetingState = .None
+    /// The sound file that gets its transcript now, and its name.
+    priv importing: Option<RunningImport> = .None
     priv update: Option<ReadyUpdate> = .None
     /// The time of the next look for a new version.
     priv look_at: Option<std.time.Instant> = .None
@@ -93,7 +97,7 @@ pub fn App.tick(mut a: App, now: std.time.Instant) -> Vec<Work> {
         .None => a.look_at = .Some(std.time.Instant { ns: now.ns + FIRST_LOOK.ns.to_u64() }),
         .Some(at) => if now.ns >= at.ns {
             a.look_at = .Some(std.time.Instant { ns: now.ns + LOOK_AGAIN.ns.to_u64() })
-            out.push(.LookForUpdate)
+            if a.settings.check_for_updates { out.push(.LookForUpdate) }
         },
     }
     out
@@ -116,6 +120,7 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
         .VocabularyIs(vocabulary) => a.vocabulary = move vocabulary,
         .ModelsAre(models) => {
             a.models = models
+            out.push(.Tell(.InstalledAre(moustache.ui.Installed { gemma: models.gemma, parakeet: models.parakeet, speakers: models.speakers })))
             if models.complete() { out.push(.Tell(.DownloadIs(.Ready))) }
         },
         .UpdateReady(ready) => {
@@ -124,8 +129,8 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
             if a.update != .Some(ready.clone()) { out.push(.Tell(.Banner(.Update { version: ready.version.clone() }))) }
             a.update = .Some(move ready)
         },
-        .KeysFailed => out.push(.Tell(.Said("The dictation key does not work. Start Moustache again."))),
-        .PasteAgain(text) => out.push(.Desk(.PasteAgain { target: a.last_target.clone(), text })),
+        .KeysFailed => out.push(.Tell(.KeyIs(.Failed))),
+        .PasteAgain(text) => out.push(.Desk(.PasteAgain { target: a.last_target.clone(), text, earlier: earlier_clipboard(a.settings.paste) })),
         .VoiceSample(samples) => out.push(.Speech(.LearnVoice { samples })),
         .VoiceprintIs(print) => out.push(.Data(.LearnVoice { name: "Me", print, length_ms: (ENROLL_TIME.ns / 1_000_000).to_u64() })),
         .LostRecording(recording) => if a.recovering != .Some(recording.path.clone()) {
@@ -135,7 +140,7 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
         .Recovered(words) => a.store_recovered(move words, mut out),
         .RecoveredSaved(recording) => {
             a.recovering = .None
-            out.push(.Tell(.Said("The words of the saved audio are in the timeline.")))
+            out.push(.Tell(.Said("The words of the saved audio are on the home page.")))
             out.push(.Sound(.KeepLost(recording)))
         },
         .RecoveryFailed(recording) => {
@@ -144,6 +149,13 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
             out.push(.Tell(.Said("Moustache could not write the saved audio. Try again.")))
             out.push(.Tell(.Banner(.SavedAudio)))
         },
+        .RecordingChosen(path) => a.import(path, mut out),
+        .ImportProgress { ticket, percent } => if a.importing is .Some(now_running) && now_running.ticket == ticket {
+            out.push(.Tell(.ImportIs(.Running { file: now_running.file.clone(), percent })))
+        },
+        .ImportEnded { ticket, problem } => a.end_import(ticket, problem, mut out),
+        .TermsChosen(terms) => out.push(.Data(.AddTerms(terms))),
+        .ModelUnloaded(part) => out.push(.DeleteModel(part)),
         .CallSeen(call) => {
             if call is .Some(app) && a.settings.meetings.offer_on_call && a.meeting is .None { out.push(.Tell(.Banner(.CallOffer { app: app.clone() }))) }
             a.call = move call
@@ -242,7 +254,14 @@ priv fn App.answer(mut a: App, move request: moustache.ui.Request, now: std.time
         .StopMeeting => a.stop_meeting(now, mut out),
         .KeepRecording => a.keep_recording(now, mut out),
         .WriteNotes(id) => out.push(.Scribe(.WriteNotes { id, models: a.models })),
-        .ImportRecording => out.push(.Tell(.Said("Use the command \"moustache-cli transcribe\" to import a recording."))),
+        .ImportRecording => if a.can_import(mut out) { out.push(.File(.ChooseRecording)) },
+        .CancelImport => if std.mem.take(mut a.importing) is .Some(running) { out.push(.Stop(running.ticket)) },
+        .ImportTerms => out.push(.File(.ChooseTerms)),
+        .Export { name, text } => out.push(.File(.Export { name, text })),
+        .ConnectClaude => out.push(.File(.ConnectClaude)),
+        .StartWithWindows => out.push(.ToggleStart),
+        .RetryKey => out.push(.Keys(key_options(a.settings.keys))),
+        .DeleteModel(part) => a.delete_model(part, mut out),
         .Help(action) => a.help(action, mut out),
         .PrepareReport { .. } => out.push(.Tell(.ReportReady(a.diagnostics()))),
         .SendReport { .. } => out.push(.SaveReport { path: "${a.folders.data}/moustache-report.txt", text: a.diagnostics() }),
@@ -259,6 +278,7 @@ priv fn App.answer(mut a: App, move request: moustache.ui.Request, now: std.time
 priv fn App.install_update(mut a: App, mut out: Vec<Work>) {
     let .Some(ready) = a.update else { return }
     if !(a.meeting is .None) { out.push(.Tell(.Said("Stop the recording first. Then install the update in Settings."))); return }
+    if a.importing is .Some(_) { out.push(.Tell(.Said("Moustache still writes a transcript. Then install the update in Settings."))); return }
     if !a.talks.is_empty() { out.push(.Tell(.Said("Moustache still writes your words. Then install the update in Settings."))); return }
     out.push(.RunInstaller(ready.path.clone()))
 }
@@ -270,6 +290,7 @@ priv fn App.help(a: App, action: moustache.ui.HelpAction, mut out: Vec<Work>) {
             out.push(.Tell(.Said("Copied.")))
         },
         .OpenDataFolder => out.push(.Desk(.ShowFolder(a.folders.root.clone()))),
+        .OpenWindowsApps => out.push(.Desk(.ShowWindowsApps)),
     }
 }
 
@@ -369,7 +390,7 @@ priv fn App.follow(mut a: App, move effect: moustache.flow.Effect, now: std.time
             let rule = moustache.text.resolve_rule(a.vocabulary.rules, target)
             let after: moustache.text.AfterPaste = if rule is .Some(r) { r.after_paste } else { .Nothing }
             a.last_target = .Some(target.clone())
-            out.push(.Desk(.Paste { id, target, text, into: a.settings.paste.into, after }))
+            out.push(.Desk(.Paste { id, target, text, into: a.settings.paste.into, after, earlier: earlier_clipboard(a.settings.paste) }))
         },
         .Copy { id, text } => {
             a.mark_delivery(id, now, text)
@@ -432,6 +453,54 @@ priv fn App.store_recovered(mut a: App, move words: RecoveredWords, mut out: Vec
 }
 
 priv fn ms_between(from: std.time.Instant, to: std.time.Instant) -> u64 { if to.ns > from.ns { (to.ns - from.ns) / 1_000_000 } else { 0 } }
+
+pub fn earlier_clipboard(paste: moustache.store.PasteSettings) -> moustache.EarlierClipboard {
+    if paste.restore_clipboard { .Restore { after_ms: paste.restore_delay_ms } } else { .Drop }
+}
+
+// Sound files and models.
+
+/// Tells the user why an import cannot start now.
+priv fn App.can_import(a: App, mut out: Vec<Work>) -> bool {
+    let problem = if !(a.meeting is .None) { "Stop the recording first. Then import the file." }
+        else if a.importing is .Some(_) { "Moustache still writes the transcript of another file." }
+        else if !a.models.speakers || !(a.models.gemma || a.models.parakeet) { "Download the models first. They are in Settings." }
+        else { return true }
+    out.push(.Tell(.Said(problem)))
+    false
+}
+
+priv fn App.import(mut a: App, path: str, mut out: Vec<Work>) {
+    // The file window can stay open for a long time.
+    if !a.can_import(mut out) { return }
+    let ticket = a.new_ticket(IMPORT_NUMBER)
+    let file = moustache.cli.file_name(path)
+    a.importing = .Some(RunningImport { ticket, file: file.clone() })
+    out.push(.Tell(.ImportIs(.Running { file, percent: 0 })))
+    out.push(.Import(ImportJob { ticket, path: path.clone() }))
+}
+
+priv fn App.end_import(mut a: App, ticket: Ticket, problem: Option<str>, mut out: Vec<Work>) {
+    // A cancelled import can still save its transcript.
+    if problem is .None { out.push(.Tell(.TimelineChanged)) }
+    let .Some(running) = a.importing else { return }
+    if running.ticket != ticket { return }
+    let file = running.file.clone()
+    a.importing = .None
+    if problem is .Some(reason) { out.push(.Tell(.ImportIs(.Failed { file, reason: reason.clone() }))); return }
+    out.push(.Tell(.ImportIs(.Idle)))
+    out.push(.Tell(.Said("The transcript of $file is in Meetings.")))
+}
+
+priv fn App.delete_model(mut a: App, part: moustache.ui.ModelPart, mut out: Vec<Work>) {
+    if !(a.meeting is .None) || !a.talks.is_empty() || a.importing is .Some(_) || a.recovering is .Some(_) {
+        out.push(.Tell(.Said("Moustache uses the models now. Try again later.")))
+        return
+    }
+    // No new work gets this model while its files go away.
+    match part { .Gemma => { a.models.gemma = false }, .Parakeet => { a.models.parakeet = false }, .Speakers => { a.models.speakers = false } }
+    out.push(.Speech(.Unload(part)))
+}
 
 // Meetings.
 

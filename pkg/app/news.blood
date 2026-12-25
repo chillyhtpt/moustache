@@ -32,6 +32,15 @@ pub enum News {
     RecoveredSaved(moustache.platform.LostRecording)
     RecoveryFailed(moustache.platform.LostRecording)
 
+    /// The user chose this sound file.
+    RecordingChosen(str)
+    ImportProgress { ticket: Ticket, percent: u64 }
+    /// Without a problem, the store has the transcript.
+    ImportEnded { ticket: Ticket, problem: Option<str> }
+    TermsChosen(Vec<moustache.text.Term>)
+    /// No engine holds the files of this model any more.
+    ModelUnloaded(moustache.ui.ModelPart)
+
     /// The call application that uses the microphone now.
     CallSeen(Option<str>)
     MeetingBegan { id: moustache.store.EntryId, app: Option<str> }
@@ -86,7 +95,10 @@ pub enum Work {
     Data(DataJob)
     Listen(ListenJob)
     Scribe(ScribeJob)
+    File(FileJob)
+    Import(ImportJob)
     InstallModels
+    DeleteModel(moustache.ui.ModelPart)
     LookForUpdate
     /// Starts the installer of a new version, and ends Moustache.
     RunInstaller(str)

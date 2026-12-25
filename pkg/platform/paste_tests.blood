@@ -2,7 +2,7 @@ namespace moustache.platform
 
 test "the restore time has limits" {
     assert restore_after(std.time.millis(0)) == std.time.millis(250)
-    assert restore_after(RESTORE_DELAY) == std.time.millis(280)
+    assert restore_after(std.time.millis(280)) == std.time.millis(280)
     assert restore_after(std.time.seconds(9)) == std.time.seconds(1)
 }
 
@@ -59,36 +59,44 @@ layer PasteBoard.InMemory(trouble: BoardTrouble): PasteBoard, BoardView {
 
 test "a paste gives the words to the program and brings the old text back" {
     provide { std.sys.Clock.Test, PasteBoard.InMemory(.None) } {
-        assert (try paste_and_restore([1, 0])) is .Ok(_)
+        assert (try paste_and_restore([1, 0], .Restore { after_ms: 280 })) is .Ok(_)
         assert BoardView.pasted() == [1, 0]
         assert BoardView.text() == [7, 0]
     }
 }
 
+test "the user can keep the words on the clipboard" {
+    provide { std.sys.Clock.Test, PasteBoard.InMemory(.None) } {
+        assert (try paste_and_restore([1, 0], .Drop)) is .Ok(_)
+        assert BoardView.pasted() == [1, 0]
+        assert BoardView.text() == [1, 0]
+    }
+}
+
 test "a clipboard that is busy after the paste does not make the paste fail" {
     provide { std.sys.Clock.Test, PasteBoard.InMemory(.Restore) } {
-        assert (try paste_and_restore([1, 0])) is .Ok(_)
+        assert (try paste_and_restore([1, 0], .Restore { after_ms: 280 })) is .Ok(_)
         assert BoardView.pasted() == [1, 0]
     }
 }
 
 test "an old text that Windows does not give does not stop the paste" {
     provide { std.sys.Clock.Test, PasteBoard.InMemory(.Read) } {
-        assert (try paste_and_restore([1, 0])) is .Ok(_)
+        assert (try paste_and_restore([1, 0], .Restore { after_ms: 280 })) is .Ok(_)
         assert BoardView.pasted() == [1, 0]
     }
 }
 
 test "words that got no keys stay on the clipboard" {
     provide { std.sys.Clock.Test, PasteBoard.InMemory(.Keys) } {
-        assert (try paste_and_restore([1, 0])) is .Err(.Failed { .. })
+        assert (try paste_and_restore([1, 0], .Restore { after_ms: 280 })) is .Err(.Failed { .. })
         assert BoardView.text() == [1, 0]
     }
 }
 
 test "a text that the user copied after the paste is not replaced" {
     provide { std.sys.Clock.Test, PasteBoard.InMemory(.UserCopies) } {
-        assert (try paste_and_restore([1, 0])) is .Ok(_)
+        assert (try paste_and_restore([1, 0], .Restore { after_ms: 280 })) is .Ok(_)
         assert BoardView.text() == [1, 0]
     }
 }

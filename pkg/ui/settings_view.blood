@@ -288,14 +288,17 @@ fn draw_models(s: State, mut v: ui.View<Msg>, p: Palette) {
     draw_download(s, mut v, p, 320.0)
 }
 
+/// The program for the command line as a terminal needs it.
+fn SettingsPage.terminal_name(s: SettingsPage) -> str { if s.command_line.contains(" ") { "\"${s.command_line}\"" } else { s.command_line.clone() } }
+
 /// The command that adds Moustache to Claude Code.
-pub const CLAUDE_COMMAND: str = "claude mcp add --scope user moustache -- moustache-cli mcp"
+pub fn SettingsPage.claude_command(s: SettingsPage) -> str { "claude mcp add --scope user moustache -- ${s.terminal_name()} mcp" }
 
 fn draw_integration(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     if one is .ClaudeCode {
         setting(mut v, p, "Claude Code", "Claude Code can search your meetings and transcribe files. It reads them on this computer when you ask for it.") { mut v =>
             if !(s.settings_page.connection is .Connecting) { button(mut v, p, "connect", "Connect", .Primary, .ConnectClaude) }
-            button(mut v, p, "copy", "Copy the command", .Quiet, .Copy(CLAUDE_COMMAND))
+            button(mut v, p, "copy", "Copy the command", .Quiet, .Copy(s.settings_page.claude_command()))
         }
         match s.settings_page.connection {
             .Unknown => ()
@@ -305,7 +308,7 @@ fn draw_integration(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
         }
         return
     }
-    let example = "moustache-cli transcribe meeting.wav --save"
+    let example = "${s.settings_page.terminal_name()} transcribe meeting.wav --save"
     setting(mut v, p, "Command line", "Transcribe files and read your meetings in a terminal.") { mut v => button(mut v, p, "copy", "Copy the example", .Quiet, .Copy(example.clone())) }
     para(mut v, "example", example, p.muted, inter(12.0, ui.FACE_MONO))
 }

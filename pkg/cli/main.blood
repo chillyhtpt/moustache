@@ -28,6 +28,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         moustache.Polisher.Live
         moustache.Fetch.Windows
         moustache.Sha256.Windows
+        moustache.platform.MediaFiles.Windows
         Models.InFolder(models)
         Engines.Live
         Progress.Lines(loudness)

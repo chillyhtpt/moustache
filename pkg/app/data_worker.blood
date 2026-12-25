@@ -11,6 +11,8 @@ pub enum DataJob {
     AddRecovered { recording: moustache.platform.LostRecording, dictation: moustache.store.NewDictation }
     LearnVoice { name: str, print: Vec<f32>, length_ms: u64 }
     Unlearn { term: i64 }
+    /// The terms of a file. The ones that are there already stay as they are.
+    AddTerms(Vec<moustache.text.Term>)
     /// Something that the windows ask from the store.
     Ask(moustache.ui.Request)
 }
@@ -59,6 +61,17 @@ priv fn Clerk.change(mut c: Clerk, move job: DataJob, mut out: Vec<News>) needs 
             moustache.store.Store.unlearn_term(term)?
             load_words(mut out)?
         },
+        .AddTerms(terms) => {
+            let known = [t.text.lower() for t in moustache.store.Store.terms()?]
+            let added: u64 = 0
+            for term in terms {
+                if known.contains(term.text.lower()) { continue }
+                let _ = moustache.store.Store.save_term(term)?
+                added += 1
+            }
+            load_words(mut out)?
+            out.push(.Tell(.Said(if added == 1 { "Added 1 term." } else { "Added $added terms." })))
+        },
         .Ask(request) => answer(move request, now, mut out)?,
     }
 }
@@ -76,23 +89,22 @@ priv fn load_words(mut out: Vec<News>) needs { moustache.store.Store } fails { m
     out.push(.VocabularyIs(Vocabulary { terms, snippets, rules }))
 }
 
-/// Loads one entry for the right side of the timeline.
+/// Loads one meeting for the right side of its page.
 pub fn load_entry(id: moustache.store.EntryId) -> News needs { moustache.store.Store } {
-    match move (try show_entry(id)) { .Ok(msg) => .Tell(msg), .Err(error) => .Tell(.EntryFailed { id, error }) }
+    match move (try moustache.store.Store.meeting(id)) { .Ok(record) => .Tell(.MeetingLoaded { id, record }), .Err(error) => .Tell(.EntryFailed { id, error }) }
 }
 
-priv fn show_entry(id: moustache.store.EntryId) -> moustache.ui.Msg needs { moustache.store.Store } fails { moustache.store.Error } {
-    let entry = moustache.store.Store.entry(id)?
-    if entry.content is .Meeting(_) { .MeetingLoaded { id, record: moustache.store.Store.meeting(id)? } } else { .EntryLoaded(entry) }
-}
+/// The number of meetings that give suggestions.
+priv const SUGGEST_FROM: u64 = 20
 
 /// `App.take` does the requests that are not here.
 priv fn answer(move request: moustache.ui.Request, now: std.time.Timestamp, mut out: Vec<News>) needs { Files } fails { moustache.store.Error } {
     match move request {
-        .LoadTimeline { turn, query } => out.push(.Tell(match move (try moustache.store.Store.timeline(query)) {
-            .Ok(entries) => .TimelineLoaded { turn, entries },
-            .Err(error) => .TimelineFailed { turn, error },
+        .LoadTimeline { list, turn, query } => out.push(.Tell(match move (try moustache.store.Store.timeline(query)) {
+            .Ok(entries) => .TimelineLoaded { list, turn, entries },
+            .Err(error) => .TimelineFailed { list, turn, error },
         })),
+        .LoadStats { day_start } => out.push(.Tell(.StatsAre(moustache.store.Store.stats(day_start)?))),
         .LoadEntry(id) => out.push(load_entry(id)),
         .Trash(id) => moustache.store.Store.move_to_trash(id, now)?,
         .Untrash(id) => moustache.store.Store.restore(id)?,
@@ -112,10 +124,19 @@ priv fn answer(move request: moustache.ui.Request, now: std.time.Timestamp, mut 
             out.push(load_entry(meeting))
             out.push(.Tell(.Voices(moustache.store.Store.voices()?)))
         },
+        .MoveLine { meeting, segment, name } => {
+            let _ = moustache.store.Store.move_segment(meeting, segment, .Named(name))?
+            out.push(load_entry(meeting))
+        },
         .SetCorrection { id, state } => {
             if !moustache.store.Store.set_correction(id, state)? { out.push(.Tell(.Said("The text changed after this correction. Moustache kept it."))) }
         },
         .LoadWords => if (try load_words(mut out)).err() is .Some(error) { out.push(.Tell(.WordsFailed(error))) },
+        .SuggestTerms => {
+            let names = [v.name.clone() for v in moustache.store.Store.voices()?]
+            let texts = moustache.store.Store.recent_transcripts(SUGGEST_FROM)?
+            out.push(.Tell(.Suggested(suggest_terms(names, texts, moustache.store.Store.terms()?))))
+        },
         .SaveTerm(term) => { let _ = moustache.store.Store.save_term(term)?; load_words(mut out)? },
         .DeleteTerm(id) => { moustache.store.Store.delete_term(id)?; load_words(mut out)? },
         .SaveSnippet(snippet) => { let _ = moustache.store.Store.save_snippet(snippet)?; load_words(mut out)? },
@@ -124,6 +145,10 @@ priv fn answer(move request: moustache.ui.Request, now: std.time.Timestamp, mut 
         .DeleteRule(id) => { moustache.store.Store.delete_rule(id)?; load_words(mut out)? },
         .SaveSettings(settings) => moustache.store.Store.save_settings(settings)?,
         .LoadVoices => out.push(.Tell(.Voices(moustache.store.Store.voices()?))),
+        .RenameVoice { id, name } => {
+            moustache.store.Store.rename_voice(id, name, now)?
+            out.push(.Tell(.Voices(moustache.store.Store.voices()?)))
+        },
         .DeleteVoice(id) => moustache.store.Store.delete_voice(id)?,
         _ => (),
     }

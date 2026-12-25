@@ -246,7 +246,7 @@ jobs:
       - name: Check
         run: |
           $failed = @()
-          foreach ($p in "core", "text", "flow", "platform", "speech", "store", "ui", "app", "cli") {
+          foreach ($p in "core", "text", "flow", "platform", "speech", "store", "ui", "app", "cli", "pictures") {
             Write-Host "== $p"
             blood check "pkg/$p"
             if ($LASTEXITCODE -ne 0) { $failed += $p }
@@ -268,7 +268,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           $failed = @()
-          foreach ($program in @("moustache.platform.probe.main", "probe"), @("moustache.app.main", "Moustache"), @("moustache.cli.main", "moustache-cli")) {
+          foreach ($program in @("moustache.platform.probe.main", "probe"), @("moustache.app.main", "Moustache"), @("moustache.cli.main", "moustache-cli"), @("moustache.pictures.main", "pictures")) {
             Write-Host "== $($program[0])"
             blood build $program[0] -o "$env:RUNNER_TEMP\$($program[1]).exe"
             if ($LASTEXITCODE -ne 0) { $failed += $program[0] }
@@ -312,6 +312,23 @@ jobs:
           Write-Host "Words: $words"
           if ($words.Trim().Length -lt 10) { throw "The recognition gave no words" }
 
+      # Windows itself reads these formats. The same words must come out of each file.
+      - name: Write the words of an MP3, an M4A and a video
+        if: ${{ !cancelled() }}
+        run: |
+          choco install ffmpeg -y --no-progress | Out-Null
+          $cli = "$env:RUNNER_TEMP\moustache-cli.exe"
+          $failed = @()
+          foreach ($kind in "mp3", "m4a", "mp4") {
+            $file = "$env:RUNNER_TEMP\en.$kind"
+            if ($kind -eq "mp4") { ffmpeg -v error -y -f lavfi -i color=c=black:s=320x240:r=10 -i "$env:RUNNER_TEMP\en.wav" -shortest -ac 2 -ar 48000 $file }
+            else { ffmpeg -v error -y -i "$env:RUNNER_TEMP\en.wav" -ac 2 -ar 44100 $file }
+            $words = & $cli --data-dir "$env:RUNNER_TEMP\data" transcribe $file --mode memo --model parakeet --format txt --no-save | Out-String
+            Write-Host "${kind}: $words"
+            if ($LASTEXITCODE -ne 0 -or $words.Trim().Length -lt 10) { $failed += $kind }
+          }
+          if ($failed) { throw "No words from: $failed" }
+
       - name: Start the app and make pictures of the screen
         if: ${{ !cancelled() }}
         run: |
@@ -334,9 +351,20 @@ jobs:
           }
           Get-Content "$pictures\errors.txt", "$pictures\output.txt"
           if ($app.HasExited) { throw "The app stopped by itself with code $($app.ExitCode)" }
+          # Claude Code uses the same program, and it must work while Moustache is open.
+          & "$env:RUNNER_TEMP\moustache-cli.exe" meetings list
+          if ($LASTEXITCODE -ne 0) { throw "The command line cannot read the data while the app is open" }
           $app.Refresh()
           Write-Host "Window: '$($app.MainWindowTitle)', memory: $([math]::Round($app.WorkingSet64 / 1MB)) MB"
           Stop-Process -Id $app.Id
+          # Each page with example data. Only Windows has the font with the icons.
+          foreach ($page in "home", "meetings", "notes", "dictionary", "style", "set-general", "set-models", "set-help") {
+            $theme = if ($page -in "meetings", "set-models") { "dark" } else { "light" }
+            $one = Start-Process "$env:RUNNER_TEMP\pictures.exe" -ArgumentList $page, $theme -PassThru
+            Start-Sleep -Seconds 4
+            Save-Screen "page-$page"
+            Stop-Process -Id $one.Id -ErrorAction SilentlyContinue
+          }
 
       - name: Keep the pictures
         if: ${{ !cancelled() }}

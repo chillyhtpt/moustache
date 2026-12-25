@@ -1,8 +1,6 @@
 /// The rules for pasting: when to paste, when only to copy, and when the old clipboard comes back.
 namespace moustache.platform
 
-/// The other program gets this time to read the clipboard.
-pub const RESTORE_DELAY: std.time.Duration = std.time.millis(280)
 pub const CLIPBOARD_TRIES: u64 = 8
 pub const CLIPBOARD_RETRY: std.time.Duration = std.time.millis(12)
 /// The clipboard needs this time before Ctrl+V.
@@ -45,15 +43,21 @@ shareable service PasteBoard {
     fn press() fails { moustache.DesktopError }
 }
 
-/// Presses Ctrl+V, and brings the earlier text back when nobody used the clipboard after us. A failure here means
+/// Text that Windows does not give is not a reason to stop.
+priv fn before_paste() -> Option<Vec<u16>> needs { PasteBoard } {
+    match move (try PasteBoard.read()) { .Ok(text) => text, .Err(_) => .None }
+}
+
+/// Presses Ctrl+V, and can bring the earlier text back when nobody used the clipboard after us. A failure here means
 /// that the other program got no keys, and then the text stays on the clipboard.
-fn paste_and_restore(units: [u16]) needs { PasteBoard, std.sys.Clock } fails { moustache.DesktopError } {
-    // An earlier text that Windows does not give is no reason to refuse the paste.
-    let earlier: Option<Vec<u16>> = match move (try PasteBoard.read()) { .Ok(text) => text, .Err(_) => .None }
+fn paste_and_restore(units: [u16], keep: moustache.EarlierClipboard) needs { PasteBoard, std.sys.Clock } fails { moustache.DesktopError } {
+    let earlier: Option<Vec<u16>> = if keep is .Drop { .None } else { before_paste() }
     let ours = PasteBoard.write(units)?
     std.sys.Clock.sleep(CLIPBOARD_SETTLE)
     PasteBoard.press()?
-    std.sys.Clock.sleep(restore_after(RESTORE_DELAY))
+    let wait_ms = match keep { .Restore { after_ms } => after_ms, .Drop => 0 }
+    // Enter can follow, so the other program always gets the shortest time.
+    std.sys.Clock.sleep(restore_after(std.time.millis(wait_ms.to_i64())))
     // The words are in the other program now. A clipboard that is busy does not change that.
     if earlier is .Some(text) && clipboard_is_ours(ours, PasteBoard.number()) { let _ = try PasteBoard.write(text) }
 }

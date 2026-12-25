@@ -58,8 +58,29 @@ test "pasting needs Windows" {
     provide { std.Unsafe } { provide { Native, std.sys.Clock.Live, moustache.Desktop.Live } {
         assert (try moustache.Desktop.target()) is .Err(.Unsupported)
         assert (try moustache.Desktop.copy("text")) is .Err(.Unsupported)
-        assert (try moustache.Desktop.paste(moustache.Target { window: 1, executable: "", title: "" }, "text")) is .Err(.Unsupported)
+        assert (try moustache.Desktop.paste(moustache.Target { window: 1, executable: "", title: "" }, "text", .Drop)) is .Err(.Unsupported)
     } }
+}
+
+@target(os: "linux", os: "macos")
+test "file dialogs and media files need Windows" {
+    provide { std.Unsafe } { provide { Native, FileDialogs.Windows, MediaFiles.Windows } {
+        assert (try FileDialogs.choose_file(.Recording)) is .Err(.Unsupported)
+        assert (try FileDialogs.place_for("notes.md")) is .Err(.Unsupported)
+        assert (try MediaFiles.decode("talk.mp3")) is .Err(.NoDecoder)
+    } }
+}
+
+test "the list of file types ends with two zeros" {
+    let units = file_types(.TermList)
+    assert units[units.len() - 1] == 0 && units[units.len() - 2] == 0 && units[units.len() - 3] != 0
+    assert text_of(units) == "Text files"
+}
+
+test "16-bit samples become numbers from -1 to 1" {
+    let out: Vec<f32> = []
+    add_pcm([0u8, 0x80, 0, 0, 0, 0x40, 9], mut out)
+    assert out == [-1.0f32, 0.0, 0.5]
 }
 
 @target(os: "linux", os: "macos")

@@ -25,6 +25,8 @@ pub shareable extern service Kernel32 {
     fn first_process(snapshot: u64, mut record: ProcessRecord) -> i32 = "Process32FirstW"
     fn next_process(snapshot: u64, mut record: ProcessRecord) -> i32 = "Process32NextW"
     fn create_mutex(security: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn load_library(@ptr name: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn function(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
 }
 
 @target(os: "windows")
@@ -81,6 +83,15 @@ pub shareable extern service Ole32 {
     fn stop_running(cookie: u64) -> i32 = "CoDecrementMTAUsage"
     fn free(memory: u64) = "CoTaskMemFree"
     fn clear(mut value: PropertyValue) -> i32 = "PropVariantClear"
+    fn start_thread(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
+    fn end_thread() = "CoUninitialize"
+}
+
+@target(os: "windows")
+pub shareable extern service Comdlg32 {
+    fn open_file(mut record: DialogRecord) -> i32 = "GetOpenFileNameW"
+    fn save_file(mut record: DialogRecord) -> i32 = "GetSaveFileNameW"
+    fn last_error() -> u32 = "CommDlgExtendedError"
 }
 
 @target(os: "windows")
@@ -145,7 +156,7 @@ pub shareable extern service Memory {
     fn write_units(to: u64, @ptr from: [u16], bytes: u64) -> u64 = "memcpy"
 }
 
-/// The methods of COM objects. The first argument is the address of the method, from `method`.
+/// The methods of COM objects, and functions of a library that opens later. The first argument is the address.
 pub shareable extern service Com {
     @indirect fn release(at: u64, this: u64) -> u32
     @indirect fn query(at: u64, this: u64, iid: Guid, mut out: u64) -> i32
@@ -162,10 +173,20 @@ pub shareable extern service Com {
     @indirect fn get_buffer(at: u64, this: u64, mut data: u64, mut frames: u32, mut flags: u32, position: u64, time: u64) -> i32
     @indirect fn release_buffer(at: u64, this: u64, frames: u32) -> i32
     @indirect fn set_mute(at: u64, this: u64, mute: i32, context: u64) -> i32
+    @indirect fn start_media(at: u64, version: u32, flags: u32) -> i32
+    @indirect fn stop_media(at: u64) -> i32
+    @indirect fn new_media_type(at: u64, mut out: u64) -> i32
+    @indirect fn new_reader(at: u64, @ptr path: [u16], attributes: u64, mut out: u64) -> i32
+    @indirect fn select_stream(at: u64, this: u64, stream: u32, on: i32) -> i32
+    @indirect fn set_guid(at: u64, this: u64, key: Guid, value: Guid) -> i32
+    @indirect fn set_number(at: u64, this: u64, key: Guid, value: u32) -> i32
+    @indirect fn set_media_type(at: u64, this: u64, stream: u32, reserved: u64, kind: u64) -> i32
+    @indirect fn read_sample(at: u64, this: u64, stream: u32, control: u32, actual: u64, mut flags: u32, time: u64, mut sample: u64) -> i32
+    @indirect fn lock_buffer(at: u64, this: u64, mut data: u64, most: u64, mut count: u32) -> i32
 }
 
 /// Everything that the layers of this package need from Windows. The app provides it one time, outside the layers.
-pub bundle Native = { Kernel32, User32, Ole32, Shell32, Wts32, Advapi32, Winhttp, Bcrypt, Memory, Com, KeyEntries, TrayEntries }
+pub bundle Native = { Kernel32, User32, Ole32, Comdlg32, Shell32, Wts32, Advapi32, Winhttp, Bcrypt, Memory, Com, KeyEntries, TrayEntries }
 
 /// The address of method `index` of a COM object.
 priv fn method(object: u64, index: u64) -> u64 needs { Memory } {

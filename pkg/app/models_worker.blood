@@ -15,6 +15,15 @@ priv fn speaker_files() -> Vec<moustache.speech.ModelFile> {
     files
 }
 
+/// Deletes the files of a model that no engine uses.
+pub fn delete_model(part: moustache.ui.ModelPart, root: str) -> Vec<News> needs { std.sys.Fs } {
+    let files = match part { .Gemma => moustache.speech.ModelId.Gemma.files(), .Parakeet => moustache.speech.ModelId.Parakeet.files(), .Speakers => speaker_files() }
+    let out: Vec<News> = []
+    if (try moustache.speech.uninstall(files, root)) is .Err(_) { out.push(.Tell(.Said("Windows did not delete the model. Start Moustache again, and then try again."))) }
+    out.push(.ModelsAre(find_models(root)))
+    out
+}
+
 /// Gets the models that are not here, the small ones first, so the first dictation does not wait for all of them.
 pub fn install_models(root: str, tell: |move News| -> () from { tell }) needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } {
     let before = find_models(root)

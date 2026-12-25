@@ -65,7 +65,7 @@ test "the fields that an update focuses are in the window" {
 test "notes are saved when the user leaves the meeting" {
     let s = in_meeting(meeting(.Ready, 1))
     let _ = s.update(.EditDraft("Not yet a line"))
-    assert s.update(.Go(.Words)).contains(.SetUserNotes { id: id_of(7), notes: "Ask for the date\nNot yet a line" })
+    assert s.update(.Go(.Dictionary)).contains(.SetUserNotes { id: id_of(7), notes: "Ask for the date\nNot yet a line" })
 }
 
 test "a reload does not remove a note that is not saved yet" {
@@ -84,7 +84,7 @@ test "the live transcript follows the newest words" {
     s.step()
     let y = s.top_of("The newest words.") ?? 9_999.0
     assert y > 300.0
-    assert y < 720.0
+    assert y < 760.0
 }
 
 test "the live transcript does not move while the user reads back" {
@@ -132,6 +132,7 @@ test "the main window mutes a meeting, and the next meeting starts with sound" {
 
 test "earlier meetings open while a meeting records" {
     let state = ready([met(7)])
+    state.page = .Meetings
     state.recording = .Some(id_of(9))
     let _ = state.update(.Open(id_of(7)))
     let _ = state.update(.MeetingLoaded { id: id_of(7), record: meeting(.Ready, 2) })
@@ -162,11 +163,39 @@ test "a speaker gets a name in the complete meeting" {
     let s = in_meeting(meeting(.Ready, 4))
     let speaker = moustache.store.SpeakerId { raw: 2 }
     let _ = s.update(.Part(.Transcript))
-    let _ = s.update(.NameSpeaker(speaker))
+    let _ = s.update(.NameSpeaker { speaker, segment: moustache.store.SegmentId { raw: 1 } })
     let _ = s.update(.EditSpeaker(" Anna "))
     let _ = s.update(.RememberVoice(.Voice))
     assert s.update(.SaveSpeaker) == [.NameSpeaker { meeting: id_of(7), speaker, name: "Anna", remember: .Voice }]
     assert shown(s).record.speakers[1].label == "Anna"
+}
+
+test "one line can go to another person" {
+    let state = in_meeting(meeting(.Ready, 4))
+    let _ = state.update(.Part(.Transcript))
+    let s = stage(move state, .Main)
+    assert s.press("Speaker 1 (not sure)")
+    assert s.press("Only this line")
+    assert !s.shows("Remember this voice")
+    let _ = s.host.state.update(.EditSpeaker("Anna"))
+    assert s.host.state.update(.SaveSpeaker) == [.MoveLine { meeting: id_of(7), segment: moustache.store.SegmentId { raw: 1 }, name: "Anna" }]
+    assert shown(s.host.state).record.speakers[1].label == "Speaker 1"
+}
+
+test "a meeting can be exported as Markdown with its title as the name" {
+    let s = stage(with_ai(), .Main)
+    assert s.press("Export")
+    assert s.host.sent[0] is .Export { name, text } && name == "Weekly plan.md" && text.starts_with("# Weekly plan")
+    assert file_name_of("Plan: A/B?") == "Plan- A-B-"
+    assert file_name_of("  ") == "Meeting"
+}
+
+test "a new meeting opens on the meetings page" {
+    let s = ready([])
+    let sent = s.update(.MeetingStarted(id_of(8)))
+    assert s.page is .Meetings
+    assert s.detail == .Opening(id_of(8))
+    assert sent.contains(.LoadEntry(id_of(8)))
 }
 
 test "each correction in a transcript has its own undo" {

@@ -30,6 +30,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             moustache.Sha256.Windows
             moustache.platform.Signature.Windows
             moustache.platform.Programs.Windows
+            moustache.platform.FileDialogs.Windows
+            moustache.platform.MediaFiles.Windows
             moustache.speech.LiteRt
             moustache.speech.Sherpa
             moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(folders.models, gemma_cache))
@@ -97,6 +99,7 @@ priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Opti
     defer Lines.release(move lines)
     let state = moustache.ui.State.new(settings, VERSION)
     state.main_open = start is .WithWindow
+    state.settings_page.command_line = command_line_path()
     let owner = Owner {
         app: App.new(settings, folders.clone()), desk: moustache.ui.Desk { state, requests: [] },
         runner: ui.app.Runner.open<moustache.ui.Window, moustache.ui.Msg>(), icon: tray_icon(),
@@ -119,9 +122,7 @@ priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Opti
 /// The installer puts the picture next to the program. Without it Windows shows its standard icon.
 priv fn tray_icon() -> Vec<u8> needs { std.sys.Process, std.sys.Fs } {
     let .Ok(program) = (try std.sys.Process.self_path()) else { return [] }
-    let end: u64 = 0
-    for i in 0..program.len() { if program.byte(i) == '\\' || program.byte(i) == '/' { end = i + 1 } }
-    std.sys.Fs.read("${program[..end]}tray.png") ?? []
+    std.sys.Fs.read("${folder_of(program)}tray.png") ?? []
 }
 
 /// One turn. `false` when Moustache must end.
@@ -154,7 +155,7 @@ priv fn Owner.carry(mut o: Owner, lines: Lines, move work: Work) needs { OwnerTo
     let .Some(mine) = lines.hand_out(move work) else { return }
     match move mine {
         .Tell(msg) => o.tell(move msg),
-        .Keys(options) => if (try moustache.platform.Keyboard.start(options)) is .Err(_) { o.hear(lines, .KeysFailed) },
+        .Keys(options) => if (try moustache.platform.Keyboard.start(options)) is .Ok(_) { o.tell(.KeyIs(.Working)) } else { o.hear(lines, .KeysFailed) },
         // The other dictation keys do nothing useful for a short press.
         .PassKey => if o.desk.state.settings.keys.key is .CapsLock { let _ = try moustache.platform.Keyboard.tap_caps_lock() },
         .SaveReport { path, text } => o.tell(if (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) { .ReportSent(path) } else { .ReportFailed }),
@@ -176,8 +177,9 @@ priv fn Owner.tell(mut o: Owner, move msg: moustache.ui.Msg) needs { OwnerTools 
     for request in move o.desk.state.update(move msg) { o.desk.requests.push(move request) }
 }
 
-priv fn Owner.show_tray(o: Owner) needs { OwnerTools } {
+priv fn Owner.show_tray(mut o: Owner) needs { OwnerTools } {
     let start = moustache.platform.Startup.setting() ?? moustache.platform.StartWithWindows.Off
+    o.tell(.StartsWithWindows(start is .On))
     // Without the icon the bar and the key still work, and a second start opens the window.
     let _ = try moustache.platform.NotificationArea.show(tray_look(o.icon, start))
 }

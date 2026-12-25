@@ -16,7 +16,7 @@ test "a dictation goes from the key to the window, the store and the timeline" {
         assert saved[0].polish == .Some(.Applied)
         assert saved[0].delivery == .Some(.Pasted)
         assert saved[0].audio_ms == 1_000
-        assert r.state.timeline.entries.len() == 1
+        assert r.state.home.entries.len() == 1
         // The sound stays as a recent recording, and not as lost sound.
         assert moustache.platform.find_lost_recording("/m/recovery", []) == .None
         r.wait(3_000)
@@ -198,7 +198,7 @@ test "the sound of a crash comes back as a dictation in the timeline" {
         assert dictations()?[0].app == "notes.exe"
         assert dictations()?[0].audio_ms == 3_000
         assert Computer.pasted().is_empty()
-        assert r.state.timeline.entries.len() == 1
+        assert r.state.home.entries.len() == 1
         let again = open_rig(EVERY_MODEL)?
         assert again.state.banners.is_empty()
     }

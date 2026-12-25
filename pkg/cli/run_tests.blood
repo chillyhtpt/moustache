@@ -8,7 +8,7 @@ test "a meeting gets speakers, notes and a number, and it is in the list" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
         Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted(two_turns()), Engines.Ready
-        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         write_two_voices("/call.wav")?
         assert run_words(["transcribe", "/call.wav", "--title", "Design review"]) == 0
@@ -35,7 +35,7 @@ test "a memo has one speaker and no notes, and it can stay out of Moustache" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
         Recognizer.Scripted(["Buy milk."], .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
-        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet)
+        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         write_two_voices("/memo.wav")?
         assert run_words(["transcribe", "/memo.wav", "--mode", "memo", "--no-save", "--format", "srt", "--out", "/memo.srt"]) == 0
@@ -50,7 +50,7 @@ test "a missing model gives status 3 and tells the command that installs it" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
         Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
-        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet)
+        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         write_two_voices("/call.wav")?
         assert run_words(["transcribe", "/call.wav"]) == 3
@@ -64,7 +64,7 @@ test "a file that is not there gives status 1, and a wrong option gives status 2
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
         Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
-        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         assert run_words(["inspect", "/no.wav"]) == 1
         assert std.sys.Stdio.Capture.stderr_text()? == "error: File not found: /no.wav\n"
@@ -78,7 +78,7 @@ test "the other engine continues when the first fails" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
         Recognizer.Scripted(["Hello."], .Some(moustache.store.SpeechSettings {}.engine)), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
-        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         write_two_voices("/memo.wav")?
         assert run_words(["transcribe", "/memo.wav", "--mode", "memo", "--no-save", "--format", "txt"]) == 0
@@ -90,7 +90,7 @@ test "an engine that the user names has no spare engine" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
         Recognizer.Scripted(["Hello."], .Some(.Gemma)), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
-        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet)
+        Models.Fixed(EVERY_MODEL.to_vec()), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         write_two_voices("/memo.wav")?
         assert run_words(["transcribe", "/memo.wav", "--mode", "memo", "--no-save", "--model", "gemma"]) == 1
@@ -102,7 +102,7 @@ test "status and models tell what is missing" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
         Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
-        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet)
+        Models.Fixed([.Parakeet]), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         assert run_words(["status", "--json"]) == 0
         let status = std.json.decode<Status>(std.sys.Stdio.Capture.stdout_text()?)?
@@ -118,7 +118,7 @@ test "an install without a connection gives status 1" {
     provide {
         std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Process.Exits(0), moustache.Fetch.None, moustache.Sha256.InBlood
         Recognizer.Scripted(heard(), .None), Polisher.LastLine, Speakers.Scripted([]), Engines.Ready
-        Models.Fixed([]), Progress.Lines(.Quiet)
+        Models.Fixed([]), Progress.Lines(.Quiet), moustache.platform.MediaFiles.None
     } {
         assert run_words(["models", "install", "parakeet"]) == 1
         assert std.sys.Stdio.Capture.stderr_text()?.contains("There is no connection to the server.")
