@@ -13,7 +13,7 @@ Package {
             "Global*", "lstrlenW", "Get*", "Set*", "CloseHandle", "WaitForSingleObject", "CreateThread", "Open*",
             "QueryFullProcessImageNameW", "CreateToolhelp32Snapshot", "Process32*", "CreateMutexW", "AllowSetForegroundWindow",
             "BringWindowToTop", "Is*", "AttachThreadInput", "FindWindow*", "SendInput", "CloseClipboard", "EmptyClipboard",
-            "UnhookWindowsHookEx", "CallNextHookEx", "Register*", "CreateWindowExW", "Destroy*", "DefWindowProcW",
+            "UnhookWindowsHookEx", "CallNextHookEx", "KillTimer", "Register*", "CreateWindowExW", "Destroy*", "DefWindowProcW",
             "DispatchMessageW", "Post*", "CreateIconFromResourceEx", "LoadIconW", "CreatePopupMenu", "AppendMenuW",
             "TrackPopupMenu", "Co*", "PropVariantClear", "Shell_NotifyIconW", "ShellExecuteW", "SHGetKnownFolderPath", "WTS*", "Cred*", "Reg*",
             "WinHttp*", "BCrypt*", "LoadLibraryExW", "CommDlgExtendedError",
