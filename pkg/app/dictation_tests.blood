@@ -147,10 +147,28 @@ test "when Gemma fails, Parakeet writes the words" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
         Computer.will_hear(["still fine"])
         Computer.change(.Break(.Gemma))
-        let r = open_rig(EVERY_MODEL)?
+        let r = open_rig_with(.Gemma, EVERY_MODEL)?
         r.dictate(1_000)
         assert Computer.pasted() == ["still fine."]
         assert dictations()?[0].engine == .Some(.Parakeet)
+    }
+}
+
+test "Parakeet writes the words when the user did not select a recognizer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["the usual words"])
+        let r = open_rig(EVERY_MODEL)?
+        r.dictate(1_000)
+        assert dictations()?[0].engine == .Some(.Parakeet)
+    }
+}
+
+test "Gemma writes the words while Parakeet is not here" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.will_hear(["other words"])
+        let r = open_rig(Models { gemma: true })?
+        r.dictate(1_000)
+        assert dictations()?[0].engine == .Some(.Gemma)
     }
 }
 

@@ -198,9 +198,9 @@ fn draw_speech_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) 
             let all = language_choices(speech.language) { language => s.with_speech(moustache.store.SpeechSettings { language: language.clone(), ..speech.clone() }) }
             menu_row(s, mut v, p, one, "Language", "\"Automatic\" finds the language of each dictation.", language_label(speech.language), all, 4)
         }
-        .Engine => setting(mut v, p, "Recognizer", "Gemma is the most accurate. Parakeet is the fastest.") { mut v =>
-            option(mut v, p, "accurate", "Gemma", speech.engine is .Gemma, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Gemma, ..speech.clone() })))
-            option(mut v, p, "fast", "Parakeet", speech.engine is .Parakeet, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Parakeet, ..speech.clone() })))
+        .Engine => setting(mut v, p, "Recognizer", "Parakeet is the fastest and knows 25 languages. Gemma knows more languages.") { mut v =>
+            option(mut v, p, "parakeet", "Parakeet", speech.engine is .Parakeet, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Parakeet, ..speech.clone() })))
+            option(mut v, p, "gemma", "Gemma", speech.engine is .Gemma, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Gemma, ..speech.clone() })))
         }
         _ => toggle_row(mut v, p, "Remove filler words", "Removes words such as \"um\" and \"uh\", also when the AI is off.", speech.remove_fillers,
             s.with_speech(moustache.store.SpeechSettings { remove_fillers: !speech.remove_fillers, ..speech.clone() }))

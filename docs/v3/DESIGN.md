@@ -109,17 +109,18 @@ The main window offers this recording again. Moustache moves the recording to th
 
 | Engine | Runtime | Use |
 | --- | --- | --- |
-| Gemma 4 E2B | LiteRT-LM 0.21.0 | Default speech recognition, AI polish and meeting notes |
-| Parakeet TDT 0.6B v3 | sherpa-onnx 2.0.3 | Fallback speech recognition, and word timings for meetings |
+| Gemma 4 E2B | LiteRT-LM 0.21.0 | AI polish, meeting notes, and speech recognition when Parakeet cannot do it |
+| Parakeet TDT 0.6B v3 | sherpa-onnx 2.0.3 | Default speech recognition, and word timings for meetings |
 
-The user selected Gemma 4 as the default on 2026-12-23.
+The user selected Parakeet as the default for speech on 2026-12-25. Version 3.0.0 used Gemma 4.
+Version 3.0.0 also stored its default as a choice of the user. Version 3.1.0 does not read that value, so all users start with Parakeet.
 LiteRT-LM replaces llama.cpp, Qwen and Whisper.
 Gemma 4 accepts a maximum of 30 seconds of audio in one request. Moustache divides longer audio at pauses.
-Moustache uses Parakeet when Gemma is not installed, does not load, or fails. The user can also select Parakeet in Settings.
+Moustache uses Gemma when Parakeet is not installed or does not know the selected language. The user can also select Gemma in Settings.
+If the user selects Gemma, Parakeet continues the work when Gemma fails. If Parakeet fails, Moustache keeps the sound and offers it again.
 Google publishes a FLEURS word error rate of 0.09 for Gemma 4 E2B. Google does not publish a result for Dutch.
 A benchmark on 2026-12-23 compared the two engines on 120 public Dutch FLEURS recordings (21 minutes) on a GitHub processor.
 Parakeet had a word error rate of 11.7% in 94 seconds. Gemma had 14.4% in 396 seconds.
-The user must decide if Parakeet becomes the default for speech.
 
 ## Data
 
@@ -209,11 +210,10 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 
 ## Checks before a release
 
-1. Run the workflow `.github/workflows/v3-windows.yml`. It passed on 2026-12-23.
+1. Run the workflow `.github/workflows/v3-windows.yml`. It passed on 2026-12-25.
 2. Make the installer and test it on a clean Windows computer.
 3. Test the keyboard, the microphone, the paste function and the notification area by hand.
-4. Select the default speech engine. The measurement is complete.
-5. Test one real Teams call from the offer to the notes.
+4. Test one real Teams call from the offer to the notes.
 
 ## Known limits
 

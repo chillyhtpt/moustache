@@ -5,7 +5,7 @@ priv fn unusual_settings() -> Settings {
     Settings {
         setup: .FirstDictation
         keys: KeySettings { key: .Insert, hold_ms: 300, double_press_ms: 500, short_press: .PassToWindows }
-        speech: SpeechSettings { microphone: .Some("Mic 1"), language: .Some("nl"), engine: .Parakeet, remove_fillers: false }
+        speech: SpeechSettings { microphone: .Some("Mic 1"), language: .Some("nl"), engine: .Gemma, remove_fillers: false }
         polish: PolishSettings {
             enabled: false
             styles: moustache.text.Styles { work_chat: .Formal, email: .Casual, notes: .Concise, code: .Formal, other: .Casual }
@@ -31,6 +31,12 @@ test "every setting survives the file" {
         Store.save_settings(Settings {})?
         assert Store.settings()? == Settings {}
     }
+}
+
+test "the default recognizer of version 3.0.0 does not stay" {
+    let rows: Map<str, str> = Map.new()
+    rows.insert("speech.engine", "Gemma")
+    assert settings_of(Fields { values: rows }).speech.engine == .Parakeet
 }
 
 test "every field of the unusual settings is unusual" {

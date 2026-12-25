@@ -39,7 +39,7 @@ pub struct SpeechSettings {
     pub microphone: Option<str> = .None
     /// `.None` lets the recognizer find the language.
     pub language: Option<str> = .None
-    pub engine: moustache.Engine = .Gemma
+    pub engine: moustache.Engine = .Parakeet
     pub remove_fillers: bool = true
 }
 
@@ -139,7 +139,8 @@ priv fn settings_of(f: Fields) -> Settings {
         speech: SpeechSettings {
             microphone: f.text("speech.microphone")
             language: f.text("speech.language")
-            engine: f.one_of("speech.engine", moustache.Engine.values(), d.speech.engine)
+            // Version 3.0.0 stored its default, Gemma, as `speech.engine`. The new name ignores that value.
+            engine: f.one_of("speech.recognizer", moustache.Engine.values(), d.speech.engine)
             remove_fillers: f.flag("speech.remove_fillers", d.speech.remove_fillers)
         }
         polish: PolishSettings {
@@ -188,7 +189,7 @@ priv fn setting_rows(s: Settings) -> Vec<(str, str)> {
         ("keys.short_press", name_of(s.keys.short_press)),
         ("speech.microphone", s.speech.microphone.clone() ?? ""),
         ("speech.language", s.speech.language.clone() ?? ""),
-        ("speech.engine", name_of(s.speech.engine)),
+        ("speech.recognizer", name_of(s.speech.engine)),
         ("speech.remove_fillers", "${s.speech.remove_fillers}"),
         ("polish.enabled", "${s.polish.enabled}"),
         ("polish.work_chat", name_of(styles.work_chat)),

@@ -61,12 +61,12 @@ test "the recovery of old sound does not offer a dictation that waits for its wo
 test "the spare engine writes the saved sound when the first engine fails" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
         Computer.will_hear(["words before the crash"])
-        let first = open_rig(EVERY_MODEL)?
+        let first = open_rig_with(.Gemma, EVERY_MODEL)?
         first.key(.Down)
         Computer.speak(voice(2_000))
         first.wait(1_000)
         Computer.change(.Break(.Gemma))
-        let r = open_rig(EVERY_MODEL)?
+        let r = open_rig_with(.Gemma, EVERY_MODEL)?
         r.press(.AcceptBanner)
         assert dictations()?[0].heard == "words before the crash"
         assert dictations()?[0].engine == .Some(.Parakeet)

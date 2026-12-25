@@ -30,8 +30,10 @@ bundle World = { Computer, Recording, Speech, Meetings, FileWork, moustache.plat
 fn test_folders() -> moustache.platform.Folders { moustache.platform.Folders { root: "/m", models: "/m/models", data: "/m/data", recovery: "/m/recovery" } }
 
 /// Starts Moustache as `main` does.
-fn open_rig(models: Models) -> Rig needs { World } fails { moustache.store.Error } {
-    moustache.store.Store.save_settings(moustache.store.Settings { setup: .Finished })?
+fn open_rig(models: Models) -> Rig needs { World } fails { moustache.store.Error } { open_rig_with(.Parakeet, models)? }
+
+fn open_rig_with(engine: moustache.Engine, models: Models) -> Rig needs { World } fails { moustache.store.Error } {
+    moustache.store.Store.save_settings(moustache.store.Settings { setup: .Finished, speech: moustache.store.SpeechSettings { engine } })?
     let _ = open_store(test_folders())
     let _ = try moustache.platform.name_lost_recording("/m/recovery")
     let settings = moustache.store.Store.settings()?
