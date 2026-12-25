@@ -1,6 +1,6 @@
 # Moustache 3 design
 
-Date: 2026-12-23. Status: in development on the branch `v3-blood`.
+Date: 2026-12-25. Status: preview releases from the branch `main`.
 
 ## Goal
 
@@ -23,13 +23,26 @@ Speech recognition and Artificial Intelligence (AI) functions run on the compute
 
 ## Main window
 
-The window has three destinations.
+The first preview had three pages. The user tested it on 2026-12-25 and rejected this. The window now has six pages.
 
-| Destination | Content |
+| Page | Content |
 | --- | --- |
-| Timeline | All dictations and meetings in one list, with one search field. |
-| Words | Terms, snippets and tone for each application. |
-| Settings | Key, microphone, speech engine, AI polish and privacy, on one page. |
+| Home | The numbers, a field to test the dictation, the import of a file, and all dictations by day. |
+| Meetings | The list of meetings, and beside it the open meeting with its notes and its transcript. |
+| Dictionary | Terms, a search, the import of a list, and suggestions from the last meetings. |
+| Snippets | Short words that become a complete text. |
+| Style | The AI polish, the style for each kind of application with an example, and the rules of the user. |
+| Settings | General, Dictation, Meetings, Voices, Models, Integrations, and Help and updates. |
+
+The menu is at the left. "Settings" is at the bottom of the menu, and the state of Moustache is at the top.
+The sources of this design are Wispr Flow, Granola, Hex and the guidelines of Microsoft for settings:
+
+- From Wispr Flow: a home page with the numbers and the dictations by day, and one page for each kind of word.
+- From Granola: meetings by day, the notes of the user first, and AI text with a different color and a link to its source.
+- From Hex: a field to test the dictation, and the target application of each dictation.
+- From Microsoft: one card for each setting, with the control at the right. A change has an immediate effect.
+
+`pkg/pictures` draws each page with example data. The Windows workflow keeps pictures of these pages.
 
 Setup has three steps: microphone, key, and first dictation. The model download runs at the same time.
 
@@ -45,7 +58,8 @@ Setup has three steps: microphone, key, and first dictation. The model download 
 | `pkg/platform` | `moustache.platform` | Windows input, audio, paste, call detection, credentials, HTTPS | Yes |
 | `pkg/ui` | `moustache.ui` | Bar and main window | No |
 | `pkg/app` | `moustache.app` | Desktop entry point, worker tasks and Windows installer definition | No |
-| `pkg/cli` | `moustache.cli` | Command line and Model Context Protocol (MCP) server | No |
+| `pkg/cli` | `moustache.cli` | Command line, Model Context Protocol (MCP) server, and the transcript of a file | No |
+| `pkg/pictures` | `moustache.pictures` | Pictures of the pages for a look at the design | No |
 
 ## Engineering rules
 
@@ -59,7 +73,7 @@ Setup has three steps: microphone, key, and first dictation. The model download 
 
 ## Program structure
 
-One owner thread holds the windows and all decisions. The other work runs on seven worker tasks.
+One owner thread holds the windows and all decisions. The other work runs on nine worker tasks.
 Each worker has one channel for its jobs. All workers send their news to the owner thread through one channel.
 
 | Worker | Work |
@@ -70,7 +84,9 @@ Each worker has one channel for its jobs. All workers send their news to the own
 | Data | Reads and writes the database. |
 | Listen | Finds calls and reads the sound of a meeting. |
 | Scribe | Writes the transcript and the notes of a meeting. |
-| Models | Finds and downloads the models and the installer of a new version. |
+| Models | Finds, downloads and deletes the models. Downloads the installer of a new version. |
+| Files | Shows the file windows of Windows, reads term lists, exports meetings, and connects Claude Code. |
+| Import | Writes the transcript and the notes of a sound file. |
 
 `App` in `pkg/app/app.blood` is pure. It receives one piece of news and gives a list of work.
 The tests thus use the real decisions without tasks, devices or models.
@@ -107,6 +123,11 @@ The user must decide if Parakeet becomes the default for speech.
 
 ## Data
 
+On Windows only one program can use the database at a time.
+The Data worker closes the file after one second without work, and the next job opens it again.
+A program that finds the file in use waits for a maximum of 5 seconds.
+The command line and Claude Code can thus read the data while Moustache is open.
+
 Moustache 3 writes a new file, `moustache3.db`.
 It reads the version 2 file, `moustache.db`, one time and does not change it.
 Version 2.4.9 can thus continue to operate after a return to that version.
@@ -114,7 +135,7 @@ The two versions use the same data folder. The new installer uses a different pr
 
 ## Updates and releases
 
-Moustache looks for an update 30 seconds after the start, and then each 6 hours.
+Moustache looks for an update 30 seconds after the start, and then each 6 hours. The user can stop this in Settings.
 It reads one small file from the GitHub release `v3-updates`. This file has a version, an address, a size and a SHA-256.
 An ECDSA P-256 signature protects the file. Windows CNG checks the signature before Moustache uses the file.
 Moustache then downloads the installer and compares its SHA-256. It accepts only a higher version.
@@ -132,7 +153,7 @@ Version 3 is a prerelease, because the updates of version 2 read the latest norm
 
 ## State of the functions
 
-Date: 2026-12-23. This table compares version 3 with version 2.4.9.
+Date: 2026-12-25. This table compares version 3 with version 2.4.9.
 
 - "Done" means that the code is complete and that tests on Linux pass.
 - "Partial" means that a part is missing.
@@ -140,7 +161,7 @@ Date: 2026-12-23. This table compares version 3 with version 2.4.9.
 
 On 2026-12-23 all tests passed on a GitHub computer with Windows. The app started there and showed the setup window and the bar.
 The command line downloaded Parakeet there and wrote the words of a recording.
-No part of version 3 has run with a microphone, a real keyboard or a graphics processor. Nobody has tested the paste function in another application.
+On 2026-12-25 the user tested version 3.0.0 on a computer with a microphone. Dictation works in English and in Dutch.
 A file name in the "Evidence" column is a test file, unless the text says something different.
 
 | Function of version 2.4.9 | State | Evidence or missing part |
@@ -150,13 +171,13 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 | Dictation during processing | Done | `pkg/app/dictation_tests.blood` |
 | Cancel and restore, also during processing | Done | `pkg/app/dictation_tests.blood` |
 | Recognition during a long dictation | Done | `pkg/app/dictation_tests.blood` |
-| Keyboard hook, audio, paste and notification area on Windows | Partial | The rules have tests in `pkg/platform`. The Windows calls did not run. |
+| Keyboard hook, audio, paste and notification area on Windows | Done | `pkg/platform`, and the test of the user on 2026-12-25. |
 | Text stays on the clipboard for a window with administrator rights | Done | `pkg/app/dictation_tests.blood`, `pkg/platform/paste_tests.blood` |
-| Settings for the clipboard restore | Missing | Moustache always restores the clipboard after 280 ms. The page does not show these settings. |
+| Settings for the clipboard restore | Done | `pkg/app/window_tests.blood`, `pkg/platform/paste_tests.blood` |
 | Filler words, terms and snippets | Done | `pkg/text` |
 | Tone and rules for each application | Done | `pkg/text/tone_tests.blood`, `pkg/app/dictation_tests.blood` |
 | Words that Moustache learns from a correction in another application | Missing | The rules are in `pkg/text/learning.blood`. The app does not read the text field. |
-| Import of a term list | Missing | No code. |
+| Import of a term list | Done | `pkg/app/window_tests.blood` |
 | AI polish on the computer, with a limit of 4 seconds | Partial | `pkg/app/dictation_tests.blood`. The real model did not run on Windows. |
 | AI polish with OpenRouter or Ollama | Missing | The plan for version 3 has no cloud engine. |
 | Recognition with Parakeet | Partial | `pkg/speech`. No measurement with real speech in this step. |
@@ -169,18 +190,20 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 | Meeting offer when a call starts | Partial | `pkg/app/meeting_tests.blood`. Only the main window shows the offer. Version 2 also shows it in the bar. |
 | Meeting transcript, speakers and notes | Done | `pkg/app/meeting_tests.blood`, `pkg/flow/meeting` |
 | Automatic stop when the call ends | Done | `pkg/app/meeting_tests.blood`, `pkg/flow/meeting/call_end_tests.blood` |
-| Correction of the speaker of one line | Missing | The store has the function (`pkg/store/meeting_tests.blood`). The window has no control for it. |
+| Correction of the speaker of one line | Done | `pkg/ui/meeting_tests.blood`, `pkg/store/meeting_tests.blood` |
 | Meeting mute that follows Teams | Missing | Moustache follows the microphone switch of Windows only. The page does not show this setting. |
 | Mute button for a meeting | Done | `pkg/app/meeting_tests.blood`, `pkg/ui/bar_tests.blood`. It mutes only the recording of Moustache. The call does not change. |
 | Voices that Moustache recognizes | Partial | `pkg/store/voice_tests.blood`. A voice from a file is not possible. |
-| Import of a recording in the app | Missing | The app tells the user to use the command line. |
-| Import of a recording in the command line | Partial | `pkg/cli/sound_tests.blood`. It reads WAV and FLAC only. |
-| Command line and MCP server | Partial | `pkg/cli`. It did not run on Windows. |
+| Import of a recording in the app | Done | `pkg/app/window_tests.blood`. Nobody selected a file in the real file window yet. |
+| Import of a recording in the command line | Done | `pkg/cli/sound_tests.blood`. Windows reads MP3, M4A and video. The Windows workflow tests these formats. |
+| Command line and MCP server | Done | `pkg/cli`. The Windows workflow starts the command line while the app is open. |
 | Automatic updates | Partial | `pkg/app/updates_tests.blood`, `pkg/platform/updates_tests.blood`. Nobody did a complete update from one published version to the next. |
 | Crash reports and diagnostics | Partial | The app saves a text file on the computer. It has no crash dump, no log file and no function to send the file. |
-| Usage numbers | Missing | The store has the numbers (`pkg/store/dictation_tests.blood`). The window does not show them. |
-| Deletion of a model in the app | Missing | `pkg/speech/download.blood` has the function. No control uses it. |
-| Button that connects Claude Code | Missing | The user registers the command line by hand. |
+| Export of a meeting as Markdown | Done | `pkg/app/window_tests.blood`, `pkg/ui/meeting_tests.blood` |
+| Term suggestions from meetings | Done | `pkg/app/window_tests.blood` |
+| Usage numbers | Done | `pkg/app/window_tests.blood`, `pkg/store/dictation_tests.blood` |
+| Deletion of a model in the app | Done | `pkg/app/window_tests.blood` |
+| Button that connects Claude Code | Partial | `pkg/app/files_worker.blood`. It did not run on a computer with Claude Code. |
 | Start with Windows | Partial | `pkg/platform/computer_tests.blood`. The Windows calls did not run. |
 | Installer for one user | Partial | `scripts/windows/v3-verify-installer.ps1` installs, updates and removes Moustache on a GitHub computer. Nobody used it on the computer of a user. |
 
@@ -196,7 +219,7 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 
 - Blood is pre-alpha. A new compiler version can break the source code. The workspace pins version 0.0.19.
 - Blood support for Windows is experimental. The 0.0.19 release has no Windows compiler archive.
-- No test uses the app and the command line with one database at the same moment.
+- An open file window delays the end of the program until the user closes it.
 - A meeting with much speech in the queue can delay the end of the program.
 - A crash during a meeting loses the speech that has no words yet. The database keeps the words from before the crash.
 - The microphone can stop during a dictation without an error from Windows. The bar shows "Listening" for a maximum of 5 seconds more. Then the dictation ends with a message.

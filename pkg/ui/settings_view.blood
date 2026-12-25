@@ -21,7 +21,7 @@ pub const LANGUAGES: [(str, str); 8] = [
 
 fn draw_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
     v.row("settings", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
-        v.col("sections", ui.Box { w: .Fixed(152.0), h: .Fill, gap: 2.0 }) { mut v =>
+        v.col("sections", ui.Box { w: .Fixed(152.0), h: .Fill, gap: 2.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
             para(mut v, "name", "Settings", p.text, inter(24.0, ui.FACE_SEMIBOLD))
             v.spacer("under name", .Fill, .Fixed(8.0))
             for section in Section.values() { draw_section(mut v, p, section, s.settings_page.section == section) }

@@ -42,6 +42,17 @@ test "one search finds dictations and meetings" {
     }
 }
 
+test "a list of one kind has only that kind, with and without a search" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.add_dictation(spoken("the sorter is ready"), at(10))?
+        let _ = Store.start_meeting("Sorter review", .InPerson, .None, at(20))?
+        for search in ["", "sorter"] {
+            assert shown(Store.timeline(TimelineQuery { text: search.clone(), only: .Some(.Dictations) })?) == ["the sorter is ready"]
+            assert shown(Store.timeline(TimelineQuery { text: search.clone(), only: .Some(.Meetings) })?) == ["Sorter review"]
+        }
+    }
+}
+
 test "every word of a search must be in the entry, in any segment" {
     provide { std.sys.SystemFs, Store.Live(.Memory) } {
         let meeting = Store.start_meeting("Weekly", .InPerson, .None, at(20))?
