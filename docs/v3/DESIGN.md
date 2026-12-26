@@ -23,24 +23,30 @@ Speech recognition and Artificial Intelligence (AI) functions run on the compute
 
 ## Main window
 
-The first preview had three pages. The user tested it on 2026-12-25 and rejected this. The window now has six pages.
+The user chose this design on 2026-12-26: the look "Soft studio", drawn letters for headings only, a menu with three pages, the numbers on the home page, a moustache as the floating bar, and one short page with settings.
 
 | Page | Content |
 | --- | --- |
-| Home | The numbers, a field to test the dictation, the import of a file, and all dictations by day. |
+| Home | How to start, three numbers, and the newest dictations. |
+| Insights | The numbers behind the home page. It opens from the numbers. |
+| The Barber Shop | Examples that show how words become text. It opens from the home page. |
+| History | All dictations by day, with a search and a trash. |
 | Meetings | The list of meetings, and beside it the open meeting with its notes and its transcript. |
-| Dictionary | Terms, a search, the import of a list, and suggestions from the last meetings. |
-| Snippets | Short words that become a complete text. |
-| Style | The AI polish, the style for each kind of application with an example, and the rules of the user. |
-| Settings | General, Dictation, Meetings, Voices, Models, Integrations, and Help and updates. |
+| Settings | A maximum of 10 settings, and the way to Dictionary, Snippets, Style, More settings, and Help and data. |
 
-The menu is at the left. "Settings" is at the bottom of the menu, and the state of Moustache is at the top.
+The menu is at the left. The state of Moustache is at the top. A new version, "Settings" and "Quit Moustache" are at the bottom.
+The menu does not show a function that does not exist yet.
+
+The brand has violet `#5b2bd9`, lime `#c9f24b` and ink `#23123f`. The logo is a moustache in a speech bubble.
+Headings use Grandstander, and other text uses Nunito Sans. `scripts/brand/make_brand.py` makes the logo, the icons and the font with the marks.
+The moustache of the floating bar moves with the voice. It does not move when Windows asks for less motion.
+
 The sources of this design are Wispr Flow, Granola, Hex and the guidelines of Microsoft for settings:
 
-- From Wispr Flow: a home page with the numbers and the dictations by day, and one page for each kind of word.
+- From Wispr Flow: a home page with the numbers, a page with insights, and one page for each kind of word.
 - From Granola: meetings by day, the notes of the user first, and AI text with a different color and a link to its source.
-- From Hex: a field to test the dictation, and the target application of each dictation.
-- From Microsoft: one card for each setting, with the control at the right. A change has an immediate effect.
+- From Hex: a place to try the functions, the update and the exit in the menu, and the target application of each dictation.
+- From Microsoft: one row for each setting, with the control at the right. A change has an immediate effect.
 
 `pkg/pictures` draws each page with example data. The Windows workflow keeps pictures of these pages.
 

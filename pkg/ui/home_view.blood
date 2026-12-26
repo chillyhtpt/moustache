@@ -43,12 +43,11 @@ fn draw_stats(s: State, mut v: ui.View<Msg>, p: Palette) {
             v.decorative()
             for one in all {
                 v.col(one.0, ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                    line(mut v, "number", one.1, p.accent, display(33.0))
+                    line(mut v, "number", one.1, p.accent, display(30.0))
                     line(mut v, "about", one.0, p.muted, plain(15.0))
                 }
             }
-            line(mut v, "more", "See more", p.accent, strong(14.5))
-            icon(mut v, "arrow", .Next, p.accent, 14.0)
+            icon(mut v, "arrow", .Next, p.accent, 18.0)
         }
     }
 }
@@ -94,10 +93,11 @@ pub fn grouped(n: u64) -> str {
     "${grouped(n / 1_000)},$zeros$rest"
 }
 
-/// `45 s`, `12 min` or `3 h 20 min`.
+/// `45 s`, `12 min`, `3 h 20 min` or `111 h`.
 pub fn spent(seconds: u64) -> str {
     if seconds < 60 { return "$seconds s" }
     let minutes = seconds / 60
+    if minutes >= 6_000 { return "${grouped(minutes / 60)} h" }
     if minutes < 60 { "$minutes min" } else { "${minutes / 60} h ${minutes % 60} min" }
 }
 

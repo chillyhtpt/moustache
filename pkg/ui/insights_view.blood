@@ -18,9 +18,9 @@ fn draw_insights(s: State, mut v: ui.View<Msg>, p: Palette) {
         }
         v.row("facts", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
             fact(mut v, p, "Words a minute", grouped(f.words_per_minute), speed_text(f.words_per_minute))
-            fact(mut v, p, "Time saved", spent(f.seconds_saved), "compared with typing")
+            fact(mut v, p, "Time saved", full_hours(f.seconds_saved), "of typing")
             fact(mut v, p, "Days in a row", "${f.streak}", "longest: ${days_text(f.longest_streak)}")
-            fact(mut v, p, "Fillers removed", grouped(f.fillers_removed), "every \"um\" and \"uh\"")
+            fact(mut v, p, "Fillers removed", grouped(f.fillers_removed), "\"um\" and \"uh\"")
         }
         v.row("time", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
             panel(mut v, p, "weeks") { mut v => draw_days(s, mut v, p, f.days) }
@@ -54,10 +54,13 @@ fn fact(mut v: ui.View<Msg>, p: Palette, name: str, number: str, about: str) {
     }
 }
 
+/// The card is small. The home page has the minutes too.
+pub fn full_hours(seconds: u64) -> str { if seconds < 3_600 { spent(seconds) } else { "${grouped(seconds / 3_600)} h" } }
+
 /// Typing is 40 words in a minute, as for the time saved.
 pub fn speed_text(words_per_minute: u64) -> str {
     let tenths = words_per_minute * 10 / 40
-    if tenths <= 10 { "typing is about 40" } else { "${tenths / 10}.${tenths % 10} times as fast as typing" }
+    if tenths <= 10 { "typing is about 40" } else { "${tenths / 10}.${tenths % 10} x typing speed" }
 }
 
 pub fn days_text(n: u64) -> str { if n == 1 { "1 day" } else { "$n days" } }
@@ -126,7 +129,9 @@ fn draw_tallies(mut v: ui.View<Msg>, p: Palette, all: [moustache.store.Tally]) {
                 para(mut v, "name", all[i].name, p.text, strong(15.0))
                 line(mut v, "n", "${grouped(all[i].n)} words", p.muted, plain(14.5))
             }
-            meter(mut v, "part", "${all[i].name}, ${grouped(all[i].n)} words", all[i].n.to_f32() / most.to_f32(), 340.0, p.line, p.fill)
+            // No track: the card is wider or smaller with the window, and the longest line is the measure.
+            let bar = v.style(ui.Style { corners: .Capsule, bg: paint(p.fill) })
+            v.rect("part", ui.Box { w: .Fixed(std.num.max(all[i].n.to_f32() / most.to_f32() * 284.0, 8.0)), h: .Fixed(8.0), style: bar })
         }
     }
 }

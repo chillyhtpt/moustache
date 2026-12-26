@@ -71,11 +71,15 @@ jobs:
         run: |
           set -euo pipefail
           cat > notes.md <<EOF
+          ![Moustache](https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/docs/assets/banner.svg)
+
           Preview of Moustache 3 for Windows. Download **Moustache_${VERSION}_x64-setup.exe** and run it. It needs no administrator rights.
 
           It installs next to version 2 and does not change version 2. It reads the data of version 2 one time. Close version 2 before you start it.
           The installer has no publisher certificate, so Windows SmartScreen can show a warning.
           Moustache downloads the models (about 3 GB) at the first start.
+
+          $(cat docs/v3/CHANGES.md)
           EOF
           gh release create "v$VERSION" setup/* --target "$GITHUB_SHA" --prerelease --latest=false --title "Moustache $VERSION (preview)" --notes-file notes.md
           gh release view v3-updates > /dev/null 2>&1 || gh release create v3-updates --target "$GITHUB_SHA" --prerelease --latest=false \

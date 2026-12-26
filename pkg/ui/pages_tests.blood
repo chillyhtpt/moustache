@@ -300,7 +300,7 @@ test "the numbers of the home page open the insights" {
 
 test "the insights show the numbers, and say when there are none" {
     let s = stage(with_insights(), .Main)
-    for text in ["142", "3.5 times as fast as typing", "longest: 14 days", "1,312", "Outlook", "Dutch", "Planning"] { assert s.shows(text) }
+    for text in ["142", "3.5 x typing speed", "longest: 14 days", "1,312", "Outlook", "Dutch", "Planning"] { assert s.shows(text) }
     let empty = ready([])
     let _ = empty.update(.Go(.Insights))
     let _ = empty.update(.InsightsAre(moustache.store.Insights {}))

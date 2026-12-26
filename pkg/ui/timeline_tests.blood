@@ -40,7 +40,8 @@ test "home has the numbers and the newest dictations, and a row opens in the his
 
 test "numbers and times are easy to read" {
     assert [grouped(n) for n in [0u64, 999, 1_000, 1_005, 12_480, 3_000_042]] == ["0", "999", "1,000", "1,005", "12,480", "3,000,042"]
-    assert [spent(n) for n in [45u64, 750, 12_000]] == ["45 s", "12 min", "3 h 20 min"]
+    assert [spent(n) for n in [45u64, 750, 12_000, 400_000]] == ["45 s", "12 min", "3 h 20 min", "111 h"]
+    assert [full_hours(n) for n in [45u64, 750, 12_000, 400_000]] == ["45 s", "12 min", "3 h", "111 h"]
 }
 
 test "the numbers of today start again on a new day" {
