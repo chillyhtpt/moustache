@@ -78,7 +78,8 @@ Wait-Until 10 "a second start brings the window back" { -not [Desk]::IsSmall($wi
 Start-Sleep -Seconds 1
 if (-not (Press "^Close the window$")) { throw "There is no button that closes the window" }
 Wait-Until 5 "the button closes the window" { -not [Desk]::Find("Moustache") }
-if ($app.HasExited) { throw "Moustache ended with its window" }
+Start-Sleep -Seconds 1
+if ($app.HasExited) { throw "Moustache ended with its window, with code $($app.ExitCode)" }
 Start-Process $exe
 Wait-Until 10 "the window opens again" { [Desk]::Find("Moustache") }
 if ([Desk]::TitleBar([IntPtr](Get-Window).Current.NativeWindowHandle) -ne 0) { throw "The title bar of Windows came back" }

@@ -2,8 +2,9 @@
 /// round corners, the change of size at each edge and the places at the edges of the screen.
 namespace moustache.platform
 
-/// The property of a window with its first procedure.
-priv const FIRST_PROCEDURE: str = "MoustacheFirstProcedure"
+/// The property of a window with its first procedure: "Moustache" in UTF-16. The toolkit calls Windows from code that cannot
+/// reserve memory, and Windows then calls `frame_window`. So this file never makes a text or a list there.
+priv const FIRST_PROCEDURE: [u16; 10] = [77, 111, 117, 115, 116, 97, 99, 104, 101, 0]
 /// `GWLP_WNDPROC`
 priv const PROCEDURE: i32 = -4
 /// `WM_NCCALCSIZE`
@@ -29,8 +30,7 @@ pub shareable extern service FrameEntries {
 pub fn frame_window(window: u64, message: u32, word: u64, long: i64) -> i64 {
     if !(std.os.target() is .Windows) { return 0 }
     provide { User32, Memory } {
-        let name = wide(FIRST_PROCEDURE)
-        let first = User32.property(window, name)
+        let first = User32.property(window, FIRST_PROCEDURE)
         if first == 0 { return User32.default_procedure(window, message, word, long) }
         match message {
             MEASURE => measure_window(first, window, word, long),
@@ -39,7 +39,7 @@ pub fn frame_window(window: u64, message: u32, word: u64, long: i64) -> i64 {
                 if part == WindowPart.Inside.code() { touched_part(window, long).code() } else { part }
             },
             GONE => {
-                let _ = User32.remove_property(window, name)
+                let _ = User32.remove_property(window, FIRST_PROCEDURE)
                 let _ = User32.set_window_data(window, PROCEDURE, first)
                 User32.call_procedure(first, window, message, word, long)
             },
@@ -81,10 +81,9 @@ priv fn take_frame(title: str) -> bool needs { User32, Kernel32, FrameEntries } 
     if !(std.os.target() is .Windows) { return false }
     let window = own_window(title)
     if window == 0 { return false }
-    let name = wide(FIRST_PROCEDURE)
-    if User32.property(window, name) != 0 { return true }
+    if User32.property(window, FIRST_PROCEDURE) != 0 { return true }
     let first = User32.window_data(window, PROCEDURE)
-    if first == 0 || User32.set_property(window, name, first) == 0 { return false }
+    if first == 0 || User32.set_property(window, FIRST_PROCEDURE, first) == 0 { return false }
     let _ = User32.set_window_data(window, PROCEDURE, FrameEntries.window().raw())
     let _ = User32.place_window(window, 0, 0, 0, 0, 0, NEW_FRAME)
     true
