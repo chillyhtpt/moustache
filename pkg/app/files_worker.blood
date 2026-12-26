@@ -74,7 +74,7 @@ pub fn claude_settings(root: str) -> str {
 
 /// The program that Claude Code starts for Moustache. `None` when it does not know Moustache.
 pub fn claude_program(settings: str) -> Option<str> {
-    let doc = std.json.Doc.parse(settings) catch { _ => return .None }
+    let doc = std.json.Doc.parse(settings) catch { std.json.Bad { .. } => return .None }
     let servers = doc.root().get("mcpServers")?
     let mine = servers.get("moustache")?
     mine.get("command")?.as_str()
