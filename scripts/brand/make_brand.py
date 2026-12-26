@@ -255,6 +255,18 @@ def make_icons():
     (ROOT / "pkg/app/installer/icon.ico").write_bytes(head + b"".join(data))
 
 
+def make_installer():
+    """The card that the installer shows while it works: 380 x 220 points."""
+    w, h, n = 380, 220, 3
+    card = Image.new("RGB", (w * n, h * n), VIOLET)
+    k = 0.85 * n
+    fill(card, moustache(0.4), (k, 0, 0, k, w * n / 2, 80 * n), LIME)
+    d = ImageDraw.Draw(card)
+    d.text((w * n / 2, 150 * n), "Moustache", font=ImageFont.truetype(str(LOOK / "Grandstander-Bold.ttf"), 34 * n), fill=WHITE, anchor="mm")
+    d.text((w * n / 2, 184 * n), "One moment.", font=ImageFont.truetype(str(LOOK / "NunitoSans-SemiBold.ttf"), 15 * n), fill=LILAC, anchor="mm")
+    card.resize((w, h), Image.LANCZOS).save(ROOT / "pkg/app/installer/card.bmp")
+
+
 def words(text, font, size, x, y, color, middle=False):
     """Text as shapes, because GitHub does not load fonts for a picture."""
     f = TTFont(LOOK / font)
@@ -297,4 +309,5 @@ def make_pictures():
 if __name__ == "__main__":
     make_font()
     make_icons()
+    make_installer()
     make_pictures()

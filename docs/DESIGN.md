@@ -1,6 +1,6 @@
 # Moustache design
 
-Date: 2026-12-26. Status: version 1.0.0.
+Date: 2026-12-26. Status: version 1.0.1.
 
 ## Goal
 

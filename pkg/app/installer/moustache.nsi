@@ -33,29 +33,63 @@ OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\Moustache"
 Icon "${__FILEDIR__}\icon.ico"
 UninstallIcon "${__FILEDIR__}\icon.ico"
-BrandingText " "
-Caption "Moustache"
-SubCaption 3 " "
-ShowInstDetails nevershow
-ShowUninstDetails nevershow
-AutoCloseWindow true
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Moustache"
 VIAddVersionKey "FileDescription" "Moustache"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "MIT license"
 
-Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
 
 Var StartsWithWindows
+; 1 when the user started the installer without "/S".
+Var IsSeen
+Var Card
+
+; A message of Windows shows also when the installer has no window of its own.
+!macro TELL TEXT
+  ${If} $IsSeen = 1
+    System::Call 'user32::MessageBoxW(p 0, w "${TEXT}", w "Moustache", i 0x10030)'
+  ${EndIf}
+!macroend
 
 Function .onInit
+  StrCpy $IsSeen 1
+  ${If} ${Silent}
+    StrCpy $IsSeen 0
+  ${EndIf}
   ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "Moustache needs 64-bit Windows." /SD IDOK
+    !insertmacro TELL "Moustache needs 64-bit Windows."
+    SetErrorLevel 2
     Abort
   ${EndIf}
+  ; The normal window of NSIS never shows. The card takes its place.
+  SetSilent silent
+  ${If} $IsSeen = 1
+    Call ShowCard
+  ${EndIf}
+FunctionEnd
+
+; A picture with round corners in the middle of the screen: 380 x 220.
+Function ShowCard
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\card.bmp" "${__FILEDIR__}\card.bmp"
+  System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\card.bmp", i 0, i 0, i 0, i 0x10) p .r1'
+  System::Call 'user32::GetSystemMetrics(i 0) i .r2'
+  System::Call 'user32::GetSystemMetrics(i 1) i .r3'
+  IntOp $2 $2 - 380
+  IntOp $2 $2 / 2
+  IntOp $3 $3 - 220
+  IntOp $3 $3 / 2
+  ; `WS_EX_TOPMOST | WS_EX_TOOLWINDOW`, `WS_POPUP | SS_BITMAP`
+  System::Call 'user32::CreateWindowExW(i 0x88, w "STATIC", w "Moustache setup", i 0x8000000E, i r2, i r3, i 380, i 220, p 0, p 0, p 0, p 0) p .r4'
+  StrCpy $Card $4
+  System::Call 'user32::SendMessageW(p r4, i 0x172, p 0, p r1)'
+  System::Call 'gdi32::CreateRoundRectRgn(i 0, i 0, i 381, i 221, i 36, i 36) p .r5'
+  System::Call 'user32::SetWindowRgn(p r4, p r5, i 1)'
+  System::Call 'user32::ShowWindow(p r4, i 4)'
+  System::Call 'user32::UpdateWindow(p r4)'
 FunctionEnd
 
 ; Asks the copy that runs to save its data and end. Moustache holds this mutex while it runs. After 45 seconds nothing changes.
@@ -74,7 +108,7 @@ FunctionEnd
     IntOp $1 $1 + 1
     ${If} $1 > 300
       SetErrorLevel 2
-      MessageBox MB_ICONSTOP "Moustache still works. Quit Moustache, and then start this installer again." /SD IDOK
+      !insertmacro TELL "Moustache still works. Quit Moustache, and then try again."
       Quit
     ${EndIf}
     Sleep 150
@@ -131,8 +165,6 @@ FunctionEnd
 
 Section
   SetShellVarContext current
-  DetailPrint "Moustache comes to your computer."
-
   ReadRegStr $R0 HKCU "${UNINSTALL}\Moustache 3" "InstallLocation"
   ${If} ${FileExists} "$INSTDIR\Moustache.exe"
     StrCpy $R2 "$INSTDIR\Moustache.exe"
@@ -186,12 +218,21 @@ Section
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
 
   ; Moustache opens now, and the slow step comes after it.
-  ${IfNot} ${Silent}
+  ${If} $IsSeen = 1
     Exec '"$INSTDIR\Moustache.exe"'
-    HideWindow
+    Sleep 900
+    StrCpy $4 $Card
+    System::Call 'user32::DestroyWindow(p r4)'
   ${EndIf}
   !insertmacro CHANGE_PATH "$$rest + $$d"
 SectionEnd
+
+Function un.onInit
+  StrCpy $IsSeen 1
+  ${If} ${Silent}
+    StrCpy $IsSeen 0
+  ${EndIf}
+FunctionEnd
 
 Section "Uninstall"
   SetShellVarContext current

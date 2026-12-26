@@ -1,3 +1,7 @@
+## New in 1.0.1
+
+- The installer shows a small Moustache card. The grey window of the installer is gone.
+
 ## New in 1.0.0
 
 - The window has no title bar of Windows. Moustache has its own buttons, and you can move the window at its upper part.
