@@ -154,7 +154,7 @@ test "the import reads rows that are only in the log, and changes no old file" {
     }
 }
 
-test "without a old file a later start can still import" {
+test "without an old file a later start can still import" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("v2-none")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -188,7 +188,7 @@ test "the data that this Moustache already has wins" {
     }
 }
 
-test "a file that the old Moustache.4.9 did not upgrade is refused and can be imported later" {
+test "a file that Moustache 2.4.9 did not upgrade is refused and can be imported later" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("v2-old")?
         defer std.r#test.TempDir.close_quiet(move tmp)

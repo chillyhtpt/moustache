@@ -1,6 +1,6 @@
 /// The one-time import from the old Moustache.
 ///
-/// The engine here can read a old file but not write it, so this Moustache has its own file. The import
+/// The engine here can read an old file but not write it, so this Moustache has its own file. The import
 /// reads a private copy. The original is never open for writing, and the user can go back to it.
 /// All rows and the mark "import done" are one transaction: after a crash the next start does it again.
 namespace moustache.store
@@ -237,7 +237,7 @@ priv fn v2_rule_kind(name: str) -> moustache.text.RuleKind fails { Error } {
     }
 }
 
-/// Returns the new id of each the old Moustache voice. A voice that this Moustache already has keeps its own samples.
+/// Returns the new id of each old voice. A voice that this Moustache already has keeps its own samples.
 priv fn import_voices(mut c: Connection, mut v2: bsqlite.Database, now: std.time.Timestamp) -> Map<i64, VoiceId> needs { std.sys.Fs } fails { Error } {
     let ids: Map<i64, VoiceId> = Map.new()
     let known = load_voices(mut c)?

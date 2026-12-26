@@ -117,6 +117,6 @@ test "results and segments are where the C header puts them" {
     }
 }
 
-test "the sherpa-onnx library is the old Moustache.0.3" {
+test "the sherpa-onnx library is version 2.0.3" {
     provide { Sherpa } { assert Sherpa.version().to_str()? == "2.0.3" }
 }

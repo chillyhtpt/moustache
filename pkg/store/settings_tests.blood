@@ -33,7 +33,7 @@ test "every setting survives the file" {
     }
 }
 
-test "the default recognizer of this Moustache.0.0 does not stay" {
+test "the default recognizer of the preview 3.0.0 does not stay" {
     let rows: Map<str, str> = Map.new()
     rows.insert("speech.engine", "Gemma")
     assert settings_of(Fields { values: rows }).speech.engine == .Parakeet
