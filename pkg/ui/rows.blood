@@ -1,0 +1,70 @@
+/// The rows of the long pages as data, so that scrolling and drawing agree on them.
+namespace moustache.ui
+
+/// The rows that a page draws from its first visible row. More rows do not fit in a window.
+pub const SHOWN_ROWS: u64 = 40
+
+@derive(Copy, Eq)
+pub enum NoteRow { MyHeading, Line(u64), Draft, AiHeading, AiState, Ai(u64) }
+
+/// The notes of the user come first.
+pub fn OpenMeeting.note_rows(m: OpenMeeting) -> Vec<NoteRow> {
+    let out: Vec<NoteRow> = [.MyHeading]
+    for i in 0..m.lines.len() { out.push(.Line(i)) }
+    out.push(.Draft)
+    if m.is_live() { return out }
+    out.push(.AiHeading)
+    if m.record.ai_notes.is_empty() || !(m.writing is .Idle) { out.push(.AiState) }
+    for i in 0..m.record.ai_notes.len() { out.push(.Ai(i)) }
+    out
+}
+
+pub const ACTIVITIES: [moustache.text.Activity; 5] = [.WorkChat, .Email, .Notes, .Code, .Other]
+pub const STYLES: [moustache.text.Style; 4] = [.Natural, .Formal, .Casual, .Concise]
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Setting {
+    StartWithWindows, BarStays, BarEdge, BarPlace, SetupAgain
+    Key, ShortPress, Hold, DoublePress, Microphone, Language, Engine, Fillers, PasteInto, RestoreClipboard, RestoreDelay
+    OfferOnCall, StopWithCall, StopAfterSilence, MeetingLanguage, Echo, CheckAgain, CorrectTerms
+    MyVoice, Voices
+    Models
+    ClaudeCode, CommandLine
+    Updates, LookByItself, Report, Diagnostics, DataFolder, Uninstall
+}
+
+/// Settings that belong together, under one heading.
+pub struct SettingGroup { pub title: str, pub settings: Vec<Setting> }
+
+pub fn Section.groups(s: Section) -> Vec<SettingGroup> {
+    match s {
+        .Short => [
+            SettingGroup { title: "Talk", settings: [.Key, .Microphone, .Language] },
+            SettingGroup { title: "Meetings", settings: [.OfferOnCall, .MyVoice, .Voices] },
+            SettingGroup { title: "On this computer", settings: [.StartWithWindows, .BarStays, .ClaudeCode, .Updates] },
+        ],
+        .More => [
+            SettingGroup { title: "Key", settings: [.ShortPress, .Hold, .DoublePress] },
+            SettingGroup { title: "Speech", settings: [.Engine, .Fillers] },
+            SettingGroup { title: "Paste", settings: [.PasteInto, .RestoreClipboard, .RestoreDelay] },
+            SettingGroup { title: "Floating bar", settings: [.BarEdge, .BarPlace] },
+            SettingGroup { title: "Meetings", settings: [.StopWithCall, .StopAfterSilence, .MeetingLanguage, .Echo, .CheckAgain, .CorrectTerms] },
+            SettingGroup { title: "Models on this computer", settings: [.Models] },
+            SettingGroup { title: "For experts", settings: [.CommandLine, .LookByItself] },
+        ],
+        .Help => [
+            SettingGroup { title: "Problems", settings: [.SetupAgain, .Report, .Diagnostics] },
+            SettingGroup { title: "Your data", settings: [.DataFolder, .Uninstall] },
+        ],
+    }
+}
+
+// The controls that an update gives the focus.
+fn body() -> ui.Id { ui.key("main").child("right").child("body") }
+fn detail_box() -> ui.Id { body().child("meetings").child("detail") }
+pub fn draft_field() -> ui.Id { detail_box().child("notes").child("note draft") }
+pub fn line_field(at: u64) -> ui.Id { detail_box().child("notes").child("line").index(at).child("note line") }
+pub fn speaker_field() -> ui.Id { detail_box().child("naming").child("speaker name") }
+pub fn term_field() -> ui.Id { page_box("dictionary").child("add").child("fields").child("text").child("term") }
+pub fn trigger_field() -> ui.Id { page_box("snippets").child("write").child("trigger") }
+pub fn expansion_field(at: u64) -> ui.Id { page_box("snippets").child("write").child("line").index(at).child("expansion") }

@@ -1,0 +1,99 @@
+/// The main window without the title bar of Windows. Moustache draws its own buttons. Windows still gives the shadow, the
+/// round corners, the change of size at each edge and the places at the edges of the screen.
+namespace moustache.platform
+
+/// The property of a window with its first procedure.
+priv const FIRST_PROCEDURE: str = "MoustacheFirstProcedure"
+/// `GWLP_WNDPROC`
+priv const PROCEDURE: i32 = -4
+/// `WM_NCCALCSIZE`
+priv const MEASURE: u32 = 0x83
+/// `WM_NCHITTEST`
+priv const TOUCH: u32 = 0x84
+/// `WM_NCDESTROY`
+priv const GONE: u32 = 0x82
+/// `WM_SYSCOMMAND`
+priv const COMMAND: u32 = 0x112
+/// `SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED`
+priv const NEW_FRAME: u32 = 0x37
+/// `SM_CYSIZEFRAME` and `SM_CXPADDEDBORDER`
+priv const EDGE: i32 = 33
+priv const PADDING: i32 = 92
+
+@target(os: "windows")
+pub shareable extern service FrameEntries {
+    @c_symbol("moustache_platform_frame") fn window() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+@c_fn("moustache_platform_frame")
+pub fn frame_window(window: u64, message: u32, word: u64, long: i64) -> i64 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { User32, Memory } {
+        let name = wide(FIRST_PROCEDURE)
+        let first = User32.property(window, name)
+        if first == 0 { return User32.default_procedure(window, message, word, long) }
+        match message {
+            MEASURE => measure_window(first, window, word, long),
+            TOUCH => {
+                let part = User32.call_procedure(first, window, message, word, long)
+                if part == WindowPart.Inside.code() { touched_part(window, long).code() } else { part }
+            },
+            GONE => {
+                let _ = User32.remove_property(window, name)
+                let _ = User32.set_window_data(window, PROCEDURE, first)
+                User32.call_procedure(first, window, message, word, long)
+            },
+            _ => User32.call_procedure(first, window, message, word, long),
+        }
+    }
+}
+
+/// Windows takes its edges and its title bar from the rectangle at `long`. The upper side then goes back to its place.
+priv fn measure_window(first: u64, window: u64, word: u64, long: i64) -> i64 needs { User32, Memory } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let before = ScreenArea {}
+    let _ = Memory.read_area(mut before, long.cast_unsigned(), 16)
+    let answer = User32.call_procedure(first, window, MEASURE, word, long)
+    let area = ScreenArea {}
+    let _ = Memory.read_area(mut area, long.cast_unsigned(), 16)
+    // A window over the complete screen is larger than the screen by its edge.
+    area.top = before.top + if User32.is_maximized(window) != 0 { edge_of(window) } else { 0 }
+    let _ = Memory.write_area(long.cast_unsigned(), area, 16)
+    answer
+}
+
+priv fn edge_of(window: u64) -> i32 needs { User32 } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let dpi = User32.dpi(window)
+    User32.measure(EDGE, dpi) + User32.measure(PADDING, dpi)
+}
+
+priv fn touched_part(window: u64, long: i64) -> WindowPart needs { User32 } {
+    if !(std.os.target() is .Windows) { return .Inside }
+    let area = ScreenArea {}
+    let _ = User32.window_area(window, mut area)
+    let edge = if User32.is_maximized(window) != 0 { 0 } else { edge_of(window) }
+    window_part(area, point_of(long), edge, User32.dpi(window))
+}
+
+/// `false` when there is no such window yet.
+priv fn take_frame(title: str) -> bool needs { User32, Kernel32, FrameEntries } {
+    if !(std.os.target() is .Windows) { return false }
+    let window = own_window(title)
+    if window == 0 { return false }
+    let name = wide(FIRST_PROCEDURE)
+    if User32.property(window, name) != 0 { return true }
+    let first = User32.window_data(window, PROCEDURE)
+    if first == 0 || User32.set_property(window, name, first) == 0 { return false }
+    let _ = User32.set_window_data(window, PROCEDURE, FrameEntries.window().raw())
+    let _ = User32.place_window(window, 0, 0, 0, 0, 0, NEW_FRAME)
+    true
+}
+
+priv fn do_frame_action(title: str, action: FrameAction) needs { User32, Kernel32 } {
+    if !(std.os.target() is .Windows) { return }
+    let window = own_window(title)
+    if window == 0 { return }
+    let command: u64 = match action { .Minimize => 0xF020, .Maximize => if User32.is_maximized(window) != 0 { 0xF120 } else { 0xF030 } }
+    let _ = User32.post_message(window, COMMAND, command, 0)
+}

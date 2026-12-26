@@ -1,0 +1,84 @@
+/// The last crash, from the record of Windows and from the file that Moustache keeps while it runs. Windows writes the time, the faulty file and a code, and nothing of the user.
+namespace moustache.app
+
+/// `at` is a UTC time as Windows writes it, so a later crash has a greater text.
+@derive(Eq)
+pub struct CrashRecord { pub at: str, pub version: str, pub part: str, pub code: str, pub offset: str }
+
+/// One record is enough. Older records than 14 days do not help.
+priv const CRASH_QUERY: str = "*[System[Provider[@Name='Application Error'] and TimeCreated[timediff(@SystemTime) <= 1209600000]] and EventData[Data='Moustache.exe']]"
+priv const CRASH_TIME_NS: u64 = 10_000_000_000
+
+/// This file is there while Moustache runs: the time of the start, the version, and what Moustache did last.
+pub fn running_file(data: str) -> str { "$data/running.txt" }
+
+pub fn mark_running(data: str, now: std.time.Timestamp, step: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write(running_file(data), std.bytes.of_str("${std.time.format_rfc3339(now)}\n$VERSION\n$step"))
+}
+
+pub fn mark_ended(data: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(running_file(data)) }
+
+/// The start keeps the file of the last run under this name, because the new run writes its own.
+pub fn keep_last_run(data: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.rename(running_file(data), "$data/not-ended.txt") }
+
+/// Looks for the last time that Moustache did not end in the normal way. Windows does not record each of these.
+pub fn look_for_crash(data: str) -> Vec<News> needs { std.sys.Fs, std.sys.Process } {
+    let seen = "$data/last-crash.txt"
+    let known: Option<str> = try std.sys.Fs.read_text(seen)
+    let not_ended: Option<str> = try std.sys.Fs.read_text("$data/not-ended.txt")
+    let last_run: Option<CrashRecord> = match not_ended { .Some(text) => run_without_end(text), .None => .None }
+    let crash: Option<CrashRecord> = windows_record()
+    // A record of Windows tells more, but it can be from an earlier run.
+    if last_run is .Some(run) { if crash is .None || (crash is .Some(c) && c.at < run.at) { crash = .Some(run.clone()) } }
+    let .Some(found) = crash else { return [] }
+    let is_new = known != .Some(found.at.clone())
+    if is_new { let _ = try std.sys.Fs.write(seen, std.bytes.of_str(found.at)) }
+    [.CrashFound { crash: found, is_new }]
+}
+
+priv fn run_without_end(text: str) -> Option<CrashRecord> {
+    let lines = [line.clone() for line in text.split("\n")]
+    if lines.len() < 3 { return .None }
+    .Some(CrashRecord { at: lines[0].clone(), version: lines[1].clone(), part: "", code: lines[2].clone(), offset: "" })
+}
+
+priv fn windows_record() -> Option<CrashRecord> needs { std.sys.Process } {
+    let command = std.sys.command("wevtutil.exe")
+    for a in ["qe", "Application", "/q:$CRASH_QUERY", "/c:1", "/rd:true", "/f:xml"] { command.args.push(a.clone()) }
+    command.timeout_ns = CRASH_TIME_NS
+    let .Ok(answer) = move (try std.sys.Process.run_status(command)) else { return .None }
+    parse_crash(answer.stdout)
+}
+
+/// Windows gives the values in a fixed order: program, version, date, faulty file, its version, its date, code, offset.
+pub fn parse_crash(xml: str) -> Option<CrashRecord> {
+    let at = between_marks(xml, "SystemTime='", "'") ?? between_marks(xml, "SystemTime=\"", "\"")?
+    let values: Vec<str> = []
+    let from: u64 = 0
+    while values.len() < 8 {
+        let start = xml.find_from("<Data", from) catch { NotFound {} => break }
+        // `<Data>` or `<Data Name='AppName'>`.
+        let open = xml.find_from(">", start) catch { NotFound {} => break }
+        let close = xml.find_from("</Data>", open) catch { NotFound {} => break }
+        values.push(xml[open + 1..close].trim())
+        from = close + 7
+    }
+    if values.len() < 8 { return .None }
+    .Some(CrashRecord { at, version: values[1].clone(), part: values[3].clone(), code: values[6].clone(), offset: values[7].clone() })
+}
+
+priv fn between_marks(text: str, before: str, after: str) -> Option<str> {
+    let start = text.find_from(before, 0) catch { NotFound {} => return .None }
+    let end = text.find_from(after, start + before.len()) catch { NotFound {} => return .None }
+    .Some(text[start + before.len()..end].clone())
+}
+
+/// One line for the diagnostics. Without a record of Windows, `code` is the last step of Moustache.
+pub fn CrashRecord.line(c: CrashRecord) -> str {
+    if c.part.is_empty() { return "Last crash: started ${c.at}, version ${c.version}, last step: ${c.code}, no record in Windows" }
+    "Last crash: ${c.at}, version ${c.version}, in ${c.part}, code ${c.code}, offset ${c.offset}"
+}
+
+pub fn CrashRecord.summary(c: CrashRecord) -> str {
+    if c.part.is_empty() { "Moustache ended without its last steps, and Windows has no record of a fault." } else { "Windows recorded a fault in ${c.part}." }
+}

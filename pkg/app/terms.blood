@@ -1,0 +1,71 @@
+/// Lists of terms from a file, and suggestions from the meetings.
+namespace moustache.app
+
+/// A longer line is a sentence and not a term.
+priv const MOST_TERM: u64 = 60
+priv const MOST_SUGGESTED: u64 = 50
+/// How often the meetings must have a word.
+priv const LEAST_USES: u64 = 3
+
+/// One term on each line, or `term,misheard`. Lines with `#` and the heading `term` are not terms.
+pub fn parse_terms(text: str) -> Vec<moustache.text.Term> {
+    let out: Vec<moustache.text.Term> = []
+    let seen: Vec<str> = []
+    for raw in std.text.lines(text) {
+        let line = raw.replace("\u{feff}", "").replace(";", ",").replace("\t", ",")
+        if line.trim_view().starts_with("#") { continue }
+        let parts = [std.text.trim_matches(part.trim(), "\"").trim() for part in line.split(",")]
+        let term = parts[0].clone()
+        let key = term.lower()
+        if term.is_empty() || key == "term" || term.len() > MOST_TERM || seen.contains(key) { continue }
+        seen.push(key)
+        let misheard: Option<str> = if parts.len() > 1 && !parts[1].is_empty() { .Some(parts[1].clone()) } else { .None }
+        out.push(moustache.text.Term { text: term, misheard })
+    }
+    out
+}
+
+@derive(Eq)
+priv struct Candidate { word: str, uses: u64 }
+
+/// Names of the known voices, and words with a capital inside the sentences of the last meetings. The words that people
+/// also write without a capital are not names.
+pub fn suggest_terms(names: [str], transcripts: [str], known: [moustache.text.Term]) -> Vec<str> {
+    let taken: Map<str, bool> = Map.new()
+    for t in known { taken.insert(t.text.lower(), true) }
+    let out: Vec<str> = []
+    for name in names { for part in std.text.split_whitespace(name) { add_word(part, mut taken, mut out) } }
+
+    let small: Map<str, bool> = Map.new()
+    let at: Map<str, u64> = Map.new()
+    let found: Vec<Candidate> = []
+    for text in transcripts {
+        let starts_sentence = true
+        for raw in std.text.split_whitespace(text) {
+            let word = moustache.flow.trim_marks(raw).to_owned()
+            if !word.is_empty() {
+                if !moustache.flow.starts_upper(word) { small.insert(word.clone(), true) }
+                else if !starts_sentence || is_acronym(word) {
+                    if at.lookup(word) is .Some(i) { found[i].uses += 1 } else {
+                        at.insert(word.clone(), found.len())
+                        found.push(Candidate { word: word.clone(), uses: 1 })
+                    }
+                }
+            }
+            starts_sentence = moustache.flow.ends_sentence(raw)
+        }
+    }
+    found.retain { c => c.uses >= LEAST_USES && c.word.len() >= 2 && small.lookup(c.word.lower()) is .None }
+    found.sort_by { a, b => if a.uses != b.uses { b.uses.cmp(a.uses) } else { a.word.cmp(b.word) } }
+    for c in found { if out.len() < MOST_SUGGESTED { add_word(c.word, mut taken, mut out) } }
+    out
+}
+
+priv fn add_word(word: str, mut taken: Map<str, bool>, mut out: Vec<str>) {
+    if word.len() < 2 || !moustache.flow.starts_upper(word) || taken.lookup(word.lower()) is .Some(_) { return }
+    taken.insert(word.lower(), true)
+    out.push(word.clone())
+}
+
+/// `PLC` or `3D`: capitals and digits only.
+priv fn is_acronym(word: str) -> bool { word.len() <= 6 && word.len() >= 2 && word == word.upper() && word != word.lower() }

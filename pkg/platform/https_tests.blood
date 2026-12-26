@@ -1,0 +1,44 @@
+namespace moustache.platform
+
+test "an address has a server, a port and a path" {
+    let a = HttpsAddress.of("https://huggingface.co/org/model/resolve/main/a.bin?download=true")?
+    assert a == HttpsAddress { host: "huggingface.co", port: 443, path: "/org/model/resolve/main/a.bin?download=true" }
+}
+
+test "an address can name its port" {
+    assert HttpsAddress.of("https://example.test:8443/a#part")? == HttpsAddress { host: "example.test", port: 8_443, path: "/a" }
+}
+
+test "an address without a path asks for the root" {
+    assert HttpsAddress.of("https://example.test")?.path == "/"
+    assert HttpsAddress.of("https://example.test?q=1")?.path == "/?q=1"
+}
+
+test "an address without https is refused" {
+    assert (try HttpsAddress.of("http://example.test/a")) == .Err(.Failed(BAD_ADDRESS))
+    assert (try HttpsAddress.of("https://")) == .Err(.Failed(BAD_ADDRESS))
+}
+
+test "an address with a user name or a bad port is refused" {
+    assert (try HttpsAddress.of("https://user@example.test/")) == .Err(.Failed(BAD_ADDRESS))
+    assert (try HttpsAddress.of("https://example.test:99999/")) == .Err(.Failed(BAD_ADDRESS))
+    assert (try HttpsAddress.of("https://example.test:/")) == .Err(.Failed(BAD_ADDRESS))
+}
+
+test "only a continued download asks for a range" {
+    assert range_header(0) == ""
+    assert range_header(1_024) == "Range: bytes=1024-\r\n"
+}
+
+test "a server that does not continue sends the complete file" {
+    assert body_start(206, 1_024)? == 1_024
+    assert body_start(200, 1_024)? == 0
+}
+
+test "another status is a refusal" { assert (try body_start(404, 0)) == .Err(.Refused { status: 404 }) }
+
+test "network errors have names" {
+    assert http_error(12_007) == .Offline
+    assert http_error(12_030) == .Interrupted
+    assert http_error(12_175) == .Failed { code: 12_175 }
+}

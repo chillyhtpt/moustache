@@ -1,0 +1,153 @@
+/// AI corrections of a transcript. The model can only propose replacements of a few words, and code checks
+/// each one. The recognized text stays available, so the user can undo a correction.
+namespace moustache.flow
+
+@derive(Eq, std.Json)
+pub struct Replacement { pub id: u64, pub old: str, pub new: str }
+
+@derive(std.Json)
+priv struct ReplacementList { replacements: Vec<Replacement> }
+
+/// The text of one segment, as the model gets it.
+@derive(Eq, std.Json)
+pub struct Passage { pub id: u64, pub text: str }
+
+@derive(Copy, Eq, Show)
+pub enum Rejection {
+    NotJson
+    Loop
+    UnknownSegment
+    OldTextNotFound
+    NoChange
+    TooManyWords
+    NotATermOrSpellingFix
+    Duplicate
+}
+
+pub const MOST_REPLACEMENT_WORDS: u64 = 3
+pub const MOST_REPLACEMENTS: u64 = 20
+/// The share of the characters that a spelling correction can change.
+priv const MOST_SPELLING_CHANGE: f64 = 0.5
+/// A dictionary term can differ more, but it must still sound or look related.
+priv const MOST_TERM_CHANGE: f64 = 0.75
+
+pub const CORRECTION_INSTRUCTIONS: str = """
+    You correct speech-recognition errors in a meeting transcript. You get the meeting title, the attendee names, a dictionary of correct terms, and numbered transcript segments.
+    Return only JSON: {"replacements":[{"id":<segment id>,"old":"<exact text from that segment>","new":"<corrected text>"}]}.
+    Rules:
+    1. Only replace a word or a short phrase (at most 3 words).
+    2. Only replace it with a dictionary term or attendee name that it was clearly mis-heard as, or with a clear spelling fix in the language of the segment.
+    3. Never rewrite, shorten, summarize, translate or add text. If the speaker said English words, keep them.
+    4. "old" must be copied exactly from the segment.
+    5. If nothing needs a fix, return {"replacements":[]}.
+    """
+
+/// The data for one correction request.
+@derive(std.Json)
+pub struct CorrectionRequest {
+    pub title: str
+    pub attendees: Vec<str>
+    pub dictionary: Vec<str>
+    pub segments: Vec<Passage>
+}
+
+pub fn CorrectionRequest.text(r: CorrectionRequest) -> str { std.json.encode(r) }
+
+/// Divides the segments in requests of at most `most_bytes` of text. A longer segment gets its own request.
+pub fn chunk_passages(passages: [Passage], most_bytes: u64) -> Vec<Vec<Passage>> {
+    let out: Vec<Vec<Passage>> = []
+    let size: u64 = 0
+    for passage in passages {
+        if out.is_empty() || size + passage.text.len() > most_bytes {
+            out.push([])
+            size = 0
+        }
+        size += passage.text.len()
+        let last = out.len() - 1
+        out[last].push(passage.clone())
+    }
+    out
+}
+
+@derive(Eq)
+pub struct RejectedReplacement { pub replacement: Replacement, pub reason: Rejection }
+
+@derive(Eq)
+pub struct CheckedReplacements { pub accepted: Vec<Replacement> = [], pub rejected: Vec<RejectedReplacement> = [] }
+
+/// Reads and checks one model answer. Fails when the complete answer is unusable.
+pub fn check_replacements(raw: str, passages: [Passage], terms: [str]) -> CheckedReplacements fails { Rejection } {
+    let out = CheckedReplacements {}
+    let taken: Vec<Replacement> = []
+    for proposed in read_replacements(raw)? {
+        if taken.len() == MOST_REPLACEMENTS { break }
+        let r = Replacement { id: proposed.id, old: proposed.old.trim(), new: proposed.new.trim() }
+        let repeats = taken.find_index({ t => t.id == r.id && t.old == r.old }).is_some()
+        taken.push(r.clone())
+        let problem = if repeats { Option.Some(Rejection.Duplicate) } else { problem_with(r, passages, terms) }
+        match problem {
+            .Some(reason) => out.rejected.push(RejectedReplacement { replacement: r, reason }),
+            .None => out.accepted.push(r),
+        }
+    }
+    out
+}
+
+pub fn read_replacements(raw: str) -> Vec<Replacement> fails { Rejection } {
+    if looks_like_loop(raw) { fail .Loop }
+    let bare = strip_wrapping("", (raw.trim().strip_prefix("```json") ?? raw.clone()).trim())
+    let text = (bare.strip_suffix("```") ?? bare.clone()).trim()
+    let list = std.json.decode<ReplacementList>(text) catch { _ => fail .NotJson }
+    let repeats: u64 = 0
+    for i in 0..list.replacements.len() {
+        for j in 0..i {
+            if list.replacements[i] == list.replacements[j] {
+                repeats += 1
+                break
+            }
+        }
+    }
+    if repeats >= 3 { fail .Loop }
+    list.replacements
+}
+
+priv fn problem_with(r: Replacement, passages: [Passage], terms: [str]) -> Option<Rejection> {
+    let .Some(at) = passages.find_index({ p => p.id == r.id }) else { return .Some(.UnknownSegment) }
+    if find_phrase(passages[at].text, r.old).is_none() { return .Some(.OldTextNotFound) }
+    if r.old == r.new || r.new.is_empty() { return .Some(.NoChange) }
+    let before = words(r.old).len()
+    let after = words(r.new).len()
+    if std.num.max(before, after) > MOST_REPLACEMENT_WORDS { return .Some(.TooManyWords) }
+    let change = edit_share(fold(r.old), fold(r.new))
+    let related = if has_term(r.new, terms) {
+        change <= MOST_TERM_CHANGE
+    } else {
+        change <= MOST_SPELLING_CHANGE && std.num.max(before, after) - std.num.min(before, after) <= 1
+    }
+    if related { .None } else { .Some(.NotATermOrSpellingFix) }
+}
+
+priv fn has_term(text: str, terms: [str]) -> bool {
+    let low = text.lower()
+    terms.any { term => find_phrase(low, term.trim().lower()).is_some() }
+}
+
+/// The place of `phrase` in `text` as complete words.
+pub fn find_phrase(text: str, phrase: str) -> Option<u64> {
+    if phrase.trim_view().is_empty() { return .None }
+    let from: u64 = 0
+    while std.text.find_sub_in(text, from, text.len(), phrase) is .Some(at) {
+        let end = at + phrase.len()
+        let open = at == 0 || !is_letter_or_digit(std.text.scalar_at(text, std.text.char_start_before(text, at)))
+        let close = end == text.len() || !is_letter_or_digit(std.text.scalar_at(text, end))
+        if open && close { return .Some(at) }
+        from = at + std.text.scalar_len(text.byte(at))
+    }
+    .None
+}
+
+/// Changes the first complete match of `old`. An undo is the same call with the two texts exchanged.
+pub fn apply_replacement(text: str, old: str, new: str) -> Option<str> {
+    let at = find_phrase(text, old)?
+    .Some("${text[..at]}$new${text[at + old.len()..]}")
+}

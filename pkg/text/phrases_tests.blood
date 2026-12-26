@@ -1,0 +1,37 @@
+namespace moustache.text
+
+priv fn swapped(text: str, heard: str, written: str) -> str {
+    replace_phrase(text, Respelling { heard: heard.clone(), written: written.clone() }) ?? "(absent)"
+}
+
+test "a replacement takes whole words only" {
+    assert swapped("de leen en de leening", "leen", "lane") == "de lane en de leening"
+    assert swapped("kleen", "leen", "lane") == "(absent)"
+}
+
+test "a replacement never splits an accented letter" {
+    assert swapped("Ëmiël zegt Emiël", "Emiël", "Emiel") == "Ëmiël zegt Emiel"
+    assert find_phrase("ééé", "é") is .None
+}
+
+test "a blank phrase is never found" {
+    assert find_phrase("a b", " ") is .None
+    assert find_phrase("a b", "") is .None
+}
+
+test "a reversed respelling restores the text" {
+    let r = Respelling { heard: "plunkdata", written: "Splunkdata" }
+    let fixed = replace_phrase("dat zit in de plunkdata", r) ?? ""
+    assert fixed == "dat zit in de Splunkdata"
+    assert (replace_phrase(fixed, r.reversed()) ?? "") == "dat zit in de plunkdata"
+}
+
+test "every match is replaced in any case" {
+    assert replace_every("ÉÉN en één, eentje één", "één", "1") == "1 en 1, eentje 1"
+    assert replace_every("Coöperatie en COÖPERATIE", "coöperatie", "Coop") == "Coop en Coop"
+    assert replace_every("geen match", "", "x") == "geen match"
+}
+
+test "a dotted capital I does not break the text around it" {
+    assert replace_every("bij İbrahim.", "ibrahim", "İbrahim") == "bij İbrahim."
+}

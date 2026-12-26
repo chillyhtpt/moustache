@@ -1,0 +1,44 @@
+/// What a dictation is, from key press to pasted text.
+namespace moustache
+
+/// Mono 16 kHz samples in `[-1, 1]`. Every recognizer takes this format.
+pub const SAMPLE_RATE: u64 = 16_000
+
+/// How the user started the recording.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Trigger { Hold, HandsFree }
+
+/// Where the words go. Taken at key press, because focus can move while the user talks.
+@derive(Eq)
+pub struct Target {
+    /// Native window handle. `0` means that no window had focus.
+    pub window: u64
+    /// The file name of the program, for example `outlook.exe`. Not a path.
+    pub executable: str
+    pub title: str
+    pub domain: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Engine { Parakeet, Gemma }
+
+@derive(Eq)
+pub struct Word { pub text: str, pub start_ms: u64, pub end_ms: u64 }
+
+/// What a recognizer heard. `words` is empty when the engine gives no timings.
+@derive(Eq)
+pub struct Heard {
+    pub text: str
+    pub language: Option<str> = .None
+    pub words: Vec<Word> = []
+}
+
+/// Why the user got plain words instead of polished ones.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Unpolished { TurnedOff, TooSlow, StillLoading, RejectedAnswer, EngineFailed }
+
+@derive(Copy, Eq)
+pub enum Polish { Applied, Skipped(Unpolished) }
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Delivery { Pasted, CopiedOnly }

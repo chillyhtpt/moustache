@@ -1,0 +1,103 @@
+/// Segments from patterns of speech and silence.
+namespace moustache.flow
+
+priv fn push_frames(mut s: Segmenter, mut out: Vec<SpeechSegment>, voice: Voice, count: u64) {
+    let level: f32 = if voice is .Speech { 0.1 } else { 0.0 }
+    let frame: Vec<f32> = Vec.filled(FRAME, level)
+    for _ in 0..count {
+        if s.push(frame, voice) is .Some(segment) { out.push(segment) }
+    }
+}
+
+priv fn segments_of(pattern: [(Voice, u64)]) -> Vec<SpeechSegment> {
+    let s = Segmenter.new()
+    let out: Vec<SpeechSegment> = []
+    for (voice, count) in pattern { push_frames(mut s, mut out, voice, count) }
+    if s.finish() is .Some(segment) { out.push(segment) }
+    out
+}
+
+test "a pause ends a segment, and the silence before the first word stays" {
+    let found = segments_of([(.Quiet, 50), (.Speech, 40), (.Quiet, 40), (.Speech, 30), (.Quiet, 5)])
+    assert found.len() == 2
+    assert found[0].start_ms == frames_to_ms(40)
+    assert found[0].end_ms == frames_to_ms(100)
+    assert found[0].samples.len() == (found[0].end_ms - found[0].start_ms) * 16
+    assert found[1].start_ms == frames_to_ms(120)
+}
+
+test "a cough is not a segment" {
+    assert segments_of([(.Speech, 5), (.Quiet, 40)]).is_empty()
+}
+
+test "a short reply is a segment" {
+    assert segments_of([(.Quiet, 20), (.Speech, 9), (.Quiet, 40)]).len() == 1
+}
+
+test "a cough does not take words from the next segment" {
+    let found = segments_of([(.Speech, 5), (.Quiet, 40), (.Speech, 30)])
+    assert found.len() == 1
+    assert found[0].start_ms == frames_to_ms(35)
+}
+
+test "a segment with its padding fits in 30 seconds" {
+    let found = segments_of([(.Speech, 1_400)])
+    assert found.len() >= 2
+    for segment in found { assert pad_edges(segment.samples).len() <= 30 * moustache.SAMPLE_RATE }
+}
+
+test "long speech ends at a gap between words after the soft limit" {
+    let s = Segmenter.new()
+    let found: Vec<SpeechSegment> = []
+    for _ in 0..40u64 {
+        push_frames(mut s, mut found, .Speech, 20)
+        push_frames(mut s, mut found, .Quiet, 1)
+    }
+    assert found.len() >= 1
+    let samples = found[0].samples.view_of()
+    let frames = samples.len() / FRAME
+    assert frames >= SOFT_LIMIT_FRAMES && frames < SOFT_LIMIT_FRAMES + 21
+    assert peak(samples[samples.len() - FRAME..]) == 0.0
+}
+
+test "a forced cut is at the quietest frame and loses no sample" {
+    let s = Segmenter.new()
+    let found: Vec<SpeechSegment> = []
+    for i in 0..2_000u64 {
+        let frame: Vec<f32> = Vec.filled(FRAME, if i == HARD_LIMIT_FRAMES - 10 { 0.01 } else { 0.1 })
+        if s.push(frame, .Speech) is .Some(segment) { found.push(segment) }
+    }
+    if s.finish() is .Some(segment) { found.push(segment) }
+    assert found[0].samples.len() / FRAME == HARD_LIMIT_FRAMES - 9
+    assert found.fold(0u64) { sum, segment => sum + segment.samples.len() } == 2_000 * FRAME
+    for i in 1..found.len() { assert found[i].start_ms == found[i - 1].end_ms }
+}
+
+test "each speech frame of a long segment is in the result" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let s = Segmenter.new()
+    let found: Vec<SpeechSegment> = []
+    let spoken: u64 = 0
+    for _ in 0..40u64 {
+        let speech = LEAST_SPEECH_FRAMES + t.pick(300)
+        push_frames(mut s, mut found, .Speech, speech)
+        push_frames(mut s, mut found, .Quiet, PAUSE_END_FRAMES + t.pick(60))
+        spoken += speech
+    }
+    if s.finish() is .Some(segment) { found.push(segment) }
+    let loud: u64 = 0
+    for segment in found {
+        for sample in segment.samples {
+            if sample > 0.0 { loud += 1 }
+        }
+    }
+    assert loud == spoken * FRAME
+}
+
+test "padding puts silence on both sides" {
+    let padded = pad_edges([0.5, 0.5])
+    assert padded.len() == 2 + 2 * RECOGNIZER_PADDING
+    assert padded[0] == 0.0
+    assert padded[RECOGNIZER_PADDING] == 0.5
+    assert padded[padded.len() - 1] == 0.0
+}

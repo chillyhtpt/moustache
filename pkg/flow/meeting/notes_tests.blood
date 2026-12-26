@@ -1,0 +1,131 @@
+/// Meeting notes with a model that gives fixed answers.
+namespace moustache.flow
+
+priv fn source(id: u64, text: str) -> NoteSource { NoteSource { id, speaker: "Anna", text: text.clone() } }
+
+priv fn short_transcript() -> Vec<NoteSource> {
+    [source(1, "We test the lane on Monday."), source(2, "Bram orders the spare parts."), source(3, "Good, thank you.")]
+}
+
+test "lines go in parts below the size and lose no text" {
+    let lines = ["[$i] word$i and more" for i in 0..40u64]
+    let parts = chunk_lines(lines, 100)
+    assert parts.view_of().all { p => p.len() <= 100 }
+    assert std.text.join(parts, "\n") == std.text.join(lines, "\n")
+    assert chunk_lines([], 100).is_empty()
+}
+
+test "a very long line keeps its number in each piece" {
+    let parts = chunk_lines(["[7] ${"word ".repeat(100)}${"x".repeat(300)}"], 100)
+    assert parts.view_of().all { p => p.len() <= 100 && p.starts_with("[7] ") }
+    let count: u64 = 0
+    for p in parts { count += p.count("word") }
+    assert count == 100
+}
+
+test "the points of the user come first in the request" {
+    assert final_request(UserNotes { text: "- budget" }, "[1] You: hi").starts_with("User's notes:\n- budget")
+    assert final_request(UserNotes { text: "  " }, "x").contains("(none)")
+}
+
+test "a point keeps the numbers of its lines" {
+    let notes = read_notes("- The lane test is on Monday [1, 3]\n## Action items\n1. Bram: order parts [2]", short_transcript())
+    assert notes.sections == [
+        AiSection { title: "", points: [AiPoint { text: "The lane test is on Monday", sources: [1, 3] }] },
+        AiSection { title: "Action items", points: [AiPoint { text: "Bram: order parts", sources: [2] }] },
+    ]
+    assert notes.removed == 0
+}
+
+test "a point with a wrong number gets the source with the same words" {
+    let notes = read_notes("- Bram orders spare parts [99]", short_transcript())
+    assert notes.sections[0].points[0].sources == [2]
+}
+
+test "a point that the transcript does not support is removed" {
+    let notes = read_notes("- The budget grows to two million euros\n- Test the lane [1]", short_transcript())
+    assert notes.removed == 1
+    assert notes.sections[0].points.len() == 1
+}
+
+test "brackets with text are not line numbers" {
+    let notes = read_notes("- Test [draft] the lane [1]", short_transcript())
+    assert notes.sections[0].points[0].text == "Test [draft] the lane"
+}
+
+test "a stuck model gives each point one time" {
+    let raw = "### Summary\n- Test the lane [1]\n\n### Action items\n${"- Remove the button [2]\n".repeat(49)}- Plan the next call [3]\n"
+    let notes = read_notes(raw, short_transcript())
+    assert notes.quality == .Repeated
+    assert [p.text.clone() for p in notes.sections[1].points] == ["Remove the button", "Plan the next call"]
+}
+
+test "sections with the same title become one section" {
+    let notes = read_notes("## Decisions\n- Test the lane [1]\n## Decisions\n- Order parts [2]", short_transcript())
+    assert notes.sections.len() == 1
+    assert notes.sections[0].points.len() == 2
+}
+
+/// A model that repeats the last line of its input as one point, with the line number.
+layer moustache.Polisher.LastLine: moustache.Polisher {
+    fn rewrite(instructions: str, text: str, most_tokens: u64) -> str fails { moustache.SpeechError } {
+        let last = ""
+        for line in text.lines() { last = line.clone() }
+        let end = std.text.find_sub_in(last, 0, last.len(), "]") ?? 0
+        "<think>x</think>- ${last[end + 1..]} ${last[..end + 1]}"
+    }
+}
+
+/// A model that is not installed.
+layer moustache.Polisher.Missing: moustache.Polisher {
+    fn rewrite(instructions: str, text: str, most_tokens: u64) -> str fails { moustache.SpeechError } { fail .ModelMissing }
+}
+
+test "a short meeting needs one request" {
+    provide { moustache.Polisher.LastLine } {
+        let notes = write_notes(UserNotes {}, short_transcript())?
+        assert notes.sections[0].points == [AiPoint { text: "Anna: Good, thank you.", sources: [3] }]
+    }
+}
+
+test "the last part of a long meeting is in the notes" {
+    let transcript = [source(i, "point number $i ${"and more ".repeat(20)}") for i in 1..=200u64]
+    provide { moustache.Polisher.LastLine } {
+        let notes = write_notes(UserNotes {}, transcript)?
+        let last = notes.sections[0].points.len() - 1
+        assert notes.sections[0].points[last].sources == [200]
+    }
+}
+
+test "a meeting without words gives no notes" {
+    provide { moustache.Polisher.LastLine } {
+        let result = try write_notes(UserNotes { text: "budget" }, [source(1, " ")])
+        assert result is .Err(.NoTranscript)
+    }
+}
+
+test "a missing model gives the reason" {
+    provide { moustache.Polisher.Missing } {
+        let result = try write_notes(UserNotes {}, short_transcript())
+        assert result is .Err(.Engine(.ModelMissing))
+    }
+}
+
+priv fn notes_with(text: str) -> AiNotes {
+    AiNotes { sections: [AiSection { title: "", points: [AiPoint { text: text.clone(), sources: [1] }] }] }
+}
+
+test "new notes of the model keep the words of the user and the old notes" {
+    let page = MeetingNotes { user: UserNotes { text: "mine" }, ai: .Some(notes_with("old")) }
+    assert page.replace_ai(notes_with("new"), .NotAsked) == .Replaced { previous: .Some(notes_with("old")) }
+    assert page.user.text == "mine"
+    assert page.ai == .Some(notes_with("new"))
+}
+
+test "notes that the user edited do not change without a question" {
+    let page = MeetingNotes { ai: .Some(notes_with("edited")), ai_state: .EditedByUser }
+    assert page.replace_ai(notes_with("new"), .NotAsked) == .AskFirst { proposed: notes_with("new") }
+    assert page.ai == .Some(notes_with("edited"))
+    assert page.replace_ai(notes_with("new"), .Given) is .Replaced { .. }
+    assert page.ai_state == .AsWritten
+}

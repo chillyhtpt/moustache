@@ -1,0 +1,106 @@
+/// What Moustache says to Gemma 4, and how it reads the answer. No effects.
+namespace moustache.speech
+
+/// The longest sound that Gemma 4 accepts in one request, from its model card.
+pub const GEMMA_LIMIT_MS: u64 = 30_000
+
+/// The transcription rules from the Gemma 4 model card (google/gemma-4-E2B-it, "Audio Speech Recognition").
+priv const FORMAT_RULES: str = """
+    Follow these specific instructions for formatting the answer:
+    * Only output the transcription, with no newlines.
+    * When transcribing numbers, write the digits, i.e. write 1.7 and not one point seven, and write 3 instead of three.
+    """
+
+/// More hints than this make the request slow and the model starts to use them for other words.
+priv const MOST_HINTS: u64 = 40
+
+priv struct LanguageName { code: str, name: str }
+
+priv const LANGUAGES: [LanguageName; 40] = [
+    LanguageName { code: "ar", name: "Arabic" }, LanguageName { code: "bg", name: "Bulgarian" },
+    LanguageName { code: "ca", name: "Catalan" }, LanguageName { code: "cs", name: "Czech" },
+    LanguageName { code: "da", name: "Danish" }, LanguageName { code: "de", name: "German" },
+    LanguageName { code: "el", name: "Greek" }, LanguageName { code: "en", name: "English" },
+    LanguageName { code: "es", name: "Spanish" }, LanguageName { code: "et", name: "Estonian" },
+    LanguageName { code: "fa", name: "Persian" }, LanguageName { code: "fi", name: "Finnish" },
+    LanguageName { code: "fr", name: "French" }, LanguageName { code: "he", name: "Hebrew" },
+    LanguageName { code: "hi", name: "Hindi" }, LanguageName { code: "hr", name: "Croatian" },
+    LanguageName { code: "hu", name: "Hungarian" }, LanguageName { code: "id", name: "Indonesian" },
+    LanguageName { code: "it", name: "Italian" }, LanguageName { code: "ja", name: "Japanese" },
+    LanguageName { code: "ko", name: "Korean" }, LanguageName { code: "lt", name: "Lithuanian" },
+    LanguageName { code: "lv", name: "Latvian" }, LanguageName { code: "ms", name: "Malay" },
+    LanguageName { code: "mt", name: "Maltese" }, LanguageName { code: "nl", name: "Dutch" },
+    LanguageName { code: "no", name: "Norwegian" }, LanguageName { code: "pl", name: "Polish" },
+    LanguageName { code: "pt", name: "Portuguese" }, LanguageName { code: "ro", name: "Romanian" },
+    LanguageName { code: "ru", name: "Russian" }, LanguageName { code: "sk", name: "Slovak" },
+    LanguageName { code: "sl", name: "Slovenian" }, LanguageName { code: "sv", name: "Swedish" },
+    LanguageName { code: "th", name: "Thai" }, LanguageName { code: "tr", name: "Turkish" },
+    LanguageName { code: "uk", name: "Ukrainian" }, LanguageName { code: "vi", name: "Vietnamese" },
+    LanguageName { code: "yue", name: "Cantonese" }, LanguageName { code: "zh", name: "Chinese" },
+]
+
+/// "nl-BE" and "NL_be" give "nl".
+pub fn primary_language(code: str) -> str {
+    let end = std.text.skip_bytes(code, 0) { b => std.text.is_ascii_alpha(b) }
+    std.text.lower(code[0..end])
+}
+
+priv fn language_name(code: str) -> Option<str> {
+    let wanted = primary_language(code)
+    for l in LANGUAGES {
+        if l.code == wanted { return .Some(l.name.clone()) }
+    }
+    .None
+}
+
+/// The request that goes with the sound. An unknown language code gives the "original language" form.
+pub fn transcription_prompt(language: Option<str>, hints: [str]) -> str {
+    let name: Option<str> = match language { .Some(code) => language_name(code), .None => .None }
+    let out = match name {
+        .Some(n) => "Transcribe the following speech segment in $n into $n text.\n\n",
+        .None => "Transcribe the following speech segment in its original language.\n\n",
+    }
+    out.push(FORMAT_RULES)
+    let words = [h.trim() for h in hints if !h.trim_view().is_empty()]
+    if words.is_empty() { return out }
+    words.truncate(MOST_HINTS)
+    out.push("* Use these spellings only when the speaker says them: ")
+    out.push(std.text.join(words, ", "))
+    out.push(".\n")
+    out
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ContentItem { Text { text: str }, Audio { blob: str } }
+
+@derive(std.Json)
+priv struct OutgoingMessage { role: str = "user", content: Vec<ContentItem> }
+
+/// The message for a transcription: the text first, then the sound.
+priv fn speech_message(prompt: str, samples: [f32]) -> str {
+    std.json.encode(OutgoingMessage {
+        content: [.Text { text: prompt.clone() }, .Audio { blob: std.enc.base64_str(wav_bytes(samples), .Standard) }],
+    })
+}
+
+/// The message for a rewrite: the instructions first, then the text.
+priv fn rewrite_message(instructions: str, text: str) -> str {
+    std.json.encode(OutgoingMessage { content: [.Text { text: "${instructions.trim()}\n\n$text" }] })
+}
+
+@derive(std.Json)
+priv struct AnswerItem { text: str = "" }
+
+@derive(std.Json)
+priv struct AnswerMessage { content: Vec<AnswerItem> = [] }
+
+/// The words in one streamed piece. A piece that is not a message is plain text.
+priv fn answer_text(piece: str) -> str {
+    if piece.is_empty() { return "" }
+    let message: AnswerMessage = std.json.decode(piece) ?? { return piece.clone() }
+    std.text.join([item.text.clone() for item in message.content], "")
+}
+
+/// A transcription on one line.
+priv fn one_line(text: str) -> str { std.text.join([w.to_owned() for w in std.text.words_views(text)], " ") }

@@ -1,0 +1,3 @@
+# Large native libraries. See `native_archives` in catalog.blood for their source and SHA-256.
+*.so
+*.dll

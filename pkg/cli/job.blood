@@ -1,0 +1,38 @@
+/// One transcription from the request to the saved result, for the command line and for coding agents.
+namespace moustache.cli
+
+@derive(Copy, Eq)
+pub enum Keep { Save, DoNotSave }
+
+pub struct Finished {
+    pub result: Result
+    /// Set when the user wanted to save the result and that did not work.
+    pub unsaved: Option<moustache.store.Error> = .None
+}
+
+pub fn finish_transcription(home: Home, request: Request, keep: Keep) -> Finished
+    needs { SpeechWork, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let warnings: Vec<str> = []
+    let profile = match move (try read_profile(home)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            // It is better to stop now than after an hour of work.
+            if keep is .Save { fail .Data(e) }
+            warnings.push("The words and voices of the user are not used. ${Fault.Data(e).message()}")
+            Profile {}
+        },
+    }
+    let done = transcribe(request, profile)?
+    let id: Option<i64> = .None
+    let unsaved: Option<moustache.store.Error> = .None
+    if keep is .Save {
+        match move (try save_transcription(home, done, std.sys.Clock.wall())) {
+            .Ok(saved) => id = .Some(saved),
+            .Err(e) => {
+                warnings.push(Fault.NotSaved(e).message())
+                unsaved = .Some(e)
+            },
+        }
+    }
+    Finished { result: result_of(done, id, warnings), unsaved }
+}

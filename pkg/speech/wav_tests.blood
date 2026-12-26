@@ -1,0 +1,31 @@
+namespace moustache.speech
+
+priv fn text_at(bytes: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(bytes[from..to]) }
+
+priv fn u32_at(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at) }
+
+test "a WAV file has the standard header" {
+    let wav = wav_bytes([0.0, 1.0, -1.0])
+    assert wav.len() == 44 + 6
+    assert text_at(wav, 0, 4) == "RIFF"
+    assert u32_at(wav, 4) == 42
+    assert text_at(wav, 8, 16) == "WAVEfmt "
+    assert u32_at(wav, 24) == 16_000
+    assert u32_at(wav, 28) == 32_000
+    assert text_at(wav, 36, 40) == "data"
+    assert u32_at(wav, 40) == 6
+}
+
+test "samples become little-endian 16-bit numbers and stay in range" {
+    let wav = wav_bytes([0.0, 1.0, -1.0, 7.0, -7.0])
+    let body = wav[44..54]
+    assert body[0] == 0 && body[1] == 0
+    assert body[2] == 0xff && body[3] == 0x7f
+    assert body[4] == 0x01 && body[5] == 0x80
+    assert body[6] == 0xff && body[7] == 0x7f
+    assert body[8] == 0x01 && body[9] == 0x80
+}
+
+test "no samples give a file with only a header" {
+    assert wav_bytes([]).len() == 44
+}

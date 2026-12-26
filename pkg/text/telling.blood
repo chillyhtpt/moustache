@@ -1,0 +1,25 @@
+/// What the words of a user tell: how often a filler goes, and which words the user says most.
+namespace moustache.text
+
+/// The hesitation sounds in the words as heard.
+pub fn count_fillers(text: str) -> u64 {
+    let n = 0u64
+    for span in words(text) {
+        let core = core_of(text, span)
+        if is_filler(text[core.from..core.to]) { n += 1 }
+    }
+    n
+}
+
+/// The words with a meaning of their own, without their punctuation. Everyday words, fillers, numbers and words of
+/// one to three letters do not tell anything about a user.
+pub fn telling_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for span in words(text) {
+        let core = core_text(text, span)
+        if core.len() < 4 || is_filler(core) || is_common_word(core) || is_continuation(core) { continue }
+        if !std.text.is_alphabetic(core.decode_char(0).c) { continue }
+        out.push(core)
+    }
+    out
+}

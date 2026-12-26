@@ -1,0 +1,165 @@
+/// Word lists. Every table is in byte order, because `is_listed` bisects it; a test checks the order.
+namespace moustache.text
+
+/// Whether `word` is an everyday English or Dutch word. A dictionary term never replaces one,
+/// and a correction never teaches one. Both languages count, because users mix them.
+pub fn is_common_word(word: str) -> bool {
+    let key = word.trim().lower()
+    is_listed(COMMON_ENGLISH, key) || is_listed(COMMON_DUTCH, key)
+}
+
+/// Whether `word` usually stands inside a sentence, so a capital on it is a window artefact.
+priv fn is_continuation(word: str) -> bool {
+    let key = bare(word).lower()
+    is_listed(CONTINUATION_ENGLISH, key) || is_listed(CONTINUATION_DUTCH, key)
+}
+
+/// Whether a sentence rarely ends on `word`, so a period after it is a window artefact.
+/// The Dutch list has no verbs or particles: "omdat het zo is." and "Zet het aan." are complete.
+priv fn is_connector(word: str) -> bool {
+    let key = bare(word).lower()
+    is_listed(CONNECTOR_ENGLISH, key) || is_listed(CONNECTOR_DUTCH, key)
+}
+
+/// Whether a multi-word term can not start or end with `word`.
+priv fn is_stopword(word: str) -> bool {
+    is_listed(STOPWORDS, word.lower())
+}
+
+priv fn is_listed(table: [str], key: str) -> bool {
+    try { let _ = table.binary_search_by({ row => row.cmp(key) })?; true } catch { NotFound {} => false }
+}
+
+/// Common English words.
+priv const COMMON_ENGLISH: [str; 538] = [
+    "about", "above", "across", "act", "add", "after", "again", "against", "age", "ago", "air", "all",
+    "almost", "alone", "along", "already", "also", "always", "among", "amount", "and", "answer", "any",
+    "anyone", "anything", "april", "are", "area", "around", "ask", "at", "august", "away", "back", "bad",
+    "bag", "ball", "bank", "bar", "base", "bed", "been", "before", "began", "begin", "behind", "being",
+    "below", "berry", "best", "better", "between", "big", "bill", "bit", "black", "blue", "board", "body",
+    "book", "both", "bottom", "box", "boy", "break", "bring", "brother", "brought", "build", "built",
+    "business", "but", "buy", "call", "came", "can", "car", "card", "care", "carry", "case", "cause",
+    "center", "change", "check", "child", "city", "class", "clear", "close", "cloud", "code", "cold", "color",
+    "come", "copy", "cost", "could", "country", "course", "cover", "cut", "dark", "data", "date", "day",
+    "dead", "deal", "dear", "december", "decide", "deep", "desk", "did", "die", "different", "do", "does",
+    "dog", "done", "door", "down", "draw", "drive", "drop", "during", "each", "early", "east", "easy", "eat",
+    "edge", "else", "end", "enough", "even", "ever", "every", "eye", "face", "fact", "fail", "fall", "family",
+    "far", "fast", "father", "february", "feel", "feet", "few", "field", "file", "fill", "final", "find",
+    "fine", "fire", "first", "fit", "five", "floor", "flow", "fly", "follow", "food", "foot", "for", "force",
+    "form", "four", "free", "friday", "friend", "from", "front", "full", "fun", "game", "gave", "get", "give",
+    "glad", "go", "gone", "good", "got", "great", "green", "ground", "group", "grow", "guess", "guy", "had",
+    "half", "hand", "hard", "has", "have", "head", "hear", "heard", "heart", "heat", "held", "help", "her",
+    "here", "high", "him", "his", "hold", "home", "hope", "hot", "hour", "house", "how", "idea", "if", "in",
+    "inside", "into", "issue", "it", "item", "its", "january", "job", "july", "june", "just", "keep", "kept",
+    "kind", "king", "know", "land", "large", "last", "late", "later", "lead", "learn", "least", "leave",
+    "left", "less", "let", "letter", "level", "life", "light", "like", "line", "list", "little", "live",
+    "long", "look", "lose", "lost", "lot", "love", "low", "made", "mail", "main", "make", "man", "many",
+    "map", "march", "mark", "matter", "may", "maybe", "mean", "meet", "mind", "mine", "miss", "monday",
+    "money", "month", "more", "most", "mother", "move", "much", "must", "name", "near", "need", "never",
+    "new", "next", "nice", "night", "nine", "no", "north", "not", "note", "nothing", "november", "now",
+    "number", "october", "of", "off", "often", "oil", "old", "on", "once", "one", "only", "open", "order",
+    "other", "our", "out", "over", "own", "page", "paper", "part", "pass", "past", "pay", "people", "pick",
+    "place", "plan", "play", "point", "power", "press", "price", "print", "put", "question", "quick", "quite",
+    "race", "rain", "ran", "rate", "reach", "read", "ready", "real", "red", "rest", "ride", "right", "ring",
+    "rise", "road", "rock", "room", "round", "row", "rule", "run", "safe", "said", "same", "saturday", "save",
+    "saw", "say", "school", "sea", "seat", "second", "see", "seem", "seen", "self", "sell", "send", "sense",
+    "sent", "september", "set", "seven", "shall", "share", "she", "ship", "shop", "short", "should", "show",
+    "shut", "sick", "side", "sign", "simple", "since", "sing", "sir", "sit", "site", "six", "size", "slow",
+    "small", "so", "soft", "sold", "some", "son", "soon", "sorry", "sort", "sound", "south", "speak", "stand",
+    "start", "state", "stay", "step", "still", "stop", "story", "street", "strong", "study", "stuff", "such",
+    "sun", "sunday", "super", "sure", "sync", "table", "take", "talk", "team", "tell", "ten", "test", "text",
+    "than", "that", "the", "them", "then", "there", "these", "they", "thing", "think", "third", "this",
+    "those", "though", "three", "through", "thursday", "tie", "till", "time", "to", "today", "together",
+    "told", "tonight", "too", "took", "top", "total", "town", "tree", "tried", "true", "try", "tuesday",
+    "turn", "two", "under", "until", "up", "upon", "us", "use", "very", "view", "voice", "walk", "wall",
+    "want", "was", "watch", "water", "way", "wednesday", "week", "well", "were", "west", "what", "when",
+    "where", "which", "while", "white", "who", "whole", "why", "wide", "wife", "will", "win", "wind",
+    "window", "wish", "with", "without", "woman", "word", "work", "world", "would", "write", "wrong", "yard",
+    "year", "yes", "yet", "you", "young", "your",
+]
+
+/// Common Dutch words.
+priv const COMMON_DUTCH: [str; 451] = [
+    "aan", "acht", "achter", "af", "al", "alle", "alleen", "allemaal", "alles", "als", "altijd", "ander",
+    "andere", "anders", "antwoord", "april", "augustus", "auto", "avond", "baan", "bed", "beetje", "begin",
+    "beginnen", "belangrijk", "ben", "bent", "best", "bestand", "beste", "betekent", "beter", "bij", "bijna",
+    "binnen", "blij", "blijft", "blijven", "boek", "boven", "brief", "buiten", "bus", "café", "cliënt",
+    "computer", "daar", "dag", "dagen", "dan", "dank", "dat", "de", "december", "deel", "denk", "denken",
+    "deur", "deze", "dicht", "die", "ding", "dingen", "dinsdag", "dit", "doe", "doen", "doet", "donderdag",
+    "donker", "door", "doorgaan", "drie", "druk", "duidelijk", "dus", "duurt", "een", "eerder", "eerst",
+    "eerste", "eigen", "eigenlijk", "eind", "einde", "elk", "elke", "en", "er", "erg", "eten", "even",
+    "extra", "februari", "foto", "fout", "ga", "gaan", "gaat", "gebruik", "gebruiken", "gedaan", "geef",
+    "geeft", "geel", "geen", "gehad", "geld", "geleden", "gemaakt", "genoeg", "geval", "geven", "geweest",
+    "gewoon", "gezien", "ging", "glas", "goed", "groen", "groep", "groot", "grote", "haar", "had", "hadden",
+    "halen", "half", "hand", "heb", "hebben", "hebt", "heeft", "heel", "hele", "helft", "help", "helpen",
+    "hem", "hen", "het", "hetzelfde", "hier", "hij", "hoe", "hoeveel", "hoofd", "hoog", "huis", "hun", "hè",
+    "idee", "ideeën", "ieder", "iedere", "iedereen", "iemand", "iets", "ik", "in", "inderdaad", "inmiddels",
+    "is", "ja", "jaar", "januari", "jaren", "jas", "je", "jij", "jongen", "jou", "jouw", "juist", "juli",
+    "jullie", "juni", "kaart", "kamer", "kan", "kant", "kantoor", "keer", "kijk", "kijken", "kind",
+    "kinderen", "klaar", "klant", "klanten", "klein", "kleine", "klopt", "knop", "kom", "komen", "komt",
+    "kon", "konden", "kop", "kopen", "kort", "kost", "kosten", "krijgen", "krijgt", "kunnen", "kunt", "laat",
+    "laatste", "land", "lang", "lange", "langs", "laten", "later", "leggen", "lenen", "leren", "leven",
+    "lezen", "licht", "liever", "ligt", "lijkt", "lijn", "lijst", "links", "loopt", "lopen", "los", "lucht",
+    "luisteren", "maak", "maakt", "maand", "maandag", "maar", "maart", "mail", "maken", "makkelijk", "man",
+    "manier", "mee", "meer", "meeste", "mei", "mens", "mensen", "met", "mevrouw", "middag", "mij", "mijn",
+    "minder", "minuten", "misschien", "moet", "moeten", "mogelijk", "mogen", "moment", "mooi", "morgen", "na",
+    "naam", "naar", "naast", "nacht", "nee", "neem", "negen", "nemen", "niemand", "niet", "niets", "nieuw",
+    "nieuwe", "nodig", "nog", "nooit", "nou", "november", "nu", "nummer", "of", "oktober", "oké", "om",
+    "onder", "ons", "onze", "ooit", "ook", "op", "oud", "oude", "over", "paar", "pak", "pas", "patiënt",
+    "plaats", "plan", "praten", "precies", "proberen", "probleem", "project", "punt", "reden", "regel",
+    "rest", "rij", "rond", "rood", "ruim", "samen", "scherm", "schrijven", "september", "sinds", "snel",
+    "soms", "spreken", "staan", "staat", "steeds", "stel", "straat", "straks", "stuk", "sturen", "stuur",
+    "te", "tegen", "tekst", "ten", "ter", "terug", "terwijl", "tien", "tijd", "tijdens", "toch", "toen",
+    "tot", "tussen", "twee", "u", "uit", "uur", "uw", "vaak", "vader", "valt", "van", "vanaf", "vanavond",
+    "vandaag", "vast", "veel", "venster", "ver", "verder", "vergadering", "vergeten", "verschil", "via",
+    "vier", "vijf", "vind", "vinden", "vol", "volgende", "volgens", "voor", "vooral", "voorbeeld", "vorige",
+    "vraag", "vragen", "vriend", "vrij", "vrijdag", "vrouw", "vóór", "waar", "want", "waren", "warm", "was",
+    "wat", "water", "we", "week", "weer", "weet", "weg", "weinig", "wel", "welk", "welke", "welkom", "werk",
+    "werken", "werkt", "weten", "wie", "wij", "wil", "wilde", "willen", "woensdag", "woord", "worden",
+    "wordt", "zaak", "zaken", "zal", "zat", "zaterdag", "ze", "zeer", "zeg", "zeggen", "zeker", "zelf",
+    "zelfs", "zes", "zetten", "zeven", "zie", "zien", "ziet", "zij", "zijkant", "zijn", "zin", "zit", "zo",
+    "zoals", "zoeken", "zondag", "zonder", "zou", "zouden", "zullen", "zwart", "één",
+]
+
+/// English words that continue a sentence.
+priv const CONTINUATION_ENGLISH: [str; 100] = [
+    "a", "an", "and", "are", "as", "at", "be", "because", "been", "being", "but", "by", "can", "could",
+    "describe", "do", "does", "doing", "done", "for", "from", "get", "getting", "give", "giving", "go",
+    "going", "had", "has", "have", "having", "he", "her", "here", "his", "how", "if", "in", "into", "is",
+    "it", "its", "just", "keep", "let", "like", "make", "may", "might", "more", "must", "my", "no", "not",
+    "now", "of", "on", "or", "our", "out", "over", "she", "should", "so", "some", "still", "take", "than",
+    "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "to", "too", "under",
+    "unless", "until", "up", "us", "very", "was", "we", "were", "what", "when", "where", "which", "while",
+    "who", "will", "with", "would", "you", "your",
+]
+
+/// Dutch words that continue a sentence.
+priv const CONTINUATION_DUTCH: [str; 83] = [
+    "aan", "als", "bij", "daar", "dan", "dat", "de", "deze", "die", "dit", "door", "dus", "een", "en", "er",
+    "geen", "haar", "heb", "hebben", "heeft", "het", "hier", "hij", "hoe", "hun", "ik", "in", "is", "je",
+    "jij", "jullie", "kan", "kon", "maar", "mee", "met", "mijn", "moet", "moeten", "na", "naar", "niet",
+    "nog", "nu", "of", "om", "omdat", "ons", "onze", "ook", "op", "over", "te", "terwijl", "toen", "tot",
+    "tussen", "uit", "van", "veel", "voor", "waar", "wanneer", "want", "waren", "was", "wat", "we", "wel",
+    "welke", "werd", "wie", "wij", "wil", "worden", "wordt", "ze", "zij", "zijn", "zo", "zodat", "zonder",
+    "zou",
+]
+
+/// English words that a sentence rarely ends on.
+priv const CONNECTOR_ENGLISH: [str; 38] = [
+    "a", "an", "and", "are", "as", "at", "be", "because", "but", "by", "can", "could", "do", "does", "for",
+    "from", "has", "have", "in", "into", "is", "must", "not", "of", "on", "or", "should", "so", "that", "the",
+    "to", "was", "were", "which", "while", "will", "with", "would",
+]
+
+/// Dutch words that a sentence rarely ends on.
+priv const CONNECTOR_DUTCH: [str; 27] = [
+    "als", "bij", "dat", "de", "deze", "die", "dit", "een", "en", "het", "maar", "met", "mijn", "naar", "of",
+    "om", "omdat", "onze", "te", "terwijl", "tussen", "van", "voor", "wanneer", "want", "zodat", "zonder",
+]
+
+/// English and Dutch articles, prepositions and pronouns.
+priv const STOPWORDS: [str; 37] = [
+    "a", "aan", "an", "and", "at", "bij", "by", "dat", "de", "deze", "die", "dit", "door", "een", "en", "for",
+    "het", "ik", "in", "is", "je", "met", "naar", "of", "om", "on", "op", "or", "te", "the", "to", "uit",
+    "van", "voor", "we", "with", "ze",
+]

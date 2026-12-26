@@ -1,0 +1,42 @@
+/// Why the operating system refused a request.
+namespace moustache.platform
+
+@derive(Copy, Eq, Show)
+pub enum SystemError {
+    /// This computer does not run Windows.
+    Unsupported
+    /// The error code of Windows: an `HRESULT`, or a Win32 code below 65,536.
+    Windows { code: i32 }
+}
+
+/// `E_NOTIMPL`: the code of a download on another operating system.
+pub const NOT_IMPLEMENTED: i32 = -2_147_467_263
+
+priv const ACCESS_DENIED: i32 = -2_147_024_891
+priv const NOT_FOUND: i32 = -2_147_023_728
+/// The device went away while it was open.
+pub const DEVICE_INVALIDATED: i32 = -2_004_287_484
+
+pub fn SystemError.audio(e: SystemError) -> moustache.AudioError {
+    match e {
+        .Unsupported => .Unsupported,
+        .Windows(code) => match code {
+            ACCESS_DENIED => .AccessDenied,
+            NOT_FOUND => .NoDevice,
+            DEVICE_INVALIDATED => .DeviceLost,
+            _ => .Failed { code },
+        },
+    }
+}
+
+pub fn SystemError.desktop(e: SystemError) -> moustache.DesktopError {
+    match e {
+        .Unsupported => .Unsupported,
+        .Windows(code) => .Failed { code },
+    }
+}
+
+/// Fails when an `HRESULT` is an error.
+pub fn check_result(code: i32) fails { SystemError } { if code < 0 { fail .Windows { code } } }
+
+priv fn has_code(e: SystemError, code: i32) -> bool { match e { .Windows(found) => found == code, .Unsupported => false } }

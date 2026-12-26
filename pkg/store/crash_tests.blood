@@ -1,0 +1,87 @@
+/// Power cuts in the middle of the work, on a simulated disk that loses writes without a sync.
+namespace moustache.store
+
+priv const NEW_FILE: str = "/moustache3.db"
+priv const OLD_FILE: str = "/moustache.db"
+
+/// Two dictations and a small meeting with a source for each kind of link between tables.
+priv const SMALL_V2: str = """
+    INSERT INTO history (created_at, mode, raw_text, final_text, stt_provider) VALUES (100, 'push_to_talk', 'one', 'One', 'parakeet'), (200, 'hands_free', 'two', 'Two', 'parakeet');
+    INSERT INTO meetings (id, created_at, title, mode, status) VALUES (7, 250, 'Weekly', 'in_person', 'ready');
+    INSERT INTO meeting_speakers (id, meeting_id, label) VALUES (12, 7, 'Anna');
+    INSERT INTO meeting_segments (id, meeting_id, speaker_id, start_ms, end_ms, text) VALUES (21, 7, 12, 0, 900, 'Hello');
+    """
+
+priv fn import_in_one_start() -> ImportResult needs { std.sys.Fs } fails { Error } {
+    let c = open_connection(.File(NEW_FILE))?
+    let result = try import_v2(mut c, OLD_FILE, at(1_000))
+    close_connection(move c)
+    match result { .Ok(done) => done, .Err(e) => fail e }
+}
+
+/// What the user sees after the next start. The import runs again when it is not done.
+priv fn list_after_next_start() -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let _ = import_in_one_start()?
+    let c = open_connection(.File(NEW_FILE))?
+    let entries = try load_timeline(mut c, TimelineQuery {})
+    let one = try load_timeline(mut c, find("hello"))
+    close_connection(move c)
+    match (entries, one) {
+        (.Ok(all), .Ok(found)) => {
+            if found.len() != 1 { fail Error.Damaged }
+            shown(all)
+        }
+        _ => fail .Damaged
+    }
+}
+
+/// Where the power goes. `edge` counts the changes on the disk; 0 lets the import finish.
+@derive(Copy, Eq, Show)
+priv struct PowerCut { edge: u64, before: bool, seed: u64 }
+
+/// Imports from a clean disk, cuts the power, and returns the list after the next start.
+/// `seed` chooses which writes without a sync the disk still has.
+priv fn list_after_cut(old: Vec<u8>, new: Vec<u8>, cut: PowerCut) -> Vec<str> needs { std.sim.Disk, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sys.Fs.write(OLD_FILE, old)?
+    std.sys.Fs.write(NEW_FILE, new)?
+    let _ = std.sim.Disk.run(.Cut { at: cut.edge, before: cut.before })?
+    // The cut makes the import fail.
+    let _ = try import_in_one_start()
+    let _ = std.sim.Disk.run(.CutCrash { seed: cut.seed })?
+    let list = list_after_next_start()?
+    if std.sys.Fs.read(OLD_FILE)? != old { fail Error.Damaged }
+    list
+}
+
+/// The number of changes on the disk in one complete import.
+priv fn count_edges() -> u64 needs { std.sim.Disk } fails { std.sys.IoError } {
+    match std.sim.Disk.run(.CutState)? { .Cut { edges, .. } => edges, _ => 0 }
+}
+
+test "a power cut in the import loses nothing and doubles nothing" {
+    let old = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("cut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${std.r#test.TempDir.path(tmp)}/moustache.db"
+        make_v2(file, .Closed, SMALL_V2)?
+        std.sys.Fs.read(file)?
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // The schema takes most of the time, so all cuts start with the same new file.
+        open_and_close(.File(NEW_FILE))?
+        let new = std.sys.Fs.read(NEW_FILE)?
+        std.sys.Fs.write(OLD_FILE, old)?
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        let _ = import_in_one_start()?
+        let edges = count_edges()?
+        assert edges >= 5
+        for edge in 0..edges + 1 {
+            for before in [true, false] {
+                let cut = PowerCut { edge, before, seed: edge * 2 + if before { 0 } else { 1 } }
+                let list: Option<Vec<str>> = try list_after_cut(old, new, cut)
+                assert (cut, list ?? []) == (cut, ["Weekly", "Two", "One"])
+            }
+        }
+    }
+}

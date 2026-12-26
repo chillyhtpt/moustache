@@ -1,0 +1,81 @@
+/// The models on this computer.
+namespace moustache.cli
+
+priv const MODELS: [moustache.speech.ModelId; 4] = [.Gemma, .Parakeet, .Segmentation, .Voiceprint]
+
+/// The name on the command line and in JSON.
+pub fn model_key(id: moustache.speech.ModelId) -> str {
+    match id { .Gemma => "gemma", .Parakeet => "parakeet", .Segmentation => "speaker-turns", .Voiceprint => "speaker-voices" }
+}
+
+pub fn model_name(id: moustache.speech.ModelId) -> str {
+    match id {
+        .Gemma => "Gemma 4 E2B (speech, AI polish and notes)",
+        .Parakeet => "Parakeet TDT 0.6B v3 (speech)",
+        .Segmentation => "Pyannote 3.0 (speaker turns)",
+        .Voiceprint => "CAM++ (speaker voices)",
+    }
+}
+
+/// Which models are ready. A service, because tests cannot have files of 2 GB.
+pub shareable service Models { fn installed(id: moustache.speech.ModelId) -> bool }
+
+pub layer Models.InFolder(root: str): Models needs { std.sys.Fs } {
+    fn installed(id: moustache.speech.ModelId) -> bool { moustache.speech.is_installed(id.files(), root) }
+}
+
+pub layer Models.Fixed(ready: Vec<moustache.speech.ModelId>): Models {
+    fn installed(id: moustache.speech.ModelId) -> bool { ready.any { r => r == id } }
+}
+
+/// The name for `models install`. Two small models together find the speakers.
+pub fn install_key(id: moustache.speech.ModelId) -> str {
+    match id { .Segmentation | .Voiceprint => "speakers", _ => model_key(id) }
+}
+
+@derive(Eq, std.Json)
+pub struct ModelState {
+    pub id: str
+    pub name: str
+    pub installed: bool
+    pub megabytes: u64
+    /// The name for `models install`.
+    pub install: str
+}
+
+pub fn model_states() -> Vec<ModelState> needs { Models } {
+    [
+        ModelState { id: model_key(id), name: model_name(id), installed: Models.installed(id), megabytes: id.size() / 1_000_000, install: install_key(id) }
+        for id in MODELS
+    ]
+}
+
+pub fn models_text(models: [ModelState]) -> str {
+    let out = ""
+    for m in models {
+        out.push(if m.installed { "[installed]  " } else { "[missing]    " })
+        out.push("${m.name}, ${m.megabytes} MB")
+        out.push(if m.installed { "\n" } else { ". Install it with: moustache-cli models install ${m.install}\n" })
+    }
+    out
+}
+
+pub fn install_models(key: ModelKey, root: str) needs { moustache.Fetch, moustache.Sha256, std.sys.Fs, Progress } fails { Fault } {
+    let ids: Vec<moustache.speech.ModelId> = match key { .Gemma => [.Gemma], .Parakeet => [.Parakeet], .Speakers => [.Segmentation, .Voiceprint] }
+    for id in ids {
+        let name = model_name(id)
+        if moustache.speech.is_installed(id.files(), root) {
+            Progress.say("$name is already installed.")
+            continue
+        }
+        let last: u64 = 101
+        moustache.speech.install(id.files(), root) { p =>
+            let percent = p.done * 100 / std.num.max(p.total, 1)
+            if percent != last {
+                last = percent
+                Progress.say("$name: $percent%")
+            }
+        } catch { e => fail .Download(e) }
+        Progress.say("$name is installed.")
+    }
+}

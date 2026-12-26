@@ -1,0 +1,59 @@
+namespace moustache.text
+
+test "a filler goes and the punctuation is repaired" {
+    assert clean_fillers("Um, so we should ship it.") == "So we should ship it."
+    assert clean_fillers("I think, uh, we should ship it.") == "I think, we should ship it."
+    assert clean_fillers("We should uhh ship it umm today.") == "We should ship it today."
+    assert clean_fillers("Send it to Anna, um.") == "Send it to Anna."
+    assert clean_fillers("Okay. Uhm, next point.") == "Okay. Next point."
+    assert clean_fillers("We go, um") == "We go"
+}
+
+test "a text with only a filler becomes empty" {
+    assert clean_fillers("Uh") == ""
+    assert clean_fillers("Um. Uh.") == ""
+}
+
+test "real words stay" {
+    for text in [
+        "Is er nog koffie?",
+        "Hmm, let me think.",
+        "Eh? What did you say?",
+        "The umbrella is in the hall.",
+        "Uhura is a character.",
+        "I like a hummus wrap.",
+        "Zij studeert aan de UM in Maastricht.",
+        "Daniëlle zei: \"één café\".",
+    ] {
+        assert clean_fillers(text) == text
+    }
+}
+
+test "empty text and wide spaces are tidied" {
+    assert clean_fillers("   ") == ""
+    assert clean_fillers("so   um   yes") == "so yes"
+}
+
+test "Dutch hesitations go" {
+    assert clean_fillers("Euh, één koffie graag.") == "Één koffie graag."
+    assert clean_fillers("Ik wil, ehm, naar België.") == "Ik wil, naar België."
+}
+
+test "a Dutch ij gets a full capital after a filler" {
+    assert clean_fillers("Uhm, ijs met slagroom.") == "IJs met slagroom."
+}
+
+test "an opening quote moves to the next word" {
+    assert clean_fillers("He said (um, maybe) yes.") == "He said (maybe) yes."
+    assert clean_fillers("Zij zei \u{201c}uh ja\u{201d}.") == "Zij zei \u{201c}ja\u{201d}."
+}
+
+test "a sentence can end inside a quote" {
+    assert clean_fillers("Zij zei \u{201c}ja.\u{201d} Uh, morgen dan.") == "Zij zei \u{201c}ja.\u{201d} Morgen dan."
+}
+
+test "a closing quote or bracket stays with its text" {
+    assert clean_fillers("Hij zei \"ja, uh\" en ging.") == "Hij zei \"ja\" en ging."
+    assert clean_fillers("Yes (um).") == "Yes."
+    assert clean_fillers("Noem het \"klaar um\".") == "Noem het \"klaar.\""
+}

@@ -1,0 +1,63 @@
+/// Whole-phrase search and replacement. "leen" is not in "leening" and "é" is not in "ééé".
+namespace moustache.text
+
+/// Words as the recognizer heard them, and as the user writes them.
+@derive(Eq, Show)
+pub struct Respelling { pub heard: str, pub written: str }
+
+/// The respelling that undoes `r`.
+pub fn Respelling.reversed(r: Respelling) -> Respelling {
+    Respelling { heard: r.written.clone(), written: r.heard.clone() }
+}
+
+/// The byte offset of the first whole-phrase match of `phrase`, with the same case.
+pub fn find_phrase(text: str, phrase: str) -> Option<u64> {
+    if phrase.trim_view().is_empty() { return .None }
+    loop (from: u64 = 0) {
+        let at = text.find_from(phrase, from) catch { NotFound {} => return .None }
+        if stands_alone(text, Span { from: at, to: at + phrase.len() }) { return .Some(at) }
+        continue(at + text.decode_char(at).len)
+    }
+}
+
+/// `text` with the first whole-phrase match replaced. `.None` when the phrase is not there.
+pub fn replace_phrase(text: str, r: Respelling) -> Option<str> {
+    let at = find_phrase(text, r.heard)?
+    .Some("${text[0..at]}${r.written}${text[at + r.heard.len()..text.len()]}")
+}
+
+/// `text` with every whole-phrase match of `heard` replaced, in any case.
+priv fn replace_every(text: str, heard: str, written: str) -> str {
+    if heard.trim_view().is_empty() { return text.clone() }
+    let out = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if match_end(text, at, heard) is .Some(to) && stands_alone(text, Span { from: at, to }) {
+            out.push(text[copied..at])
+            out.push(written)
+            copied = to
+            at = to
+        } else {
+            at += text.decode_char(at).len
+        }
+    }
+    out.push(text[copied..text.len()])
+    out
+}
+
+/// Where `phrase` ends in `text` when it starts at `at`, in any case.
+priv fn match_end(text: str, at: u64, phrase: str) -> Option<u64> {
+    let end = at
+    for c in phrase.chars() {
+        if end >= text.len() { return .None }
+        let d = text.decode_char(end)
+        if std.text.lower_char(d.c) != std.text.lower_char(std.text.Char(c)) { return .None }
+        end += d.len
+    }
+    .Some(end)
+}
+
+priv fn stands_alone(text: str, span: Span) -> bool {
+    !is_word_char(char_before(text, span.from)) && !is_word_char(char_after(text, span.to))
+}

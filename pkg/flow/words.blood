@@ -1,0 +1,140 @@
+/// Word helpers that the checks share. A word is a run of characters without white space.
+namespace moustache.flow
+
+pub fn words(text: view str) -> Vec<view str> { std.text.words_views(text) }
+
+pub fn join_words(parts: [view str]) -> str {
+    let out = ""
+    for part in parts {
+        if !out.is_empty() { out.push(" ") }
+        out.push(part)
+    }
+    out
+}
+
+/// The word without the punctuation around it.
+pub fn trim_marks(word: view str) -> view str {
+    let start = word.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < word.len() {
+        let c = std.text.scalar_at(word, at)
+        let next = at + std.text.scalar_len(word.byte(at))
+        if is_letter_or_digit(c) {
+            start = std.num.min(start, at)
+            end = next
+        }
+        at = next
+    }
+    if start >= end { word[0..0] } else { word[start..end] }
+}
+
+/// Lower case, with letters, digits and white space only.
+pub fn fold(text: view str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if is_letter_or_digit(c) { out.push_char(std.text.lower_char(std.text.Char(c))) } else if c == ' ' { out.push(" ") }
+    }
+    out
+}
+
+pub fn folded_words(text: view str) -> Vec<str> {
+    let out = [fold(word) for word in words(text)]
+    out.retain { word => !word.is_empty() }
+    out
+}
+
+pub fn is_letter_or_digit(c: u32) -> bool { std.text.is_alphanumeric(std.text.Char(c)) }
+
+pub fn is_in(list: [str], word: view str) -> bool { list.any { entry => entry == word } }
+
+pub fn starts_upper(word: view str) -> bool {
+    let bare = trim_marks(word)
+    if bare.is_empty() { return false }
+    let c = std.text.scalar_at(bare, 0)
+    std.text.lower_char(std.text.Char(c)) != c
+}
+
+pub fn has_digit(word: view str) -> bool {
+    for c in word.chars() {
+        if c >= '0' && c <= '9' { return true }
+    }
+    false
+}
+
+pub fn ends_sentence(word: view str) -> bool {
+    word.ends_with(".") || word.ends_with("!") || word.ends_with("?") || word.ends_with(":")
+}
+
+priv fn is_cjk(c: u32) -> bool {
+    (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF)
+}
+
+pub fn cjk_count(text: view str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() {
+        if is_cjk(c) { n += 1 }
+    }
+    n
+}
+
+priv fn scalars(text: view str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        out.push(std.text.scalar_at(text, at))
+        at += std.text.scalar_len(text.byte(at))
+    }
+    out
+}
+
+/// The share of characters that differ: 0 for equal words, 1 for words with nothing in common.
+pub fn edit_share(a: view str, b: view str) -> f64 {
+    let left = scalars(a)
+    let right = scalars(b)
+    let longest = std.num.max(left.len(), right.len())
+    if longest == 0 { 0.0 } else { edit_distance(left, right).to_f64() / longest.to_f64() }
+}
+
+/// The fewest insertions, deletions and replacements that turn `left` into `right`.
+pub fn edit_distance<T: std.Eq>(left: Vec<T>, right: Vec<T>) -> u64 {
+    let row = Vec.from_fn(right.len() + 1) { i => i }
+    for i in 0..left.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..right.len() {
+            let replaced = if left[i] == right[j] { diagonal } else { diagonal + 1 }
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(replaced, std.num.min(row[j], row[j + 1]) + 1)
+        }
+    }
+    row[right.len()]
+}
+
+/// Whether the text repeats itself, as a model does when it is stuck.
+pub fn looks_like_loop(text: str) -> bool {
+    let tokens = words(text)
+    for size in 3..=8u64 {
+        if tokens.len() < size * 4 { break }
+        for start in 0..=tokens.len() - size * 4 {
+            if repeats_four_times(tokens, start, size) { return true }
+        }
+    }
+    let seen: Map<str, u64> = Map.new()
+    for line in text.lines() {
+        let bare = line.trim()
+        if bare.len() <= 12 { continue }
+        let count = (seen.get(bare) ?? 0) + 1
+        if count >= 4 { return true }
+        seen.insert(bare, count)
+    }
+    false
+}
+
+priv fn repeats_four_times(tokens: Vec<view str>, start: u64, size: u64) -> bool {
+    for i in start + size..start + size * 4 {
+        if tokens[i] != tokens[i - size] { return false }
+    }
+    true
+}

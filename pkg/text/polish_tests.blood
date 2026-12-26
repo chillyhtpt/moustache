@@ -1,0 +1,48 @@
+namespace moustache.text
+
+priv fn numbered(n: u64) -> str {
+    std.text.join([ "word$i" for i in 1..=n], " ")
+}
+
+priv fn texts(text: str, most: u64) -> str {
+    std.text.join([p.text.clone() for p in split_words(text, most)], "|")
+}
+
+test "a short text is one piece" {
+    assert texts(" één twee ", 5) == "één twee"
+    assert split_for_polish(numbered(400)).len() == 1
+}
+
+test "an empty text has no pieces" {
+    assert split_for_polish(" \n\n ").is_empty()
+}
+
+test "a long text loses no words" {
+    for n in [500u64, 1600] {
+        let text = numbered(n)
+        let pieces = split_for_polish(text)
+        assert pieces.len() == (n + POLISH_PIECE_WORDS - 1) / POLISH_PIECE_WORDS
+        assert join_pieces(pieces) == text
+    }
+}
+
+test "no piece is longer than the limit" {
+    for p in split_words("a b c. d e f g h i\n\nj k\n\nl m n", 4) { assert count_words(p.text) <= 4 }
+}
+
+test "paragraphs stay together while they fit" {
+    assert texts("a b\n\nc d\n\ne f", 4) == "a b\n\nc d|e f"
+}
+
+test "a long paragraph is cut after a sentence" {
+    assert texts("Eén twee. Drie vier vijf zes.", 4) == "Eén twee.|Drie vier vijf zes."
+}
+
+test "a sentence that ends too early does not cause a tiny piece" {
+    assert texts("Ja. b c d e f g", 6) == "Ja. b c d e f|g"
+}
+
+test "joined pieces have the paragraphs of the text" {
+    let text = "a b c d e f\n\ng h"
+    assert join_pieces(split_words(text, 4)) == text
+}

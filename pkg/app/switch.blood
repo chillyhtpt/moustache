@@ -1,0 +1,66 @@
+/// Stops engine work that the user does not want any more.
+namespace moustache.app
+
+/// One piece of work that can stop. Numbers only grow, so a stop never touches later work for the same dictation.
+@derive(Copy, Eq, Show)
+pub struct Ticket { pub dictation: u64, pub number: u64 }
+
+/// The last stops that a late piece of work can still meet.
+priv const KEPT_STOPS: u64 = 32
+
+/// The owner thread stops work here. The worker asks while it works.
+pub shareable service Switch {
+    /// Stops the work for this dictation up to and including this ticket, also when it did not start yet.
+    fn stop(ticket: Ticket)
+    /// Stops all work, because Moustache ends.
+    fn close()
+    /// Work without a ticket stops only when Moustache ends.
+    fn is_stopped(ticket: Option<Ticket>) -> bool
+}
+
+pub layer Switch.Live: Switch {
+    let stops: std.sync.Mutex<Vec<Ticket>> = std.sync.Mutex.new([])
+    let closed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn stop(ticket: Ticket) {
+        stops.with { mut all =>
+            if all.len() == KEPT_STOPS { let _ = all.try_remove(0) }
+            all.push(ticket)
+        }
+    }
+    fn close() { closed.store(true, .Release) }
+    fn is_stopped(ticket: Option<Ticket>) -> bool {
+        if closed.load(.Acquire) { return true }
+        let .Some(t) = ticket else { return false }
+        stops.with { all => all.any { stop => stop.dictation == t.dictation && t.number <= stop.number } }
+    }
+}
+
+/// How long a stop can wait before the engine hears of it.
+priv const WATCH_TIME_NS: u64 = 20_000_000
+
+/// Does `work` in its own scope, and cancels that scope when the user stops the work.
+@inline
+pub fn stoppable(ticket: Option<Ticket>, work: || -> () from { work }) needs { Switch, std.tasks.Tasks } {
+    let finished: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let bell = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move bell)
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork { watch(ticket, token, finished, bell) }
+        work()
+        finished.store(true, .Release)
+        bell.notify_all()
+        std.tasks.Task.join_ok(move watcher)
+    }
+}
+
+priv fn watch(ticket: Option<Ticket>, token: std.tasks.CancelToken, finished: std.sync.Atomic<bool>, bell: std.sync.WaitFlag) needs { Switch, std.tasks.Tasks } {
+    while !finished.load(.Acquire) {
+        if Switch.is_stopped(ticket) {
+            token.cancel()
+            return
+        }
+        let _ = bell.wait_timeout(WATCH_TIME_NS)
+    }
+}

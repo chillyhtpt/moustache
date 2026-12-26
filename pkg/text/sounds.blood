@@ -1,0 +1,184 @@
+/// How alike two phrases sound: folded letters, a consonant key, edit distance and Jaro-Winkler.
+namespace moustache.text
+
+/// Similarity a match needs when the sound keys differ.
+priv const MIN_SIMILARITY: f64 = 0.85
+/// Similarity a match needs when the sound keys agree.
+priv const MIN_SIMILARITY_SAME_KEY: f64 = 0.80
+/// Shorter length divided by longer length, when the sound keys differ.
+priv const MIN_LENGTH_RATIO: f64 = 0.75
+/// Shorter length divided by longer length, when the sound keys agree.
+priv const MIN_LENGTH_RATIO_SAME_KEY: f64 = 0.65
+
+priv struct Fold { letters: str, plain: str }
+
+priv const FOLDS: [Fold; 21] = [
+    Fold { letters: "ÀÁÂÃÄÅàáâãäåĀāĂăĄą", plain: "a" },
+    Fold { letters: "Ææ", plain: "ae" },
+    Fold { letters: "ÇçĆćČč", plain: "c" },
+    Fold { letters: "ĎďĐđ", plain: "d" },
+    Fold { letters: "ÈÉÊËèéêëĒēĔĕĖėĘęĚě", plain: "e" },
+    Fold { letters: "ĞğĢģ", plain: "g" },
+    Fold { letters: "ÌÍÎÏìíîïİıĪīĮį", plain: "i" },
+    Fold { letters: "Ĳĳ", plain: "ij" },
+    Fold { letters: "Łł", plain: "l" },
+    Fold { letters: "ÑñŃńŇň", plain: "n" },
+    Fold { letters: "ÒÓÔÕÖØòóôõöøŌōŐő", plain: "o" },
+    Fold { letters: "Œœ", plain: "oe" },
+    Fold { letters: "Řř", plain: "r" },
+    Fold { letters: "ŚśŠšŞş", plain: "s" },
+    Fold { letters: "ßẞ", plain: "ss" },
+    Fold { letters: "ŤťŢţ", plain: "t" },
+    Fold { letters: "ÙÚÛÜùúûüŪūŮůŰű", plain: "u" },
+    Fold { letters: "ÝýŸÿ", plain: "y" },
+    Fold { letters: "ŹźŻżŽž", plain: "z" },
+    Fold { letters: "Ðð", plain: "d" },
+    Fold { letters: "Þþ", plain: "th" },
+]
+
+/// `letters` has no case, accents, spaces or punctuation. `key` keeps only how the consonants sound.
+@derive(Eq)
+priv struct Sound { letters: Vec<u32>, key: Vec<u32> }
+
+priv fn sound_of(phrase: str) -> Sound {
+    let letters = folded(phrase)
+    let key = sound_key(letters)
+    Sound { letters, key }
+}
+
+priv fn folded(phrase: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in phrase.chars() {
+        let lower: u32 = std.text.lower_char(std.text.Char(c))
+        if c < 128 {
+            if std.text.is_alphanumeric(std.text.Char(c)) { out.push(lower) }
+        } else if plain_form(std.text.Char(c)) is .Some(plain) {
+            for p in plain.chars() {
+                let letter: u32 = p
+                out.push(letter)
+            }
+        } else if std.text.is_alphanumeric(std.text.Char(lower)) {
+            out.push(lower)
+        }
+    }
+    out
+}
+
+priv fn plain_form(c: std.text.Char) -> Option<str> {
+    let letter = std.text.from_scalar(c)
+    for fold in FOLDS {
+        if fold.letters.contains(letter) { return .Some(fold.plain.clone()) }
+    }
+    .None
+}
+
+/// Sound-alike spellings become one ("ph" is "f", "ij" and "y" are "i"), then vowels after the
+/// first letter and repeated letters go: "cliënten" gives "clntn".
+priv fn sound_key(letters: [u32]) -> Vec<u32> {
+    let sounds: Vec<u32> = []
+    let i: u64 = 0
+    while i < letters.len() {
+        let next: u32 = if i + 1 < letters.len() { letters[i + 1] } else { 0 }
+        let c = letters[i]
+        let pair = (c == 'p' && next == 'h') || (c == 'c' && next == 'k') || (c == 'q' && next == 'u')
+            || (c == 'i' && next == 'j')
+        if c == 'x' {
+            sounds.push('k')
+            sounds.push('s')
+        } else if c == 'q' && pair {
+            sounds.push('k')
+            sounds.push('w')
+        } else {
+            sounds.push(match c {
+                'p' if pair => 'f',
+                'c' if pair => 'k',
+                'q' => 'k',
+                'y' => 'i',
+                'z' => 's',
+                'v' => 'f',
+                _ => c,
+            })
+        }
+        i += if pair { 2 } else { 1 }
+    }
+    let key: Vec<u32> = []
+    for i in 0..sounds.len() {
+        let c = sounds[i]
+        if i > 0 && is_vowel(c) { continue }
+        if !key.is_empty() && key[key.len() - 1] == c { continue }
+        key.push(c)
+    }
+    key
+}
+
+priv fn is_vowel(c: u32) -> bool { c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' }
+
+/// Whether a listener could take `a` for `b`. Equal letters count too.
+priv fn sounds_like(a: Sound, b: Sound) -> bool {
+    let shorter = std.num.min(a.letters.len(), b.letters.len())
+    let longer = std.num.max(a.letters.len(), b.letters.len())
+    if shorter == 0 { return false }
+    let most_edits = std.num.clamp(longer / 3, 1, 3)
+    // The distance is at least the difference in length, so most pairs stop here.
+    if longer - shorter > most_edits || edit_distance(a.letters, b.letters) > most_edits { return false }
+    let ratio = shorter.to_f64() / longer.to_f64()
+    let alike = similarity(a.letters, b.letters)
+    if a.key == b.key {
+        ratio >= MIN_LENGTH_RATIO_SAME_KEY && alike >= MIN_SIMILARITY_SAME_KEY
+    } else {
+        ratio >= MIN_LENGTH_RATIO && alike >= MIN_SIMILARITY
+    }
+}
+
+/// Levenshtein distance: insertions, deletions and substitutions.
+priv fn edit_distance(a: [u32], b: [u32]) -> u64 {
+    let row = Vec.from_fn(b.len() + 1) { j => j }
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let replaced = if a[i] == b[j] { diagonal } else { diagonal + 1 }
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(replaced, std.num.min(row[j], row[j + 1]) + 1)
+        }
+    }
+    row[b.len()]
+}
+
+/// Jaro-Winkler similarity in `[0, 1]`. Up to four equal first letters raise it.
+priv fn similarity(a: [u32], b: [u32]) -> f64 {
+    let plain = jaro(a, b)
+    if plain <= 0.7 { return plain }
+    let prefix: u64 = 0
+    while prefix < 4 && prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] { prefix += 1 }
+    plain + 0.1 * prefix.to_f64() * (1.0 - plain)
+}
+
+priv fn jaro(a: [u32], b: [u32]) -> f64 {
+    if a.is_empty() || b.is_empty() { return if a.is_empty() && b.is_empty() { 1.0 } else { 0.0 } }
+    let half = std.num.max(a.len(), b.len()) / 2
+    let reach = if half > 0 { half - 1 } else { 0 }
+    let taken = Vec.filled(b.len(), false)
+    let matched: Vec<u32> = []
+    for i in 0..a.len() {
+        let from = if i > reach { i - reach } else { 0 }
+        for j in from..std.num.max(from, std.num.min(b.len(), i + reach + 1)) {
+            if a[i] == b[j] && !taken[j] {
+                taken[j] = true
+                matched.push(a[i])
+                break
+            }
+        }
+    }
+    if matched.is_empty() { return 0.0 }
+    let moved: u64 = 0
+    let nth: u64 = 0
+    for j in 0..b.len() {
+        if taken[j] {
+            if matched[nth] != b[j] { moved += 1 }
+            nth += 1
+        }
+    }
+    let m = matched.len().to_f64()
+    (m / a.len().to_f64() + m / b.len().to_f64() + (m - (moved / 2).to_f64()) / m) / 3.0
+}

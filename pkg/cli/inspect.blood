@@ -1,0 +1,119 @@
+/// The quality of a recording: is a transcription useful? Measured on the samples of the file, before any change.
+namespace moustache.cli
+
+/// A sample from this level is distorted.
+priv const CLIP_LEVEL: f32 = 0.999
+/// A frame above this level has sound.
+priv const SOUND_DBFS: f64 = -45.0
+priv const FRAMES_PER_SECOND: f64 = 33.333333
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AudioReport {
+    pub container: str
+    pub codec: str
+    pub duration_seconds: f64
+    pub sample_rate: u32
+    pub channels: u64
+    pub rms_dbfs: f64
+    pub peak_dbfs: f64
+    /// The share of the samples at the maximum level, from 0 to 100.
+    pub clipped_percent: f64
+    /// The share of the 30 ms frames with sound, from 0 to 100.
+    pub speech_percent: f64
+    /// Empty when the sound is good.
+    pub warnings: Vec<str>
+}
+
+pub fn inspect(sound: Sound) -> AudioReport {
+    let level = measure(sound.samples, sound.interleaved, sound.sample_rate)
+    let frames = sound.samples.len() / sound.interleaved
+    let report = AudioReport {
+        container: match sound.container { .Wave => "wave", .Flac => "flac" }, codec: sound.codec.clone(),
+        duration_seconds: rounded(frames.to_f64() / sound.sample_rate.to_f64(), 3), sample_rate: sound.sample_rate,
+        channels: sound.channels, rms_dbfs: rounded(dbfs(level.rms), 2), peak_dbfs: rounded(dbfs(level.peak), 2),
+        clipped_percent: rounded(level.clipped * 100.0, 3), speech_percent: rounded(level.with_sound * 100.0, 2), warnings: [],
+    }
+    report.warnings = warnings(report)
+    report
+}
+
+/// All values are shares or linear levels, from 0 to 1.
+@derive(Copy)
+priv struct Level { rms: f64, peak: f64, clipped: f64, with_sound: f64 }
+
+priv fn measure(samples: [f32], channels: u64, rate: u32) -> Level {
+    let frame = std.num.max((rate.to_f64() / FRAMES_PER_SECOND).to_u64(), 1) * channels
+    let sum: f64 = 0.0
+    let peak: f32 = 0.0
+    let clipped: u64 = 0
+    let with_sound: u64 = 0
+    let frames: u64 = 0
+    loop (start: u64 = 0) {
+        if start >= samples.len() { break }
+        let end = std.num.min(start + frame, samples.len())
+        for s in samples[start..end] {
+            let size = s.abs()
+            let wide = s.to_f64()
+            sum += wide * wide
+            peak = peak.max(size)
+            if size >= CLIP_LEVEL { clipped += 1 }
+        }
+        frames += 1
+        if dbfs(mono_rms(samples[start..end], channels)) > SOUND_DBFS { with_sound += 1 }
+        continue(end)
+    }
+    let count = std.num.max(samples.len(), 1).to_f64()
+    Level {
+        rms: (sum / count).sqrt(), peak: peak.to_f64(), clipped: clipped.to_f64() / count,
+        with_sound: with_sound.to_f64() / std.num.max(frames, 1).to_f64(),
+    }
+}
+
+priv fn mono_rms(samples: [f32], channels: u64) -> f64 {
+    let sum: f64 = 0.0
+    let frames = samples.len() / channels
+    if frames == 0 { return 0.0 }
+    for f in 0..frames {
+        let mix: f64 = 0.0
+        for c in 0..channels { mix += samples[f * channels + c].to_f64() }
+        mix /= channels.to_f64()
+        sum += mix * mix
+    }
+    (sum / frames.to_f64()).sqrt()
+}
+
+priv fn dbfs(level: f64) -> f64 { if level <= 0.000000001 { -120.0 } else { level.log10() * 20.0 } }
+
+priv fn warnings(r: AudioReport) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.duration_seconds < 1.0 { out.push("The recording is shorter than one second.") }
+    if r.rms_dbfs <= -60.0 || r.speech_percent < 2.0 {
+        out.push("The recording is almost silent. Check that this is the right file.")
+    } else if r.rms_dbfs < -42.0 || r.peak_dbfs < -24.0 {
+        out.push("The recording is very quiet. Moustache can miss words.")
+    }
+    if r.clipped_percent >= 0.5 {
+        out.push("Heavy clipping: ${fixed(r.clipped_percent, 1)}% of the samples are distorted. Words can be wrong.")
+    } else if r.clipped_percent >= 0.05 {
+        out.push("Some clipping: ${fixed(r.clipped_percent, 2)}% of the samples.")
+    }
+    if r.speech_percent >= 2.0 && r.speech_percent < 15.0 {
+        out.push("Only ${fixed(r.speech_percent, 0)}% of the recording has sound.")
+    }
+    out
+}
+
+/// The report in one line.
+pub fn AudioReport.health(r: AudioReport) -> str {
+    if !r.warnings.is_empty() { return std.text.join(r.warnings, " ") }
+    "Good audio: level ${fixed(r.rms_dbfs, 0)} dBFS, peak ${fixed(r.peak_dbfs, 1)} dBFS, sound in ${fixed(r.speech_percent, 0)}% of the recording."
+}
+
+pub fn AudioReport.text(r: AudioReport) -> str {
+    """
+    ${r.health()}
+    Container ${r.container}, codec ${r.codec}, ${fixed(r.duration_seconds, 1)} s, ${r.sample_rate} Hz, ${r.channels} channel(s)
+    Level ${fixed(r.rms_dbfs, 1)} dBFS, peak ${fixed(r.peak_dbfs, 1)} dBFS, clipped ${fixed(r.clipped_percent, 2)}%, sound ${fixed(r.speech_percent, 0)}%
+    """
+}

@@ -1,0 +1,11 @@
+namespace moustache.text
+
+test "each filler counts, also with punctuation" {
+    assert count_fillers("Um, so, uh, we ship it. Euh.") == 3
+    assert count_fillers("Is er nog koffie?") == 0
+}
+
+test "only words with a meaning of their own tell something" {
+    assert telling_words("Um, the planning for Eindhoven is ready, and 2026 too.") == ["planning", "Eindhoven"]
+    assert telling_words("") == []
+}

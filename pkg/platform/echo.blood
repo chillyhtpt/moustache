@@ -1,0 +1,62 @@
+/// Removes the sound of the speakers from the microphone. This is a small adaptive filter (NLMS), not the echo
+/// canceller of WebRTC: it does not find a long delay, and it does not remove a distorted echo. It is off by
+/// default. A headset needs none.
+namespace moustache.platform
+
+@derive(Copy, Eq, Show)
+pub enum EchoRemoval { Off, On }
+
+/// 128 ms at 16 kHz: the longest time between the speakers and the microphone that the filter can learn.
+pub const ECHO_TAIL: u64 = 2_048
+/// How fast the filter learns.
+priv const STEP: f32 = 0.5
+/// Keeps the division safe when the speakers are quiet.
+priv const QUIET_ENERGY: f32 = 0.001
+
+pub struct EchoFilter {
+    priv weights: Vec<f32>
+    /// The last samples of the speakers, oldest first.
+    priv heard: Vec<f32>
+}
+
+/// `tail` is the longest delay in samples.
+pub fn EchoFilter.new(tail: u64) -> EchoFilter {
+    EchoFilter { weights: Vec.filled<f32>(tail, 0.0), heard: Vec.filled<f32>(tail, 0.0) }
+}
+
+/// Cleans one 10 ms piece of the microphone in place. The result is never louder than the input.
+pub fn EchoFilter.clean(mut e: EchoFilter, speakers: [f32], mut microphone: [f32])
+    requires speakers.len() == PAIR && microphone.len() == PAIR {
+    let tail = e.weights.len()
+    append(mut e.heard, speakers)
+    // Speech in the room is louder than the echo can be. Learning from it would spoil the filter.
+    let learns = loudest_of(microphone) <= loudest_of(e.heard)
+    let cleaned: Vec<f32> = []
+    let energy = energy_of(e.heard[0..tail])
+    for i in 0..PAIR {
+        let first = i + 1
+        energy += e.heard[i + tail] * e.heard[i + tail] - e.heard[i] * e.heard[i]
+        let echo: f32 = 0.0
+        for k in 0..tail { echo += e.weights[k] * e.heard[first + k] }
+        let rest = microphone[i] - echo
+        cleaned.push(rest)
+        if learns && energy > QUIET_ENERGY {
+            let change = STEP * rest / (energy + QUIET_ENERGY)
+            for k in 0..tail { e.weights[k] += change * e.heard[first + k] }
+        }
+    }
+    e.heard.drop_front(PAIR)
+    if energy_of(cleaned) < energy_of(microphone) { for i in 0..PAIR { microphone[i] = cleaned[i] } }
+}
+
+priv fn energy_of(samples: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for s in samples { sum += s * s }
+    sum
+}
+
+priv fn loudest_of(samples: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for s in samples { top = top.max(s.abs()) }
+    top
+}

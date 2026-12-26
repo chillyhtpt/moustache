@@ -1,0 +1,181 @@
+/// Decides when a call ended, from facts about the call with the time of each. Nothing stops at once: the
+/// user gets a notice and can keep the recording.
+namespace moustache.flow
+
+/// What shows that the call ended, strongest first.
+@derive(Copy, Eq, Show)
+pub enum EndSignal {
+    /// Teams reported a meeting and then no meeting.
+    TeamsStatus
+    /// The call application used the microphone and then stopped its audio.
+    ApplicationAudio
+    /// The meeting window closed and nobody talks.
+    MeetingWindow
+    /// Nobody talks for the time in the settings.
+    Silence
+}
+
+priv const SIGNALS: [EndSignal; 4] = [.TeamsStatus, .ApplicationAudio, .MeetingWindow, .Silence]
+
+/// The time between the notice and the stop.
+pub const STOP_NOTICE: std.time.Duration = std.time.seconds(15)
+pub const DEFAULT_SILENCE: std.time.Duration = std.time.seconds(60)
+/// A short drop of the application audio is a mute or a new connection.
+priv const APPLICATION_WAIT: std.time.Duration = std.time.seconds(16)
+priv const WINDOW_WAIT: std.time.Duration = std.time.seconds(15)
+priv const WINDOW_QUIET: std.time.Duration = std.time.seconds(30)
+/// Voice is `VOICE_LEAST` of sound in `VOICE_WINDOW`. A notification sound is shorter.
+priv const VOICE_WINDOW: std.time.Duration = std.time.seconds(10)
+priv const VOICE_LEAST: std.time.Duration = std.time.millis(1_500)
+/// A 10 ms frame above this level (-55 dBFS) is sound from the other people.
+pub const REMOTE_VOICE_RMS: f32 = 0.00178
+/// A 10 ms frame above this level (-45 dBFS) is sound from the user.
+pub const MICROPHONE_VOICE_RMS: f32 = 0.0056
+
+@derive(Copy, Eq, Show)
+pub enum ApplicationAudio { None, PlaysOnly, UsesMicrophone }
+
+@derive(Copy, Eq)
+pub enum CallFact {
+    /// How much sound was above the voice level since the last `Sound` fact.
+    Sound { remote: std.time.Duration, microphone: std.time.Duration }
+    Application(ApplicationAudio)
+    WindowOpen
+    WindowClosed
+    TeamsInMeeting
+    TeamsNotInMeeting
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeepReason { User, VoiceReturned }
+
+@derive(Copy, Eq)
+pub enum CallEndStep {
+    /// Show the notice with a button that keeps the recording.
+    Warn { signal: EndSignal, stops_after: std.time.Duration }
+    CloseNotice { signal: EndSignal, reason: KeepReason }
+    Stop(EndSignal)
+}
+
+/// Something that can end a call: not seen yet, present, or gone since a time.
+@derive(Copy, Eq)
+priv enum Presence { NotSeen, Present, Gone(std.time.Instant) }
+
+@derive(Copy, Eq)
+priv enum StopPhase { Watching, Warned { signal: EndSignal, deadline: std.time.Instant }, Stopped }
+
+@derive(Copy)
+priv struct SoundSample { at: std.time.Instant, remote: std.time.Duration, microphone: std.time.Duration }
+
+@derive(Copy, Eq)
+priv enum RemoteVoice { NeverHeard, Heard, Talking }
+
+pub struct CallEnd {
+    priv silence_limit: std.time.Duration
+    priv sounds: Vec<SoundSample> = []
+    priv remote: RemoteVoice = .NeverHeard
+    priv last_voice: std.time.Instant
+    /// Silence before this time does not count, because the user kept the recording.
+    priv silence_from: std.time.Instant
+    priv application: Presence = .NotSeen
+    priv window: Presence = .NotSeen
+    priv teams: Presence = .NotSeen
+    /// Signals that the user rejected.
+    priv ignored: Vec<EndSignal> = []
+    priv phase: StopPhase = .Watching
+}
+
+/// The silence time from the settings, between 15 seconds and 10 minutes.
+pub fn silence_limit(wanted: std.time.Duration) -> std.time.Duration {
+    std.time.Duration { ns: std.num.clamp(wanted.ns, std.time.seconds(15).ns, std.time.seconds(600).ns) }
+}
+
+pub fn CallEnd.new(started: std.time.Instant, silence: std.time.Duration) -> CallEnd {
+    CallEnd { silence_limit: silence_limit(silence), last_voice: started, silence_from: started }
+}
+
+pub fn CallEnd.observe(mut c: CallEnd, now: std.time.Instant, fact: CallFact) {
+    match fact {
+        .Sound { remote, microphone } => c.hear(SoundSample { at: now, remote, microphone })
+        .Application(.UsesMicrophone) => c.application = .Present
+        // An application that only plays sound is not a call. It can continue one.
+        .Application(.PlaysOnly) => if c.application is .Gone(_) { c.application = .Present }
+        .Application(.None) => c.application = c.application.gone(now)
+        .WindowOpen => c.window = .Present
+        .WindowClosed => c.window = c.window.gone(now)
+        .TeamsInMeeting => c.teams = .Present
+        .TeamsNotInMeeting => c.teams = c.teams.gone(now)
+    }
+}
+
+/// Decides at `now`. Call it after the facts of each interval.
+pub fn CallEnd.poll(mut c: CallEnd, now: std.time.Instant) -> Option<CallEndStep> {
+    match c.phase {
+        .Stopped => .None
+        .Warned { signal, deadline } => {
+            let is_estimate = signal is .MeetingWindow | .Silence
+            if is_estimate && c.remote is .Talking {
+                c.phase = .Watching
+                return .Some(.CloseNotice { signal, reason: .VoiceReturned })
+            }
+            if now.ns < deadline.ns { return .None }
+            c.phase = .Stopped
+            .Some(.Stop(signal))
+        }
+        .Watching => {
+            for signal in SIGNALS {
+                if c.ignored.contains(signal) || !c.shows_end(signal, now) { continue }
+                c.phase = .Warned { signal, deadline: std.time.Instant { ns: now.ns + STOP_NOTICE.ns.to_u64() } }
+                return .Some(.Warn { signal, stops_after: STOP_NOTICE })
+            }
+            .None
+        }
+    }
+}
+
+/// The user keeps the recording. The same signal does not warn again, but silence starts a new count.
+pub fn CallEnd.keep_recording(mut c: CallEnd, now: std.time.Instant) -> Option<CallEndStep> {
+    let .Warned { signal, .. } = c.phase else { return .None }
+    c.phase = .Watching
+    if signal is .Silence { c.silence_from = now } else { c.ignored.push(signal) }
+    .Some(.CloseNotice { signal, reason: .User })
+}
+
+priv fn Presence.gone(p: Presence, now: std.time.Instant) -> Presence { if p is .Present { .Gone(now) } else { p } }
+
+priv fn Presence.gone_for(p: Presence, now: std.time.Instant, wait: std.time.Duration) -> bool {
+    p is .Gone(since) && has_passed(since, now, wait)
+}
+
+priv fn has_passed(since: std.time.Instant, now: std.time.Instant, wait: std.time.Duration) -> bool {
+    now.ns >= since.ns + wait.ns.to_u64()
+}
+
+priv fn CallEnd.shows_end(c: CallEnd, signal: EndSignal, now: std.time.Instant) -> bool {
+    match signal {
+        .TeamsStatus => c.teams is .Gone(_)
+        .ApplicationAudio => c.application.gone_for(now, APPLICATION_WAIT)
+        .MeetingWindow => c.window.gone_for(now, WINDOW_WAIT) && has_passed(c.last_voice, now, WINDOW_QUIET)
+        .Silence => {
+            let from = std.time.Instant { ns: std.num.max(c.last_voice.ns, c.silence_from.ns) }
+            !(c.remote is .NeverHeard) && has_passed(from, now, c.silence_limit)
+        }
+    }
+}
+
+priv fn CallEnd.hear(mut c: CallEnd, sample: SoundSample) {
+    c.sounds.push(sample)
+    c.sounds.retain { s => !has_passed(s.at, sample.at, VOICE_WINDOW) }
+    let remote: i64 = 0
+    let microphone: i64 = 0
+    for s in c.sounds {
+        remote += s.remote.ns
+        microphone += s.microphone.ns
+    }
+    if remote >= VOICE_LEAST.ns {
+        c.remote = .Talking
+    } else if c.remote is .Talking {
+        c.remote = .Heard
+    }
+    if remote >= VOICE_LEAST.ns || microphone >= VOICE_LEAST.ns { c.last_voice = sample.at }
+}

@@ -1,0 +1,274 @@
+/// Corrects the speakers after the call. A diarization model divides the full recording into turns of
+/// numbered voices. This code repairs the turns and connects each voice to a speaker of the live transcript.
+namespace moustache.flow
+
+/// A voice with one turn shorter than this is a wrong detection.
+priv const PHANTOM_MS: u64 = 1_500
+/// Turns of one voice with a shorter gap are one turn.
+priv const TURN_GAP_MS: u64 = 1_500
+/// A voice with less speech than this joins another voice.
+pub const LEAST_CLUSTER_MS: u64 = 3_000
+/// Two voices with at least this similarity are one person.
+pub const SAME_CLUSTER_LEAST: f32 = 0.55
+/// A segment without a turn takes the nearest turn up to this distance.
+priv const NEAREST_TURN_MS: u64 = 3_000
+
+@derive(Copy, Eq)
+pub struct VoiceTurn { pub start_ms: u64, pub end_ms: u64, pub cluster: u64 }
+
+/// One voice of the diarization. `print` is `.None` when the audio is too short.
+pub struct ClusterVoice { pub cluster: u64, pub speech_ms: u64, pub print: Option<Vec<f32>> }
+
+/// Cluster `from` is the same person as cluster `to`.
+@derive(Copy, Eq)
+pub struct ClusterMove { pub from: u64, pub to: u64 }
+
+/// Sorts the turns, gives a very short single voice to its neighbor, and joins turns with a short gap.
+pub fn clean_turns(turns: [VoiceTurn]) -> Vec<VoiceTurn> {
+    let clean = [t for t in turns if t.end_ms > t.start_ms]
+    clean.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    let phantoms = [is_phantom(t.cluster, clean) for t in clean]
+    for i in 0..clean.len() {
+        if !phantoms[i] { continue }
+        let before: Option<VoiceTurn> = if i > 0 && !phantoms[i - 1] { .Some(clean[i - 1]) } else { .None }
+        let after: Option<VoiceTurn> = if i + 1 < clean.len() && !phantoms[i + 1] { .Some(clean[i + 1]) } else { .None }
+        clean[i].cluster = match (before, after) {
+            (.Some(b), .Some(a)) => if gap_ms(b, clean[i]) <= gap_ms(clean[i], a) { b.cluster } else { a.cluster }
+            (.Some(b), .None) => b.cluster
+            (.None, .Some(a)) => a.cluster
+            (.None, .None) => continue
+        }
+        phantoms[i] = false
+    }
+    join_near_turns(clean)
+}
+
+priv fn is_phantom(cluster: u64, turns: [VoiceTurn]) -> bool {
+    let count: u64 = 0
+    let length: u64 = 0
+    for t in turns {
+        if t.cluster != cluster { continue }
+        count += 1
+        length += t.end_ms - t.start_ms
+    }
+    count == 1 && length < PHANTOM_MS
+}
+
+priv fn join_near_turns(turns: [VoiceTurn]) -> Vec<VoiceTurn> {
+    let out: Vec<VoiceTurn> = []
+    for t in turns {
+        let last = out.len()
+        if last > 0 && out[last - 1].cluster == t.cluster && t.start_ms <= out[last - 1].end_ms + TURN_GAP_MS {
+            out[last - 1].end_ms = std.num.max(out[last - 1].end_ms, t.end_ms)
+            continue
+        }
+        out.push(t)
+    }
+    out
+}
+
+/// The time between two turns, or 0 when they overlap.
+priv fn gap_ms(a: VoiceTurn, b: VoiceTurn) -> u64 {
+    if b.start_ms > a.end_ms { b.start_ms - a.end_ms } else if a.start_ms > b.end_ms { a.start_ms - b.end_ms } else { 0 }
+}
+
+/// Gives each turn its new cluster.
+pub fn move_clusters(mut turns: [VoiceTurn], moves: [ClusterMove]) {
+    for i in 0..turns.len() {
+        if moves.find_index({ m => m.from == turns[i].cluster }) is .Some(at) { turns[i].cluster = moves[at].to }
+    }
+}
+
+priv struct VoiceGroup { cluster: u64, speech_ms: u64, print: Vec<f32> }
+
+/// Finds clusters that are one person. The most similar pair joins first, and the cluster with more speech
+/// keeps its number. A cluster without a print does not move here: use `absorb_small_clusters`.
+pub fn merge_similar_clusters(clusters: [ClusterVoice], least: f32) -> Vec<ClusterMove> {
+    let groups: Vec<VoiceGroup> = []
+    for c in clusters {
+        if c.print is .Some(print) { groups.push(VoiceGroup { cluster: c.cluster, speech_ms: c.speech_ms, print: print.clone() }) }
+    }
+    let moves: Vec<ClusterMove> = []
+    while most_similar_pair(groups, least) is .Some((a, b)) {
+        let (keep, leave) = if groups[a].speech_ms >= groups[b].speech_ms { (a, b) } else { (b, a) }
+        let gone = groups[leave].print.clone()
+        let gone_ms = groups[leave].speech_ms
+        let from = groups[leave].cluster
+        let to = groups[keep].cluster
+        let total = groups[keep].speech_ms + gone_ms
+        if total > 0 {
+            let share = gone_ms.to_f32() / total.to_f32()
+            for i in 0..gone.len() { groups[keep].print[i] = groups[keep].print[i] * (1.0 - share) + gone[i] * share }
+        }
+        groups[keep].speech_ms = total
+        groups.retain { g => g.cluster != from }
+        for i in 0..moves.len() {
+            if moves[i].to == from { moves[i].to = to }
+        }
+        moves.push(ClusterMove { from, to })
+    }
+    moves
+}
+
+priv fn most_similar_pair(groups: Vec<VoiceGroup>, least: f32) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let most = least
+    for a in 0..groups.len() {
+        for b in a + 1..groups.len() {
+            let similarity = voice_similarity(groups[a].print, groups[b].print)
+            if similarity > most || (best.is_none() && similarity == most) {
+                best = .Some((a, b))
+                most = similarity
+            }
+        }
+    }
+    best
+}
+
+/// Gives each cluster with little speech to a large cluster: to the most similar voice, or to the nearest
+/// turn when a print is missing.
+pub fn absorb_small_clusters(turns: [VoiceTurn], voices: [ClusterVoice], least_ms: u64) -> Vec<ClusterMove> {
+    let totals: Map<u64, u64> = Map.new()
+    for t in turns { totals.insert(t.cluster, (totals.get(t.cluster) ?? 0) + (t.end_ms - std.num.min(t.end_ms, t.start_ms))) }
+    let clusters: Vec<u64> = []
+    for t in turns {
+        if !clusters.contains(t.cluster) { clusters.push(t.cluster) }
+    }
+    clusters.sort()
+    let large = [c for c in clusters if (totals.get(c) ?? 0) >= least_ms]
+    let moves: Vec<ClusterMove> = []
+    for small in clusters {
+        if large.contains(small) { continue }
+        let by_voice = most_similar_cluster(small, large, voices)
+        let to = if by_voice.is_some() { by_voice } else { nearest_cluster(small, large, turns) }
+        if to is .Some(target) { moves.push(ClusterMove { from: small, to: target }) }
+    }
+    moves
+}
+
+priv fn print_of(cluster: u64, voices: [ClusterVoice]) -> Option<Vec<f32>> {
+    voices[voices.find_index({ v => v.cluster == cluster })?].print.clone()
+}
+
+priv fn most_similar_cluster(small: u64, large: Vec<u64>, voices: [ClusterVoice]) -> Option<u64> {
+    let mine = print_of(small, voices)?
+    let best: Option<u64> = .None
+    let most = -std.f32.INFINITY
+    for cluster in large {
+        let .Some(print) = print_of(cluster, voices) else { continue }
+        let similarity = voice_similarity(mine, print)
+        if similarity > most {
+            best = .Some(cluster)
+            most = similarity
+        }
+    }
+    best
+}
+
+priv fn nearest_cluster(small: u64, large: Vec<u64>, turns: [VoiceTurn]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.u64.MAX
+    for t in turns {
+        if !large.contains(t.cluster) { continue }
+        for mine in turns {
+            if mine.cluster != small { continue }
+            let gap = gap_ms(mine, t)
+            if gap < least {
+                best = .Some(t.cluster)
+                least = gap
+            }
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq)
+pub struct SegmentCluster { pub segment: u64, pub cluster: u64 }
+
+@derive(Copy, Eq)
+pub struct ClusterSpeaker { pub cluster: u64, pub speaker: u64 }
+
+/// The new speakers of a transcript.
+@derive(Eq)
+pub struct SpeakerPlan {
+    /// The voice of each segment that is not from the user.
+    pub segments: Vec<SegmentCluster> = []
+    /// The live speaker of each voice. A speaker has one voice at most.
+    pub known: Vec<ClusterSpeaker> = []
+    /// Voices that need a new speaker.
+    pub unknown: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct Vote { cluster: u64, speaker: u64, ms: u64 }
+
+/// Connects the voices to the live speakers by the time that they talk together. Segments of `user` stay.
+pub fn plan_speakers(segments: [MeetingSegment], user: Option<u64>, turns: [VoiceTurn]) -> SpeakerPlan {
+    let plan = SpeakerPlan {}
+    let votes: Vec<Vote> = []
+    for s in segments {
+        if s.speaker.is_some() && s.speaker == user { continue }
+        let .Some((turn, shared_ms)) = turn_of(s, turns) else { continue }
+        plan.segments.push(SegmentCluster { segment: s.id, cluster: turn.cluster })
+        // A turn that is only near the segment is not evidence for the speaker.
+        if shared_ms > 0 && s.speaker is .Some(speaker) { add_vote(mut votes, turn.cluster, speaker, shared_ms) }
+    }
+    votes.sort_by { a, b => b.ms.cmp(a.ms).then(a.cluster.cmp(b.cluster)).then(a.speaker.cmp(b.speaker)) }
+    for v in votes {
+        if plan.known.any({ k => k.cluster == v.cluster || k.speaker == v.speaker }) { continue }
+        plan.known.push(ClusterSpeaker { cluster: v.cluster, speaker: v.speaker })
+    }
+    for s in plan.segments {
+        if plan.known.any({ k => k.cluster == s.cluster }) || plan.unknown.contains(s.cluster) { continue }
+        plan.unknown.push(s.cluster)
+    }
+    plan.unknown.sort()
+    plan
+}
+
+/// The turn with the most shared time, or the nearest turn with 0 ms.
+priv fn turn_of(s: MeetingSegment, turns: [VoiceTurn]) -> Option<(VoiceTurn, u64)> {
+    let best: Option<(VoiceTurn, u64)> = .None
+    let nearest: Option<VoiceTurn> = .None
+    let distance = NEAREST_TURN_MS + 1
+    for t in turns {
+        let from = std.num.max(s.start_ms, t.start_ms)
+        let to = std.num.min(s.end_ms, t.end_ms)
+        if to > from {
+            if best.is_none() || best is .Some((_, most)) && to - from > most { best = .Some((t, to - from)) }
+        } else if from - to < distance {
+            nearest = .Some(t)
+            distance = from - to
+        }
+    }
+    if best.is_some() { return best }
+    .Some((nearest?, 0))
+}
+
+priv fn add_vote(mut votes: Vec<Vote>, cluster: u64, speaker: u64, ms: u64) {
+    match votes.find_index({ v => v.cluster == cluster && v.speaker == speaker }) {
+        .Some(i) => votes[i].ms += ms
+        .None => votes.push(Vote { cluster, speaker, ms })
+    }
+}
+
+/// New labels for the unnamed speakers, in order of first speech. A label from the user does not change.
+@derive(Eq)
+pub struct SpeakerLabel { pub speaker: u64, pub label: str }
+
+pub fn renumber_speakers(speakers: [MeetingSpeaker], segments: [MeetingSegment]) -> Vec<SpeakerLabel> {
+    let order = [i for i in 0..segments.len()]
+    order.sort_by { a, b => segments[a].start_ms.cmp(segments[b].start_ms) }
+    let seen: Vec<u64> = []
+    let out: Vec<SpeakerLabel> = []
+    for i in order {
+        let .Some(id) = segments[i].speaker else { continue }
+        let .Some(at) = speakers.find_index({ s => s.id == id }) else { continue }
+        let is_unnamed = speakers[at].identity == .Unnamed && speakers[at].label.starts_with("Speaker ")
+        if !is_unnamed || seen.contains(id) { continue }
+        seen.push(id)
+        let label = "Speaker ${seen.len()}"
+        if speakers[at].label != label { out.push(SpeakerLabel { speaker: id, label }) }
+    }
+    out
+}

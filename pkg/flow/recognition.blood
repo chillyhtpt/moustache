@@ -1,0 +1,32 @@
+/// Recognition of a recording of any length with an engine that has a maximum length.
+namespace moustache.flow
+
+/// Makes quiet speech louder, divides the recording at pauses and joins the text again. Word times are
+/// times in the complete recording.
+pub fn recognize(
+    engine: moustache.Engine,
+    move samples: Vec<f32>,
+    language: Option<str>,
+    hints: [str],
+) -> moustache.Heard needs { moustache.Recognizer } fails { moustache.SpeechError } {
+    let _ = normalize_gain(mut samples)
+    let texts: Vec<moustache.text.Window> = []
+    let out = moustache.Heard { text: "" }
+    for window in plan_windows(samples, WindowLimits.of(engine)) {
+        let part = samples.view_of()[window.start..window.end]
+        let heard = moustache.Recognizer.transcribe(engine, part, language, hints)?
+        let offset = window.start * 1_000 / moustache.SAMPLE_RATE
+        let known_until = if out.words.is_empty() { 0 } else { out.words[out.words.len() - 1].end_ms }
+        for word in heard.words {
+            // A word in the shared margin is already in the list.
+            if word.start_ms + offset < known_until { continue }
+            out.words.push(moustache.Word {
+                text: word.text.clone(), start_ms: word.start_ms + offset, end_ms: word.end_ms + offset,
+            })
+        }
+        if out.language.is_none() { out.language = heard.language.clone() }
+        texts.push(moustache.text.Window { text: heard.text.clone(), end: window.cut })
+    }
+    out.text = moustache.text.join_windows(texts)
+    out
+}

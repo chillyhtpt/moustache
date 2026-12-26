@@ -1,0 +1,185 @@
+/// Gain and windows, with synthetic speech.
+namespace moustache.flow
+
+priv const SECOND: u64 = moustache.SAMPLE_RATE
+
+priv fn push_tone(mut out: Vec<f32>, count: u64, hertz: f32, top: f32) {
+    let step = hertz * 6.283_185_3 / SECOND.to_f32()
+    for i in 0..count { out.push((i.to_f32() * step).sin() * top) }
+}
+
+priv fn push_silence(mut out: Vec<f32>, count: u64) {
+    for _ in 0..count { out.push(0.0) }
+}
+
+priv fn tone(seconds: u64, top: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    push_tone(mut out, seconds * SECOND, 220.0, top)
+    out
+}
+
+/// Three seconds of speech and one second of silence, `times` times.
+priv fn speech_with_pauses(times: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..times {
+        for _ in 0..3 * SECOND { out.push(0.12) }
+        push_silence(mut out, SECOND)
+    }
+    out
+}
+
+/// Each sample is in a window, and no window exceeds the limit.
+priv fn assert_covers(windows: Vec<Window>, total: u64, limits: WindowLimits) needs { std.test.Asserts } {
+    assert windows[0].start == 0
+    assert windows[windows.len() - 1].end == total
+    for i in 0..windows.len() {
+        assert windows[i].end - windows[i].start <= std.num.max(limits.longest, limits.whole)
+        if i > 0 { assert windows[i].start == windows[i - 1].end - 2 * MARGIN * FRAME }
+    }
+}
+
+test "quiet speech becomes louder and stays below the ceiling" {
+    let samples = tone(2, 0.0707)
+    let before = rms(samples)
+    let gain = normalize_gain(mut samples)
+    assert gain > 4.0 && gain <= 14.0
+    assert rms(samples) > before * 1.8
+    assert peak(samples) <= 0.85
+}
+
+test "silence and noise do not become louder" {
+    let noise = tone(2, 0.0005)
+    assert normalize_gain(mut noise) == 0.0
+    assert peak(noise) < 0.001
+    let zeros: Vec<f32> = Vec.filled(SECOND, 0.0)
+    assert normalize_gain(mut zeros) == 0.0
+    let empty: Vec<f32> = []
+    assert normalize_gain(mut empty) == 0.0
+}
+
+test "loud speech does not change" {
+    let samples = tone(2, 0.3)
+    let before = samples.clone()
+    assert normalize_gain(mut samples) == 0.0
+    assert samples == before
+}
+
+test "a loud peak is limited and keeps its shape" {
+    let samples = tone(2, 0.059)
+    samples[3_998] = 0.15
+    samples[3_999] = 0.35
+    samples[4_000] = 0.7244
+    assert normalize_gain(mut samples) > 6.0
+    assert peak(samples) <= 0.85
+    assert samples[3_998] < samples[3_999]
+    assert samples[3_999] < samples[4_000]
+}
+
+test "one keyboard click does not stop the gain" {
+    let samples = tone(2, 0.059)
+    for i in 4_000..4_008u64 { samples[i] = 1.0 }
+    assert normalize_gain(mut samples) >= 7.0
+    assert peak(samples) <= 0.85
+}
+
+test "the energy decision separates speech from silence" {
+    let quiet: Vec<f32> = Vec.filled(FRAME, 0.0)
+    let loud: Vec<f32> = Vec.filled(FRAME, 0.1)
+    let none: Vec<f32> = []
+    assert voice_of(quiet) == .Quiet
+    assert voice_of(loud) == .Speech
+    assert voice_of(none) == .Quiet
+}
+
+test "a short recording is one window for each engine" {
+    for engine in [moustache.Engine.Parakeet, moustache.Engine.Gemma] {
+        let samples = speech_with_pauses(5)
+        assert plan_windows(samples, WindowLimits.of(engine)) == [Window { start: 0, end: samples.len(), cut: .Pause }]
+    }
+}
+
+test "exactly 30 seconds is one window for Gemma" {
+    let samples: Vec<f32> = Vec.filled(30 * SECOND, 0.15)
+    assert plan_windows(samples, WindowLimits.of(.Gemma)).len() == 1
+    samples.push(0.15)
+    assert plan_windows(samples, WindowLimits.of(.Gemma)).len() == 2
+}
+
+test "a long recording is cut at pauses and no sample is lost" {
+    for engine in [moustache.Engine.Parakeet, moustache.Engine.Gemma] {
+        let limits = WindowLimits.of(engine)
+        let samples = speech_with_pauses(25)
+        let windows = plan_windows(samples, limits)
+        assert windows.len() >= 4
+        assert_covers(windows, samples.len(), limits)
+        for i in 0..windows.len() - 1 { assert windows[i].cut == .Pause }
+    }
+}
+
+test "speech without pauses is cut inside a thought" {
+    for engine in [moustache.Engine.Parakeet, moustache.Engine.Gemma] {
+        let limits = WindowLimits.of(engine)
+        let samples: Vec<f32> = Vec.filled(96 * SECOND, 0.15)
+        let windows = plan_windows(samples, limits)
+        assert windows.len() >= 4
+        assert_covers(windows, samples.len(), limits)
+        assert windows[0].cut == .MidThought
+    }
+}
+
+test "an 86 second dictation with quiet and loud speech gives three to five windows" {
+    let samples: Vec<f32> = []
+    for _ in 0..5u64 {
+        push_tone(mut samples, SECOND * 185 / 100, 220.0, 0.0707)
+        push_silence(mut samples, SECOND * 15 / 100)
+    }
+    for _ in 0..4u64 {
+        push_tone(mut samples, SECOND * 35 / 10, 240.0, 0.0707)
+        push_silence(mut samples, SECOND * 15 / 10)
+    }
+    for _ in 0..8u64 {
+        push_tone(mut samples, SECOND * 6, 260.0, 0.283)
+        push_silence(mut samples, SECOND)
+    }
+    assert samples.len() == 86 * SECOND
+    let limits = WindowLimits.of(.Parakeet)
+    let windows = plan_windows(samples, limits)
+    assert windows.len() >= 3 && windows.len() <= 5
+    assert_covers(windows, samples.len(), limits)
+}
+
+test "windows cover recordings of any length" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let samples: Vec<f32> = []
+    while samples.len() < 40 * SECOND {
+        let level = t.pick(20).to_f32() / 100.0
+        for _ in 0..1_000 + t.pick(30_000) { samples.push(level) }
+    }
+    for engine in [moustache.Engine.Parakeet, moustache.Engine.Gemma] {
+        let limits = WindowLimits.of(engine)
+        assert_covers(plan_windows(samples, limits), samples.len(), limits)
+    }
+}
+
+/// An engine that refuses more than 30 seconds and hears one word, one second after the start.
+layer moustache.Recognizer.Strict: moustache.Recognizer {
+    fn transcribe(engine: moustache.Engine, samples: [f32], language: Option<str>, hints: [str])
+        -> moustache.Heard fails { moustache.SpeechError } {
+        if samples.len() > 30 * moustache.SAMPLE_RATE { fail .AudioTooLong { limit_ms: 30_000 } }
+        let word = moustache.Word { text: "part", start_ms: 1_000, end_ms: 1_400 }
+        moustache.Heard { text: "part${samples.len()}", language: .Some("en"), words: [word] }
+    }
+}
+
+test "a long recording never exceeds the engine limit and keeps true word times" {
+    provide { moustache.Recognizer.Strict } {
+        for engine in [moustache.Engine.Parakeet, moustache.Engine.Gemma] {
+            let samples = speech_with_pauses(25)
+            let windows = plan_windows(samples, WindowLimits.of(engine))
+            let heard = recognize(engine, move samples, .None, [])?
+            assert heard.language == .Some("en")
+            assert heard.words.len() == windows.len()
+            assert heard.words[1].start_ms == windows[1].start / 16 + 1_000
+        }
+    }
+}

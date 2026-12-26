@@ -1,0 +1,16 @@
+# The store of the Blood compiler, and what the build makes
+.blood/
+/out/
+__pycache__/
+*.onnx
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+*.key
+*.pem
+.claude/

@@ -1,0 +1,96 @@
+/// Divides a long text for the language model and joins the answers.
+namespace moustache.text
+
+/// A text up to this length goes to the model in one request.
+pub const MAX_POLISH_WORDS: u64 = 400
+/// The largest piece of a longer text.
+pub const POLISH_PIECE_WORDS: u64 = 320
+
+/// What separates a piece from the piece before it.
+@derive(Copy, Eq, Show)
+pub enum Gap { Paragraph, Space }
+
+@derive(Eq, Show)
+pub struct Piece { pub text: str, pub gap: Gap }
+
+/// `text` in pieces for the model: one piece up to `MAX_POLISH_WORDS`, else smaller pieces.
+pub fn split_for_polish(text: str) -> Vec<Piece> {
+    split_words(text, if count_words(text) <= MAX_POLISH_WORDS { MAX_POLISH_WORDS } else { POLISH_PIECE_WORDS })
+}
+
+/// `text` in pieces of at most `most` words. A cut goes between paragraphs, else after a
+/// sentence, else between words. No word is lost.
+pub fn split_words(text: str, most: u64) -> Vec<Piece> requires most > 0 {
+    let out: Vec<Piece> = []
+    let open: Option<Span> = .None
+    let open_words: u64 = 0
+    for p in paragraphs(text) {
+        let spans = words(text[p.from..p.to])
+        if open is .Some(span) {
+            if open_words + spans.len() <= most {
+                open = .Some(Span { from: span.from, to: p.to })
+                open_words += spans.len()
+                continue
+            }
+            out.push(Piece { text: text_at(text, span), gap: .Paragraph })
+            open = .None
+        }
+        if spans.len() <= most {
+            open = .Some(p)
+            open_words = spans.len()
+        } else {
+            push_sentences(mut out, text[p.from..p.to], spans, most)
+        }
+    }
+    if open is .Some(span) { out.push(Piece { text: text_at(text, span), gap: .Paragraph }) }
+    out
+}
+
+/// The text of the pieces with the separators that `split_words` found.
+pub fn join_pieces(pieces: [Piece]) -> str {
+    let out = ""
+    for p in pieces {
+        if p.text.is_empty() { continue }
+        if !out.is_empty() { out.push(match p.gap { .Paragraph => "\n\n", .Space => " " }) }
+        out.push(p.text)
+    }
+    out
+}
+
+/// The parts between blank lines, without the space around them.
+priv fn paragraphs(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for span in words(text) {
+        if !out.is_empty() {
+            let last = out.len() - 1
+            let gap: view str = text[out[last].to..span.from]
+            if gap.count("\n") < 2 {
+                out[last].to = span.to
+                continue
+            }
+        }
+        out.push(span)
+    }
+    out
+}
+
+/// Cuts one long paragraph after the last sentence that fits, unless that wastes half a piece.
+priv fn push_sentences(mut out: Vec<Piece>, text: str, spans: [Span], most: u64) {
+    let at: u64 = 0
+    while at < spans.len() {
+        let end = std.num.min(at + most, spans.len())
+        if end < spans.len() {
+            for back in 0..=most / 2 {
+                if ends_sentence(text_at(text, spans[end - 1 - back])) {
+                    end -= back
+                    break
+                }
+            }
+        }
+        out.push(Piece {
+            text: text_at(text, Span { from: spans[at].from, to: spans[end - 1].to })
+            gap: if at == 0 { .Paragraph } else { .Space }
+        })
+        at = end
+    }
+}

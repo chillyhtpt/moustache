@@ -1,0 +1,74 @@
+/// Microphones, the sound of a meeting, and the state of the microphone.
+namespace moustache.platform
+
+@derive(Eq)
+pub struct SoundDevice { pub id: str, pub name: str }
+
+@derive(Copy, Eq, Show)
+pub enum MicrophoneSwitch { On, Muted }
+
+pub shareable service SoundDevices {
+    fn microphones() -> Vec<SoundDevice> fails { SystemError }
+    /// The microphone for the next recording. `None` follows the choice of Windows.
+    fn choose(id: Option<str>)
+    fn chosen() -> Option<str>
+    /// The mute switch of the microphone in Windows.
+    fn microphone_switch() -> MicrophoneSwitch fails { SystemError }
+    fn set_microphone_switch(to: MicrophoneSwitch) fails { SystemError }
+}
+
+/// Which streams a meeting needs.
+@derive(Copy, Eq, Show)
+pub enum MeetingPlace { Online, InRoom }
+
+/// One meeting at a time. The sound is 16 kHz mono.
+pub shareable service MeetingSound {
+    fn start(place: MeetingPlace, echo: EchoRemoval) fails { moustache.AudioError }
+    /// Adds the sound since the last call. Both lists get the same number of samples, so they stay together in
+    /// time. Call this at least one time per second: Windows keeps two seconds. A device that goes away becomes
+    /// silence until another one is there.
+    fn drain(mut microphone: Vec<f32>, mut speakers: Vec<f32>)
+    fn stop()
+}
+
+/// How Windows uses a speaker.
+@derive(Copy, Eq, Show)
+priv enum SpeakerRole { Standard, Calls }
+
+priv fn role_code(role: SpeakerRole) -> i32 { match role { .Standard => 0, .Calls => 2 } }
+priv fn other_role(role: SpeakerRole) -> SpeakerRole { match role { .Standard => .Calls, .Calls => .Standard } }
+
+/// Where a stream gets its sound.
+@derive(Copy, Eq)
+priv enum SoundSource { Microphone, Speakers }
+
+priv const LOOPBACK: u32 = 0x2_0000
+/// Windows converts the sound of the device to our format, with good quality.
+priv const CONVERT: u32 = 0x8800_0000
+
+priv fn source_flags(s: SoundSource) -> u32 { match s { .Microphone => CONVERT, .Speakers => CONVERT | LOOPBACK } }
+/// `eRender` is 0 and `eCapture` is 1. The sound of the speakers comes from a render device.
+priv fn source_flow(s: SoundSource) -> i32 { match s { .Microphone => 1, .Speakers => 0 } }
+
+/// How often a line looks for another device.
+priv const DEVICE_CHECK_NS: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum LineStep { Continue, OpenAgain }
+
+/// Whether a line must open its device again. `used` and `wanted` are device ids. An empty `wanted` means that
+/// there is no device now, so the open one stays.
+priv fn line_step(used: Option<str>, wanted: str) -> LineStep {
+    match used {
+        .None => .OpenAgain,
+        .Some(id) => if wanted.is_empty() || wanted == id { .Continue } else { .OpenAgain },
+    }
+}
+
+/// Whether the other speakers carry the call: ours are silent, and another program plays there.
+priv fn must_change_speakers(verdict: StreamVerdict, used: str, other: str, other_plays: SoundActivity) -> bool {
+    verdict is .Silent && other != used && !other.is_empty() && other_plays is .Active
+}
+
+@derive(Copy, Eq, Show)
+priv enum SoundActivity { Active, Inactive }

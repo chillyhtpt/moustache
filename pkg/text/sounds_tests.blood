@@ -1,0 +1,66 @@
+namespace moustache.text
+
+priv fn heard_as(spoken: str, term: str) -> bool { sounds_like(sound_of(spoken), sound_of(term)) }
+
+priv fn text_of(letters: [u32]) -> str {
+    let out = ""
+    for c in letters { out.push(std.text.from_scalar(c)) }
+    out
+}
+
+priv fn letters_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let letter: u32 = c
+        out.push(letter)
+    }
+    out
+}
+
+priv fn is_near(a: f64, b: f64) -> bool { a - b < 0.001 && b - a < 0.001 }
+
+test "folding removes case, accents, spaces and punctuation" {
+    assert text_of(folded("Zo'n Coöperatie")) == "zoncooperatie"
+    assert text_of(folded("Straße, Æsir, IJs, ĳs")) == "strasseaesirijsijs"
+}
+
+test "folding removes a combining accent" {
+    assert text_of(folded("Belgie\u{308}")) == "belgie"
+}
+
+test "folding keeps letters of other scripts" {
+    assert text_of(folded("Привет")) == "привет"
+}
+
+test "the sound key drops vowels and joins spellings" {
+    assert text_of(sound_key(folded("cliënten"))) == "clntn"
+    assert text_of(sound_key(folded("Phoenix"))) == text_of(sound_key(folded("fenix")))
+    assert text_of(sound_key(folded("Snijders"))) == text_of(sound_key(folded("snyders")))
+}
+
+test "edit distance counts single-letter changes" {
+    assert edit_distance(folded("kitten"), folded("sitting")) == 3
+    assert edit_distance(folded(""), folded("abc")) == 3
+    assert edit_distance(folded("één"), folded("een")) == 0
+}
+
+test "similarity follows the published Jaro-Winkler values" {
+    assert is_near(similarity(letters_of("cheeseburger"), letters_of("cheese fries")), 0.866)
+    assert is_near(similarity(letters_of("martha"), letters_of("marhta")), 0.961)
+    assert is_near(similarity(letters_of("abc"), letters_of("xyz")), 0.0)
+    assert is_near(similarity(letters_of(""), letters_of("")), 1.0)
+}
+
+test "close spellings of a Dutch name sound like it" {
+    assert heard_as("sniders", "Snijders")
+    assert heard_as("snyders", "Snijders")
+    assert heard_as("belgie", "België")
+    assert heard_as("abresh", "Abresch")
+}
+
+test "words that only share letters do not sound alike" {
+    for word in ["side", "inside", "sides", "site", "right", "right side", "the side"] {
+        assert !heard_as(word, "Snijders")
+    }
+    assert !heard_as("", "Snijders")
+}

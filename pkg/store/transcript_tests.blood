@@ -1,0 +1,111 @@
+namespace moustache.store
+
+@derive(Copy)
+priv struct OneTurn { meeting: EntryId, segment: SegmentId }
+
+priv fn one_turn(text: str) -> OneTurn needs { Store } fails { Error } {
+    let meeting = Store.start_meeting("Sync", .OnlineCall, .None, at(100))?
+    let segment = Store.add_segment(meeting, NewSegment { channel: .Some(.Call), start_ms: 0, end_ms: 2_000, text: text.clone() })?
+    OneTurn { meeting, segment }
+}
+
+test "a correction can be undone and done again, and the words as heard stay" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let t = one_turn("dat zit in de plunkdata")?
+        let .Some(id) = Store.correct_segment(t.segment, heard_as("plunkdata", "Splunkdata"), .LanguageModel)? else { fail Error.NotFound }
+        assert texts(Store.meeting(t.meeting)?) == ["dat zit in de Splunkdata"]
+        assert Store.meeting(t.meeting)?.corrections[0].source == .LanguageModel
+        assert Store.timeline(find("splunkdata"))?.len() == 1
+        assert Store.set_correction(id, .Undone)?
+        assert texts(Store.meeting(t.meeting)?) == ["dat zit in de plunkdata"]
+        assert Store.meeting(t.meeting)?.corrections[0].state == .Undone
+        assert Store.set_correction(id, .Applied)?
+        assert texts(Store.meeting(t.meeting)?) == ["dat zit in de Splunkdata"]
+        assert Store.meeting(t.meeting)?.segments[0].heard == "dat zit in de plunkdata"
+    }
+}
+
+test "a correction of absent text changes nothing" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let t = one_turn("de leening")?
+        assert Store.correct_segment(t.segment, heard_as("leen", "lane"), .Terms)? is .None
+        assert Store.meeting(t.meeting)?.corrections.is_empty()
+    }
+}
+
+test "a correction cannot be undone after its text changed" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let t = one_turn("the plunk data")?
+        let .Some(first) = Store.correct_segment(t.segment, heard_as("plunk", "Splunk"), .Terms)? else { fail Error.NotFound }
+        let _ = Store.correct_segment(t.segment, heard_as("Splunk", "Elastic"), .Terms)?
+        assert !Store.set_correction(first, .Undone)?
+        assert texts(Store.meeting(t.meeting)?) == ["the Elastic data"]
+        assert Store.meeting(t.meeting)?.corrections[0].state == .Applied
+    }
+}
+
+test "a divided segment keeps its speaker and channel" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let meeting = Store.start_meeting("t", .OnlineCall, .None, at(100))?
+        let one = Store.add_speaker(meeting, NewSpeaker { label: "Speaker 1" })?
+        let long = Store.add_segment(meeting, NewSegment { channel: .Some(.Call), ..said(one, 120_000, 140_000, "dus dat werkt ja precies") })?
+        let _ = Store.add_segment(meeting, NewSegment { channel: .Some(.Microphone), start_ms: 134_800, end_ms: 135_400, text: "Toch?" })?
+        let ids = Store.split_segment(long, [
+            SegmentPiece { start_ms: 120_000, end_ms: 135_600, text: "dus dat werkt" }
+            SegmentPiece { start_ms: 135_600, end_ms: 140_000, text: "ja precies" }
+        ])?
+        let m = Store.meeting(meeting)?
+        assert ids[0] == long
+        assert texts(m) == ["dus dat werkt", "Toch?", "ja precies"]
+        assert m.segments[2].id == ids[1]
+        assert m.segments[2].speaker == .Some(one)
+        assert m.segments[2].channel == .Some(.Call)
+    }
+}
+
+test "a hidden segment is not in the transcript, the excerpt or a search" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let t = one_turn("quiero hary human")?
+        Store.set_stage(t.meeting, .Ready, at(110))?
+        Store.hide_segments([t.segment])?
+        assert Store.meeting(t.meeting)?.segments.is_empty()
+        assert summary(t.meeting)?.excerpt == ""
+        assert Store.timeline(find("quiero"))?.is_empty()
+    }
+}
+
+test "the last transcripts come without the trash" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let old = one_turn("old words")?
+        let new = one_turn("new words")?
+        let _ = Store.add_segment(new.meeting, NewSegment { start_ms: 3_000, end_ms: 4_000, text: "and more" })?
+        assert Store.recent_transcripts(5)? == ["new words and more", "old words"]
+        Store.move_to_trash(old.meeting, at(200))?
+        assert Store.recent_transcripts(5)? == ["new words and more"]
+    }
+}
+
+test "AI notes keep their sources and leave the notes of the user" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let t = one_turn("We ship on Friday.")?
+        Store.set_user_notes(t.meeting, "ship date?")?
+        let notes = [AiNote { kind: .Heading, text: "Decisions" }, AiNote { kind: .Point, text: "Release on Friday", sources: [t.segment] }]
+        Store.replace_ai_notes(t.meeting, notes)?
+        assert Store.meeting(t.meeting)?.ai_notes == notes
+        assert Store.meeting(t.meeting)?.user_notes == "ship date?"
+        assert Store.timeline(find("release"))?.len() == 1
+    }
+}
+
+test "one undo brings back the AI notes before" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let t = one_turn("We ship on Friday.")?
+        for version in ["alpha", "beta", "gamma"] { Store.replace_ai_notes(t.meeting, [AiNote { kind: .Paragraph, text: version.clone() }])? }
+        assert Store.timeline(find("gamma"))?.len() == 1
+        assert Store.timeline(find("beta"))?.is_empty()
+        assert Store.undo_ai_notes(t.meeting)?
+        assert Store.meeting(t.meeting)?.ai_notes[0].text == "beta"
+        assert Store.timeline(find("gamma"))?.is_empty()
+        assert !Store.undo_ai_notes(t.meeting)?
+    }
+}

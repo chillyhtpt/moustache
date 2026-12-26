@@ -1,0 +1,183 @@
+namespace moustache.platform
+
+priv fn clock(slack: i64) -> SilenceClock { SilenceClock { rate: 48_000, slack: std.time.millis(slack) } }
+
+test "silence is added only after the slack" {
+    let c = clock(50)
+    assert c.take_missing(std.time.millis(40)) == 0
+    assert c.take_missing(std.time.millis(150)) == 4_800
+    assert c.take_missing(std.time.millis(150)) == 0
+}
+
+test "real sound takes the place of silence" {
+    let c = clock(50)
+    c.record(48_000)
+    assert c.take_missing(std.time.millis(500)) == 0
+    assert c.take_missing(std.time.millis(1_150)) == 4_800
+}
+
+/// 16 kHz sound with the given level.
+priv fn sound(seconds: f64, level: f32) -> Vec<f32> {
+    let count = (seconds * 16_000.0).to_u64()
+    Vec.from_fn(count) { i => (i.to_f64() * 440.0 * 2.0 * PI / 16_000.0).sin().to_f32() * level }
+}
+
+/// How often the watch reports silence for sound in packets of 20 ms.
+priv fn silent_verdicts(mut w: SilenceWatch, samples: [f32]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + 320, samples.len())
+        if w.add(samples[at..end]) is .Silent { count += 1 }
+        at = end
+    }
+    count
+}
+
+test "the noise of the last bit is silence" {
+    let bit: f32 = 1.0 / 32_768.0
+    let noise = Vec.from_fn(16_000 * 25) { i => if i % 3 == 0 { bit } else { -bit } }
+    let w = SilenceWatch {}
+    assert silent_verdicts(mut w, noise) == 2
+}
+
+test "short chimes are silence" {
+    let w = SilenceWatch {}
+    let count: u64 = 0
+    for _ in 0..5 {
+        count += silent_verdicts(mut w, sound(0.4, 0.32))
+        count += silent_verdicts(mut w, sound(4.6, 0.0))
+    }
+    assert count == 2
+}
+
+test "speech is not silence" {
+    let w = SilenceWatch {}
+    assert silent_verdicts(mut w, sound(25.0, 0.1)) == 0
+}
+
+test "a window that starts again has no verdict after 8 seconds" {
+    let w = SilenceWatch {}
+    assert silent_verdicts(mut w, sound(8.0, 0.0)) == 0
+    w = SilenceWatch {}
+    assert silent_verdicts(mut w, sound(8.0, 0.0)) == 0
+}
+
+priv const CHUNKS: [u64; 7] = [37, 211, 5, 160, 99, 413, 1]
+priv fn ramp(start: u64, count: u64) -> Vec<f32> { Vec.from_fn(count) { i => (start + i).to_f32() } }
+
+test "both streams stay together when the packets have odd sizes" {
+    let p = StreamPairs {}
+    let microphone: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    let from_microphone: u64 = 0
+    let from_speakers: u64 = 0
+    for i in 0..200u64 {
+        p.add_microphone(ramp(from_microphone, CHUNKS[i % 7]))
+        from_microphone += CHUNKS[i % 7]
+        p.add_speakers(ramp(from_speakers, CHUNKS[(i + 3) % 7]))
+        from_speakers += CHUNKS[(i + 3) % 7]
+        p.take(mut microphone, mut speakers)
+    }
+    assert microphone == ramp(0, microphone.len())
+    assert speakers == microphone
+    assert microphone.len() > 20_000
+}
+
+test "speakers that are a little late are waited for" {
+    let p = StreamPairs {}
+    let microphone: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    p.add_microphone(ramp(0, 800))
+    p.take(mut microphone, mut speakers)
+    assert microphone.is_empty()
+    p.add_speakers(ramp(0, 800))
+    p.take(mut microphone, mut speakers)
+    assert speakers == ramp(0, 800)
+}
+
+test "speakers that do not come become silence" {
+    let p = StreamPairs { limits: PairLimits { wait: 320, lead: 640, queue: 4_000 } }
+    let microphone: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    p.add_microphone(ramp(0, 1_600))
+    p.take(mut microphone, mut speakers)
+    assert microphone == ramp(0, 1_280)
+    assert speakers == Vec.filled<f32>(1_280, 0.0)
+}
+
+test "half a packet of the speakers is filled with silence" {
+    let p = StreamPairs { limits: PairLimits { wait: 160, lead: 640, queue: 4_000 } }
+    let microphone: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    p.add_microphone(ramp(0, 320))
+    p.add_speakers(Vec.filled<f32>(40, 0.5))
+    p.take(mut microphone, mut speakers)
+    assert speakers[0..40].to_vec() == Vec.filled<f32>(40, 0.5)
+    assert speakers[40..160].to_vec() == Vec.filled<f32>(120, 0.0)
+}
+
+test "speakers cannot run too far ahead" {
+    let p = StreamPairs { limits: PairLimits { wait: 320, lead: 640, queue: 4_000 } }
+    let microphone: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    p.add_speakers(ramp(0, 10_000))
+    p.add_microphone(ramp(0, 160))
+    p.take(mut microphone, mut speakers)
+    assert speakers == ramp(9_360, 160)
+}
+
+test "a full microphone queue drops the oldest sound" {
+    let p = StreamPairs { limits: PairLimits { wait: 0, lead: 640, queue: 1_000 } }
+    let microphone: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    p.add_microphone(ramp(0, 5_000))
+    p.take(mut microphone, mut speakers)
+    assert microphone == ramp(4_000, 960)
+}
+
+test "a muted microphone does not stop the speakers" {
+    let p = StreamPairs {}
+    let microphone: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    for _ in 0..100 {
+        p.add_microphone(Vec.filled<f32>(160, 0.0))
+        p.add_speakers(Vec.filled<f32>(160, 0.2))
+        p.take(mut microphone, mut speakers)
+    }
+    assert speakers == Vec.filled<f32>(16_000, 0.2)
+}
+
+test "a new microphone in the middle keeps the pairs continuous" {
+    let p = StreamPairs {}
+    let microphone: Vec<f32> = []
+    let speakers: Vec<f32> = []
+    p.add_microphone(sound(1.0, 0.1))
+    p.add_speakers(Vec.filled<f32>(32_000, 0.2))
+    p.add_microphone(Vec.filled<f32>(4_800, 0.0))
+    p.add_microphone(sound(0.7, 0.1))
+    p.take(mut microphone, mut speakers)
+    assert microphone.len() == 32_000
+    assert speakers == Vec.filled<f32>(32_000, 0.2)
+}
+
+test "a dictation microphone that gives nothing stays empty, so the bar cannot say that it listens" {
+    let c = SilenceClock.new(48_000)
+    assert c.fill(.StayEmpty, 0, std.time.seconds(3)) == 0
+}
+
+test "a meeting stream that gives nothing becomes silence" {
+    let c = SilenceClock { rate: 48_000, slack: std.time.millis(50) }
+    assert c.fill(.BecomeSilence, 0, std.time.millis(150)) == 4_800
+}
+
+test "a meeting stream with sound gets no silence, and its frames count" {
+    let c = SilenceClock { rate: 48_000, slack: std.time.millis(50) }
+    assert c.fill(.BecomeSilence, 480, std.time.millis(150)) == 0
+    assert c.fill(.BecomeSilence, 0, std.time.millis(150)) == 4_320
+}
+
+test "a microphone that gives nothing for five seconds does not work" {
+    assert stream_health(std.time.millis(4_999)) == .Works
+    assert stream_health(std.time.seconds(5)) == .Stalled
+}

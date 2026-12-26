@@ -1,0 +1,644 @@
+/// The dictation session: one state machine from key press to pasted text.
+///
+/// `Session.step` takes one event and returns the effects that the application must do, in order.
+/// The session holds no samples. It names each recording by id, and the application keeps the audio
+/// of that id until it gets `Archive`, `Release` or `Drop`.
+///
+/// Rules that hold in every state:
+/// - Each recording gets exactly one `Archive`, `Release` or `Drop`. `Drop` is only for a single short key press
+///   and for a recording that is too short to hold a word. `Release` is for speech that has no words yet.
+/// - Each visible message and each running job has a timer, so the bar always returns to rest.
+/// - An event for a recording that is no longer active has no effect.
+namespace moustache.flow
+
+/// A recording shorter than this holds no word.
+pub const SHORTEST_DICTATION: std.time.Duration = std.time.millis(100)
+/// A microphone that sends no sample for this time has a problem.
+pub const OPENING_LIMIT: std.time.Duration = std.time.seconds(3)
+/// The time for one AI polish request. Then the user gets the plain words.
+pub const POLISH_LIMIT: std.time.Duration = std.time.seconds(4)
+priv const CLOSING_LIMIT: std.time.Duration = std.time.seconds(5)
+priv const PASTE_LIMIT: std.time.Duration = std.time.seconds(5)
+/// Recognition gets this time plus the length of the audio.
+priv const RECOGNITION_BASE: std.time.Duration = std.time.seconds(30)
+priv const DONE_TIME: std.time.Duration = std.time.millis(1_500)
+priv const COPIED_TIME: std.time.Duration = std.time.seconds(5)
+priv const LEARNED_TIME: std.time.Duration = std.time.seconds(6)
+priv const RECOVERY_TIME: std.time.Duration = std.time.seconds(10)
+
+/// Names one timer. A timer that no longer applies has no effect when it fires.
+@derive(Copy, Eq, Show)
+pub enum Timer {
+    DoublePress { token: u64 }
+    Opening { id: u64 }
+    /// `turn` counts the stages of the job, so a timer of an earlier stage is old.
+    Job { id: u64, turn: u64 }
+    Notice { token: u64 }
+}
+
+/// Whether the recognized text goes to the AI polish.
+@derive(Copy, Eq)
+pub enum PolishPlan { Rewrite, Keep(moustache.Unpolished) }
+
+/// What the bar shows during a meeting.
+@derive(Copy, Eq)
+pub struct MeetingStatus { pub elapsed: std.time.Duration, pub muted: bool, pub silent: bool }
+
+@derive(Copy, Eq, Show)
+pub enum RestingBar { Resting, Hidden }
+
+@derive(Eq)
+pub enum Event {
+    Key(KeyInput)
+    /// The recording is open. `target` is the window that had focus at the key press.
+    Opened { id: u64, target: Option<moustache.Target> }
+    Samples { id: u64, level: f32 }
+    MicrophoneFailed { id: u64, error: moustache.AudioError }
+    /// The recording is closed and its last sample is stored.
+    Closed { id: u64, length: std.time.Duration }
+    /// `text` is `heard.text` after the dictionary, filler and snippet passes.
+    Recognized { id: u64, heard: moustache.Heard, text: str, polish: PolishPlan }
+    RecognitionFailed { id: u64, error: moustache.SpeechError }
+    Rewritten { id: u64, part: u64, answer: str }
+    RewriteFailed { id: u64, part: u64, reason: moustache.Unpolished }
+    Pasted { id: u64 }
+    PasteFailed { id: u64, error: moustache.DesktopError }
+    Copied { id: u64 }
+    CopyFailed { id: u64 }
+    /// A word that the user corrected is now in the dictionary.
+    Learned { word: str }
+    /// Esc, or the cancel button of the bar. Stops what the bar shows.
+    Cancel
+    /// The one action of the visible message: restore, retry, or forget the learned word.
+    Recover
+    Elapsed(Timer)
+    Meeting(Option<MeetingStatus>)
+    Rest(RestingBar)
+}
+
+@derive(Eq)
+pub enum Effect {
+    /// Read the focused window, open the microphone, then send `Opened`.
+    Open { id: u64 }
+    /// Record the last buffered samples, close the microphone, then send `Closed`.
+    Close { id: u64 }
+    Arm { timer: Timer, after: std.time.Duration }
+    Recognize { id: u64 }
+    /// Stop engine work for this recording.
+    Abort { id: u64 }
+    /// Store the words before AI and paste can fail.
+    SaveWords { id: u64, trigger: moustache.Trigger, heard: moustache.Heard, text: str }
+    Rewrite { id: u64, part: u64, text: str }
+    Paste { id: u64, target: moustache.Target, text: str }
+    Copy { id: u64, text: str }
+    SaveResult { id: u64, text: str, polish: moustache.Polish, delivery: moustache.Delivery }
+    /// Keep the audio in the recent recordings for some days. Its words are safe, or the user cancelled it.
+    Archive { id: u64 }
+    /// The recognition failed, so this audio is the only copy of the words. Offer it to the user again.
+    Release { id: u64 }
+    Drop { id: u64 }
+    Forget { word: str }
+    /// Send the short key press to Windows.
+    PassKey
+}
+
+@derive(Copy, Eq)
+priv enum Sound { Opening, Arriving { level: f32, elapsed_ms: u64 } }
+
+@derive(Eq)
+priv struct Recording {
+    id: u64
+    trigger: moustache.Trigger
+    since: std.time.Instant
+    target: Option<moustache.Target> = .None
+    sound: Sound = .Opening
+}
+
+@derive(Eq)
+priv enum Stage {
+    Closing
+    Waiting
+    Recognizing
+    Rewriting(Rewrite)
+    /// The text is final. It waits for its paste.
+    Ready
+    Pasting
+    Copying
+}
+
+/// What Moustache knows about the words of a recording.
+@derive(Copy, Eq)
+priv enum Words { Unknown, None, Stored }
+
+@derive(Eq)
+priv struct Job {
+    id: u64
+    trigger: moustache.Trigger
+    target: Option<moustache.Target>
+    stage: Stage = .Closing
+    turn: u64 = 0
+    length: std.time.Duration = std.time.millis(0)
+    words: Words = .Unknown
+    text: str = ""
+    polish: moustache.Polish = .Skipped(.TurnedOff)
+}
+
+@derive(Eq)
+priv enum Message {
+    Done(moustache.Delivery)
+    Cancelled
+    Learned { word: str }
+    Problem { message: str, next: moustache.NextStep }
+}
+
+@derive(Copy, Eq)
+priv enum Countdown { NotStarted, Running }
+
+@derive(Eq)
+priv struct Notice {
+    token: u64
+    message: Message
+    /// The dictations that `Event.Recover` brings back.
+    jobs: Vec<Job> = []
+    countdown: Countdown = .NotStarted
+}
+
+pub struct Session {
+    priv keys: Gestures = Gestures {}
+    priv recording: Option<Recording> = .None
+    /// Oldest first. Only the first job runs, so text arrives in the order of speech.
+    priv jobs: Vec<Job> = []
+    /// The first notice is the visible one.
+    priv notices: Vec<Notice> = []
+    priv meeting: Option<MeetingStatus> = .None
+    priv rest: RestingBar = .Resting
+    priv last_id: u64 = 0
+    priv last_token: u64 = 0
+}
+
+/// `first_id` continues the ids of an earlier run, so a recovered recording keeps its name.
+pub fn Session.new(options: GestureOptions, first_id: u64) -> Session requires first_id > 0 {
+    Session { keys: Gestures.new(options), last_id: first_id - 1 }
+}
+
+pub fn Session.set_gestures(mut s: Session, options: GestureOptions) { s.keys.options = options }
+
+/// Whether Esc has work here. When it has none, the key must go to the active application.
+pub fn Session.takes_cancel(s: Session) -> bool {
+    s.recording.is_some() || !s.jobs.is_empty() || !s.notices.is_empty()
+}
+
+pub fn Session.bar(s: Session) -> moustache.Bar {
+    if s.recording is .Some(r) {
+        return match r.sound {
+            .Opening => .Opening,
+            .Arriving { level, elapsed_ms } => .Listening { trigger: r.trigger, level, elapsed_ms },
+        }
+    }
+    if s.notices.get_view(0) is .Some(notice) { return notice.message.bar() }
+    if !s.jobs.is_empty() { return .Working { waiting: s.jobs.len() - 1 } }
+    if s.meeting is .Some(m) {
+        return .Meeting { elapsed_ms: whole_ms(m.elapsed), muted: m.muted, silent: m.silent }
+    }
+    match s.rest {
+        .Resting => .Resting,
+        .Hidden => .Hidden,
+    }
+}
+
+priv fn Message.bar(m: Message) -> moustache.Bar {
+    match m {
+        .Done(delivery) => .Done(delivery),
+        .Cancelled => .Cancelled,
+        .Learned(word) => .Learned { word: word.clone() },
+        .Problem { message, next } => .Problem { message: message.clone(), next },
+    }
+}
+
+/// Applies one event at `now`. Do the effects in order.
+pub fn Session.step(mut s: Session, now: std.time.Instant, move event: Event) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    match move event {
+        .Key(input) => s.press_key(input, now, mut out),
+        .Cancel => s.cancel(now, mut out),
+        .Recover => s.recover(mut out),
+        .Elapsed(timer) => s.elapse(timer, now, mut out),
+        .Learned(word) => s.notify(.Learned { word }),
+        .Meeting(status) => { s.meeting = status },
+        .Rest(rest) => { s.rest = rest },
+        .Opened { id, target } => s.aim(id, move target),
+        .Samples { id, level } => s.hear_level(id, level, now),
+        .MicrophoneFailed { id, error } => s.lose_microphone(id, error, mut out),
+        .Closed { id, length } => s.close(id, length, mut out),
+        .Recognized { id, heard, text, polish } => s.accept_words(id, move heard, move text, polish, mut out),
+        .RecognitionFailed { id, error } => {
+            if s.is_running(id, { stage => stage is .Recognizing }) {
+                s.fail_job(recognition_message(error), recognition_step(error), mut out)
+            }
+        },
+        .Rewritten { id, part, answer } => s.finish_part(id, part, .Ok(answer), mut out),
+        .RewriteFailed { id, part, reason } => s.finish_part(id, part, .Err(reason), mut out),
+        .Pasted(id) => s.confirm(id, .Pasted, mut out),
+        .Copied(id) => s.confirm(id, .CopiedOnly, mut out),
+        .PasteFailed { id, error } => s.fail_paste(id, error, mut out),
+        .CopyFailed(id) => {
+            if s.is_running(id, { stage => stage is .Copying }) {
+                s.fail_job("The clipboard is busy. The text is safe.", .Retry, mut out)
+            }
+        },
+    }
+    s.start_next_job(mut out)
+    s.start_countdown(mut out)
+    out
+}
+
+priv fn Session.press_key(mut s: Session, input: KeyInput, now: std.time.Instant, mut out: Vec<Effect>) {
+    let .Some(command) = s.keys.handle(input, now) else { return }
+    match command {
+        .Start(trigger) => {
+            s.last_id += 1
+            let id = s.last_id
+            s.recording = .Some(Recording { id, trigger, since: now })
+            out.push(.Open(id))
+            out.push(.Arm { timer: .Opening(id), after: OPENING_LIMIT })
+        }
+        .KeepOpen => {
+            if std.mem.take(mut s.recording) is .Some(r) {
+                s.recording = .Some(Recording { trigger: .HandsFree, ..r })
+            }
+        }
+        .ArmDoublePress { token, after } => out.push(.Arm { timer: .DoublePress(token), after }),
+        .Finish => {
+            if s.end_recording(mut out) is .Some(job) { s.jobs.push(job) }
+        }
+        .Cancel => {
+            if s.end_recording(mut out) is .Some(job) { s.interrupt(.Cancelled, [job]) }
+        }
+        .Discard(short_press) => {
+            if s.end_recording(mut out) is .Some(job) { out.push(.Drop(job.id)) }
+            if short_press is .PassToWindows { out.push(.PassKey) }
+        }
+    }
+}
+
+/// Closes the microphone. The recording becomes a job that waits for its last samples.
+priv fn Session.end_recording(mut s: Session, mut out: Vec<Effect>) -> Option<Job> {
+    let .Some(r) = std.mem.take(mut s.recording) else { return .None }
+    let Recording { id, trigger, target, .. } = move r
+    out.push(.Close(id))
+    out.push(.Arm { timer: .Job { id, turn: 0 }, after: CLOSING_LIMIT })
+    .Some(Job { id, trigger, target })
+}
+
+priv fn Session.aim(mut s: Session, id: u64, move target: Option<moustache.Target>) {
+    if std.mem.take(mut s.recording) is .Some(r) {
+        if r.id == id {
+            s.recording = .Some(Recording { target, ..r })
+            return
+        }
+        s.recording = .Some(r)
+    }
+    if s.find_job(id) is .Some(i) {
+        s.jobs[i].target = move target
+        return
+    }
+    if s.find_kept(id) is .Some((n, i)) { s.notices[n].jobs[i].target = move target }
+}
+
+priv fn Session.hear_level(mut s: Session, id: u64, level: f32, now: std.time.Instant) {
+    let .Some(r) = std.mem.take(mut s.recording) else { return }
+    if r.id != id {
+        s.recording = .Some(r)
+        return
+    }
+    let elapsed_ms = whole_ms(std.time.since(r.since, now))
+    s.recording = .Some(Recording { sound: .Arriving { level: level.clamp(0.0, 1.0), elapsed_ms }, ..r })
+}
+
+/// Keeps the sound that arrived before the failure and writes its words.
+priv fn Session.lose_microphone(mut s: Session, id: u64, error: moustache.AudioError, mut out: Vec<Effect>) {
+    if !s.is_recording(id) { return }
+    s.keys.abandon()
+    if s.end_recording(mut out) is .Some(job) { s.jobs.push(job) }
+    s.interrupt(.Problem { message: microphone_message(error), next: .OpenSettings }, [])
+}
+
+priv fn Session.close(mut s: Session, id: u64, length: std.time.Duration, mut out: Vec<Effect>) {
+    if s.find_job(id) is .Some(i) && s.jobs[i].stage is .Closing {
+        if length < SHORTEST_DICTATION {
+            let _ = s.jobs.try_remove(i)
+            out.push(.Drop(id))
+            return
+        }
+        s.jobs[i].length = length
+        s.jobs[i].enter(.Waiting)
+        return
+    }
+    let .Some((n, i)) = s.find_kept(id) else { return }
+    if !(s.notices[n].jobs[i].stage is .Closing) { return }
+    if length >= SHORTEST_DICTATION {
+        s.notices[n].jobs[i].length = length
+        s.notices[n].jobs[i].enter(.Waiting)
+        return
+    }
+    let _ = s.notices[n].jobs.try_remove(i)
+    out.push(.Drop(id))
+    if s.notices[n].jobs.is_empty() && s.notices[n].message is .Cancelled { let _ = s.notices.try_remove(n) }
+}
+
+priv fn Session.accept_words(
+    mut s: Session,
+    id: u64,
+    move heard: moustache.Heard,
+    move text: str,
+    polish: PolishPlan,
+    mut out: Vec<Effect>,
+) {
+    if !s.is_running(id, { stage => stage is .Recognizing }) { return }
+    if text.trim_view().is_empty() {
+        s.jobs[0].words = .None
+        s.fail_job("No speech was found in the recording.", .Retry, mut out)
+        return
+    }
+    out.push(.SaveWords { id, trigger: s.jobs[0].trigger, heard, text: text.clone() })
+    s.jobs[0].text = move text
+    s.jobs[0].words = .Stored
+    match polish {
+        .Keep(reason) => {
+            s.jobs[0].polish = .Skipped(reason)
+            s.jobs[0].enter(.Ready)
+        }
+        .Rewrite => match Rewrite.plan(s.jobs[0].text) {
+            .Some(rewrite) => {
+                s.jobs[0].enter(.Rewriting(rewrite))
+                s.request_part(mut out)
+            },
+            .None => {
+                s.jobs[0].polish = .Skipped(.TooSlow)
+                s.jobs[0].enter(.Ready)
+            },
+        },
+    }
+}
+
+/// Asks for the current part of the first job.
+priv fn Session.request_part(s: Session, mut out: Vec<Effect>) {
+    let .Rewriting(rewrite) = s.jobs[0].stage else { return }
+    let id = s.jobs[0].id
+    out.push(.Rewrite { id, part: rewrite.current(), text: rewrite.current_text().to_owned() })
+    out.push(.Arm { timer: .Job { id, turn: s.jobs[0].turn }, after: POLISH_LIMIT })
+}
+
+priv fn Session.finish_part(
+    mut s: Session,
+    id: u64,
+    part: u64,
+    move answer: Result<str, moustache.Unpolished>,
+    mut out: Vec<Effect>,
+) {
+    if !s.is_running(id, { stage => stage is .Rewriting(r) && r.current() == part }) { return }
+    let .Rewriting(rewrite) = std.mem.replace(mut s.jobs[0].stage, .Ready) else { return }
+    match rewrite.accept(move answer) {
+        .More => {
+            s.jobs[0].enter(.Rewriting(rewrite))
+            s.request_part(mut out)
+        }
+        .Finished { text, polish } => {
+            s.jobs[0].text = move text
+            s.jobs[0].polish = polish
+            s.jobs[0].enter(.Ready)
+        }
+    }
+}
+
+/// Records a delivery that Windows confirmed. A paste can finish after the user cancelled it or after its
+/// time limit. Then the message changes to the true result.
+priv fn Session.confirm(mut s: Session, id: u64, delivery: moustache.Delivery, mut out: Vec<Effect>) {
+    if s.is_running(id, { stage => stage is .Pasting | .Copying }) {
+        if s.jobs.try_remove(0) is .Some(job) { s.finish_job(move job, delivery, mut out) }
+        return
+    }
+    let .Some((n, i)) = s.find_kept(id) else { return }
+    if !(s.notices[n].jobs[i].stage is .Ready) { return }
+    let .Some(job) = s.notices[n].jobs.try_remove(i) else { return }
+    if s.notices[n].jobs.is_empty() { let _ = s.notices.try_remove(n) }
+    s.finish_job(move job, delivery, mut out)
+}
+
+priv fn Session.finish_job(mut s: Session, move job: Job, delivery: moustache.Delivery, mut out: Vec<Effect>) {
+    let Job { id, text, polish, .. } = move job
+    out.push(.SaveResult { id, text, polish, delivery })
+    out.push(.Archive(id))
+    s.notices.retain { notice => !(notice.message is .Done(_)) }
+    s.notify(.Done(delivery))
+}
+
+priv fn Session.fail_paste(mut s: Session, id: u64, error: moustache.DesktopError, mut out: Vec<Effect>) {
+    if !s.is_running(id, { stage => stage is .Pasting }) { return }
+    match error {
+        // The platform already put the text on the clipboard.
+        .ElevatedTarget => s.confirm(id, .CopiedOnly, mut out),
+        .NoTarget | .ClipboardBusy | .Unsupported | .Failed(_) => s.copy_text(mut out),
+    }
+}
+
+/// Starts the first job when it waits.
+priv fn Session.start_next_job(mut s: Session, mut out: Vec<Effect>) {
+    if s.jobs.is_empty() { return }
+    let id = s.jobs[0].id
+    match s.jobs[0].stage {
+        .Waiting => {
+            let limit = std.time.Duration { ns: RECOGNITION_BASE.ns + s.jobs[0].length.ns }
+            out.push(.Recognize(id))
+            s.run_stage(.Recognizing, limit, mut out)
+        }
+        .Ready => match s.jobs[0].target {
+            .Some(target) => {
+                out.push(.Paste { id, target: target.clone(), text: s.jobs[0].text.clone() })
+                s.run_stage(.Pasting, PASTE_LIMIT, mut out)
+            },
+            .None => s.copy_text(mut out),
+        },
+        .Closing | .Recognizing | .Rewriting(_) | .Pasting | .Copying => {}
+    }
+}
+
+priv fn Session.copy_text(mut s: Session, mut out: Vec<Effect>) {
+    out.push(.Copy { id: s.jobs[0].id, text: s.jobs[0].text.clone() })
+    s.run_stage(.Copying, PASTE_LIMIT, mut out)
+}
+
+priv fn Session.run_stage(mut s: Session, move stage: Stage, limit: std.time.Duration, mut out: Vec<Effect>) {
+    s.jobs[0].enter(move stage)
+    out.push(.Arm { timer: .Job { id: s.jobs[0].id, turn: s.jobs[0].turn }, after: limit })
+}
+
+priv fn Job.enter(mut job: Job, move stage: Stage) {
+    job.stage = move stage
+    job.turn += 1
+}
+
+/// Puts an interrupted job in the stage from which it can start again.
+priv fn Job.rewind(mut job: Job) {
+    match job.stage {
+        .Closing => {}
+        .Waiting | .Recognizing => job.enter(.Waiting),
+        .Rewriting(_) | .Ready | .Pasting | .Copying => job.enter(.Ready),
+    }
+}
+
+priv fn Session.cancel(mut s: Session, now: std.time.Instant, mut out: Vec<Effect>) {
+    if s.recording.is_some() {
+        s.press_key(.Cancel, now, mut out)
+        return
+    }
+    if !s.jobs.is_empty() {
+        let jobs = std.mem.take(mut s.jobs)
+        out.push(.Abort(jobs[0].id))
+        for job in mut jobs { job.rewind() }
+        s.interrupt(.Cancelled, move jobs)
+        return
+    }
+    s.dismiss(0, mut out)
+}
+
+/// Stops the first job and keeps it for a retry.
+priv fn Session.fail_job(mut s: Session, move message: str, next: moustache.NextStep, mut out: Vec<Effect>) {
+    let .Some(job) = s.jobs.try_remove(0) else { return }
+    out.push(.Abort(job.id))
+    job.rewind()
+    s.interrupt(.Problem { message, next }, [job])
+}
+
+priv fn Session.recover(mut s: Session, mut out: Vec<Effect>) {
+    let .Some(notice) = s.notices.try_remove(0) else { return }
+    let Notice { message, jobs, .. } = move notice
+    if message is .Learned(word) { out.push(.Forget(word.clone())) }
+    // The restored speech is older than the speech that waits, but a running job keeps its place.
+    let at: u64 = if s.jobs.is_empty() { 0 } else { 1 }
+    jobs.reverse()
+    for job in move jobs {
+        if job.stage is .Closing {
+            out.push(.Arm { timer: .Job { id: job.id, turn: job.turn }, after: CLOSING_LIMIT })
+        }
+        s.jobs.insert(at, job) ?? ()
+    }
+}
+
+priv fn Session.elapse(mut s: Session, timer: Timer, now: std.time.Instant, mut out: Vec<Effect>) {
+    match timer {
+        .DoublePress(token) => s.press_key(.DoublePressElapsed(token), now, mut out),
+        .Opening(id) => {
+            if !s.is_recording(id) { return }
+            if s.recording is .Some(r) && !(r.sound is .Opening) { return }
+            s.keys.abandon()
+            if s.end_recording(mut out) is .Some(job) { s.jobs.push(job) }
+            s.interrupt(.Problem { message: "No sound comes from the microphone.", next: .OpenSettings }, [])
+        }
+        .Job { id, turn } => s.elapse_job(id, turn, mut out),
+        .Notice(token) => {
+            if s.notices.find_index({ notice => notice.token == token }) is .Some(i) { s.dismiss(i, mut out) }
+        }
+    }
+}
+
+priv fn Session.elapse_job(mut s: Session, id: u64, turn: u64, mut out: Vec<Effect>) {
+    let .Some(i) = s.find_job(id) else { return }
+    if s.jobs[i].turn != turn { return }
+    match s.jobs[i].stage {
+        // The recorder stores samples while it records, so the audio can still give words.
+        .Closing => s.jobs[i].enter(.Waiting),
+        .Recognizing => s.fail_job("Speech recognition took too long.", .Retry, mut out),
+        .Rewriting(rewrite) => {
+            let part = rewrite.current()
+            out.push(.Abort(id))
+            s.finish_part(id, part, .Err(.TooSlow), mut out)
+        },
+        .Pasting | .Copying => s.fail_job("Windows did not confirm the paste.", .Retry, mut out),
+        .Waiting | .Ready => {}
+    }
+}
+
+priv fn Session.next_token(mut s: Session) -> u64 {
+    s.last_token += 1
+    s.last_token
+}
+
+/// Adds a message behind the messages that are already visible.
+priv fn Session.notify(mut s: Session, move message: Message) {
+    let token = s.next_token()
+    s.notices.push(Notice { token, message })
+}
+
+/// Shows a message immediately, because it answers an action of the user or needs one.
+priv fn Session.interrupt(mut s: Session, move message: Message, move jobs: Vec<Job>) {
+    let token = s.next_token()
+    s.notices.insert(0, Notice { token, message, jobs }) ?? ()
+}
+
+/// Removes a message. Its audio goes to the recent recordings, or back to the user when Moustache failed to write it.
+priv fn Session.dismiss(mut s: Session, i: u64, mut out: Vec<Effect>) {
+    let .Some(notice) = s.notices.try_remove(i) else { return }
+    let failed = notice.message is .Problem { .. }
+    for job in notice.jobs { out.push(if failed && job.words is .Unknown { .Release(job.id) } else { .Archive(job.id) }) }
+}
+
+/// Starts the timer of the visible message. A message behind a recording waits until the user can see it.
+priv fn Session.start_countdown(mut s: Session, mut out: Vec<Effect>) {
+    if s.recording.is_some() || s.notices.is_empty() || s.notices[0].countdown is .Running { return }
+    s.notices[0].countdown = .Running
+    out.push(.Arm { timer: .Notice(s.notices[0].token), after: s.notices[0].message.time() })
+}
+
+priv fn Message.time(m: Message) -> std.time.Duration {
+    match m {
+        .Done(.Pasted) => DONE_TIME,
+        .Done(.CopiedOnly) => COPIED_TIME,
+        .Learned(_) => LEARNED_TIME,
+        .Cancelled | .Problem { .. } => RECOVERY_TIME,
+    }
+}
+
+priv fn Session.is_recording(s: Session, id: u64) -> bool { s.recording is .Some(r) && r.id == id }
+
+/// Whether `id` is the first job and is in the stage that `expected` accepts.
+priv fn Session.is_running(s: Session, id: u64, expected: Stage -> bool) -> bool {
+    s.jobs.get_view(0) is .Some(job) && job.id == id && expected(job.stage)
+}
+
+priv fn Session.find_job(s: Session, id: u64) -> Option<u64> { s.jobs.find_index { job => job.id == id } }
+
+/// The notice and the place in it that keep the recording `id`.
+priv fn Session.find_kept(s: Session, id: u64) -> Option<(u64, u64)> {
+    for n in 0..s.notices.len() {
+        if s.notices[n].jobs.find_index({ job => job.id == id }) is .Some(i) { return .Some((n, i)) }
+    }
+    .None
+}
+
+priv fn whole_ms(d: std.time.Duration) -> u64 { if d.ns < 0 { 0 } else { d.ns.to_u64() / 1_000_000 } }
+
+priv fn microphone_message(error: moustache.AudioError) -> str {
+    match error {
+        .NoDevice => "No microphone is connected.",
+        .AccessDenied => "Windows does not let Moustache use the microphone.",
+        .DeviceLost => "The microphone disconnected.",
+        .Unsupported | .Failed(_) => "The microphone did not start.",
+    }
+}
+
+priv fn recognition_message(error: moustache.SpeechError) -> str {
+    match error {
+        .ModelMissing => "The speech model is not installed.",
+        .AudioTooLong(_) => "The recording is too long for the speech model.",
+        .Cancelled => "Speech recognition stopped.",
+        .Engine(_) => "Speech recognition failed.",
+    }
+}
+
+priv fn recognition_step(error: moustache.SpeechError) -> moustache.NextStep {
+    match error {
+        .ModelMissing => .OpenSettings,
+        .AudioTooLong(_) | .Cancelled | .Engine(_) => .Retry,
+    }
+}

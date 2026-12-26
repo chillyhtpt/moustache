@@ -1,0 +1,44 @@
+/// The events of the dictation key, and the small rules around the keyboard hook.
+namespace moustache.platform
+
+@derive(Copy, Eq, Show)
+pub enum KeySignal {
+    Down
+    Up
+    Escape
+    /// The computer left lock or sleep. A key release can be lost there.
+    Resumed
+    /// Windows did not give the keyboard back after lock or sleep. Start the service again.
+    Lost
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyEvent { pub signal: KeySignal, pub at: std.time.Instant }
+
+/// The dictation key, in all programs.
+pub shareable service Keyboard {
+    /// Starts to listen, or uses new options when it already listens. Turns Caps Lock off when that is the key.
+    fn start(options: KeyOptions) fails { SystemError }
+    /// The next event. `None` when nothing happened in this time.
+    fn next(wait: std.time.Duration) -> Option<KeyEvent>
+    /// Presses Caps Lock for the user.
+    fn tap_caps_lock() fails { SystemError }
+    fn stop()
+}
+
+/// The time of an event, from the 32-bit millisecond counter of Windows. That counter starts again at 0 after 49 days.
+pub fn event_time(now: std.time.Instant, now_ticks: u32, event_ticks: u32) -> std.time.Instant {
+    let age_ms = (now_ticks.to_u64() + 4_294_967_296 - event_ticks.to_u64()) % 4_294_967_296
+    // An event from the future is a small difference between two counters.
+    if age_ms > 2_147_483_648 { return now }
+    let age = age_ms * 1_000_000
+    std.time.Instant { ns: if age > now.ns { 0 } else { now.ns - age } }
+}
+
+priv const SESSION_CHANGE: u32 = 0x2B1
+priv const POWER_CHANGE: u32 = 0x218
+
+/// Whether a window message says that the keyboard hook can be gone: unlock, a new connection, or the end of sleep.
+pub fn hook_can_be_gone(message: u32, word: u64) -> bool {
+    (message == SESSION_CHANGE && (word == 0x8 || word == 0x1 || word == 0x3)) || (message == POWER_CHANGE && (word == 0x7 || word == 0x12))
+}

@@ -1,0 +1,89 @@
+# Publishes Moustache for Windows. Start it by hand after a change of pkg/core/version.blood.
+#
+# People download the installer one time. After that Moustache reads moustache.txt from the newest release, and gets
+# only the files that changed (pkg/app/updates.blood).
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test
+    uses: ./.github/workflows/windows.yml
+
+  publish:
+    name: Sign and publish
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: moustache-setup
+          path: setup
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: moustache-program
+          path: program
+
+      - name: Pack and sign the files of the update
+        env:
+          MOUSTACHE_UPDATE_KEY: ${{ secrets.MOUSTACHE_UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MOUSTACHE_UPDATE_KEY" || { echo "::error::Set the secret MOUSTACHE_UPDATE_KEY."; exit 1; }
+          version=$(sed -n 's/^pub const VERSION: str = "\([0-9.]*\)"$/\1/p' pkg/core/version.blood)
+          name="Moustache_${version}_x64-setup.exe"
+          test -f "setup/$name"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          umask 077
+          printf '%s\n' "$MOUSTACHE_UPDATE_KEY" > "$RUNNER_TEMP/key.pem"
+          public=$(openssl ec -in "$RUNNER_TEMP/key.pem" -pubout -outform DER 2>/dev/null | tail -c 64 | xxd -p -c 64)
+          grep -q "UPDATE_KEY: str = \"$public\"" pkg/platform/updates.blood || { echo "::error::The program has another public key."; exit 1; }
+          python3 .github/scripts/sign_release.py "$RUNNER_TEMP/key.pem" "$version" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version" program setup
+          rm "$RUNNER_TEMP/key.pem"
+          (cd setup && sha256sum "$name" > SHA256SUMS.txt)
+          tail -n +2 setup/moustache.txt
+          ls -l setup
+
+      - name: Attest where the installer comes from
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: setup/*.exe
+
+      # GitHub shows the release only when all its files are there.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          ![Moustache](https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/docs/assets/banner.svg)
+
+          Download **Moustache_${VERSION}_x64-setup.exe** and run it. Moustache opens by itself. You do not need administrator rights.
+
+          The installer has no publisher certificate, so Windows SmartScreen can show a warning.
+          Moustache downloads its models (about 3 GB) at the first start. The other files of this release are for the updates.
+
+          $(cat docs/CHANGES.md)
+          EOF
+          gh release create "v$VERSION" setup/* --target "$GITHUB_SHA" --latest --title "Moustache $VERSION" --notes-file notes.md

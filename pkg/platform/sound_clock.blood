@@ -1,0 +1,157 @@
+/// Keeps sound streams at the time of the clock. Windows can stop a stream while nothing plays, or when a
+/// device goes away, but the transcript needs correct times.
+namespace moustache.platform
+
+/// A stream may be this late before silence fills the gap.
+pub const STREAM_SLACK: std.time.Duration = std.time.millis(60)
+
+/// Counts the frames of one stream.
+@derive(Copy, Eq)
+pub struct SilenceClock {
+    pub rate: u64
+    pub slack: std.time.Duration = STREAM_SLACK
+    priv delivered: u64 = 0
+}
+
+pub fn SilenceClock.new(rate: u64) -> SilenceClock { SilenceClock { rate } }
+
+pub fn SilenceClock.record(mut c: SilenceClock, frames: u64) { c.delivered += frames }
+
+/// The silent frames that the stream needs now, `elapsed` after its start. They count as delivered.
+pub fn SilenceClock.take_missing(mut c: SilenceClock, elapsed: std.time.Duration) -> u64 {
+    if elapsed.ns <= c.slack.ns { return 0 }
+    let micros = ((elapsed.ns - c.slack.ns) / 1_000).to_u64()
+    let expected = micros * c.rate / 1_000_000
+    if expected <= c.delivered { return 0 }
+    let missing = expected - c.delivered
+    c.delivered = expected
+    missing
+}
+
+/// What a line does while its device gives nothing.
+@derive(Copy, Eq, Show)
+pub enum Gaps {
+    /// Two streams of one meeting must stay together, so silence takes the place of the sound.
+    BecomeSilence
+    /// Nobody may think that a microphone works when it gives no sound.
+    StayEmpty
+}
+
+/// Counts `frames` from the device, and answers how many silent frames the stream needs now.
+pub fn SilenceClock.fill(mut c: SilenceClock, gaps: Gaps, frames: u64, elapsed: std.time.Duration) -> u64 {
+    c.record(frames)
+    // A working stream has its own clock. Silence comes only when it gives nothing.
+    if frames > 0 { return 0 }
+    match gaps { .BecomeSilence => c.take_missing(elapsed), .StayEmpty => 0 }
+}
+
+/// Windows gives packets of an open microphone many times per second, also in a quiet room. This is longer than the
+/// time that a dictation waits for its first sound, which has its own message.
+pub const STALL_LIMIT: std.time.Duration = std.time.seconds(5)
+
+@derive(Copy, Eq, Show)
+pub enum StreamHealth { Works, Stalled }
+
+/// `quiet_for` is the time since the last packet.
+pub fn stream_health(quiet_for: std.time.Duration) -> StreamHealth { if quiet_for.ns >= STALL_LIMIT.ns { .Stalled } else { .Works } }
+
+/// 100 ms at 16 kHz.
+priv const WATCH_BLOCK: u64 = 1_600
+/// 10 seconds.
+priv const WATCH_BLOCKS: u64 = 100
+/// Less than one second of sound in the window is a chime, not a conversation.
+priv const LEAST_ACTIVE_BLOCKS: u64 = 10
+/// -65 dBFS and -55 dBFS.
+priv const QUIET_RMS: f32 = 0.000_562_34
+priv const QUIET_PEAK: f32 = 0.001_778_28
+
+@derive(Copy, Eq, Show)
+pub enum StreamVerdict { Undecided, HasSound, Silent }
+
+/// Finds a speaker stream that carries no conversation, for example because the call plays on another device.
+@derive(Copy, Eq)
+pub struct SilenceWatch {
+    priv blocks: u64 = 0
+    priv active: u64 = 0
+    priv samples: u64 = 0
+    priv sum: f64 = 0.0
+    priv peak: f32 = 0.0
+}
+
+/// Adds 16 kHz sound. A verdict other than `Undecided` comes one time in each 10 seconds.
+pub fn SilenceWatch.add(mut w: SilenceWatch, sound: [f32]) -> StreamVerdict {
+    let verdict: StreamVerdict = .Undecided
+    for s in sound {
+        w.sum += s.to_f64() * s.to_f64()
+        w.peak = w.peak.max(s.abs())
+        w.samples += 1
+        if w.samples < WATCH_BLOCK { continue }
+        let answer = w.end_block()
+        if !(answer is .Undecided) { verdict = answer }
+    }
+    verdict
+}
+
+priv fn SilenceWatch.end_block(mut w: SilenceWatch) -> StreamVerdict {
+    let level = (w.sum / WATCH_BLOCK.to_f64()).sqrt().to_f32()
+    let active = if level >= QUIET_RMS && w.peak >= QUIET_PEAK { w.active + 1 } else { w.active }
+    let blocks = w.blocks + 1
+    if blocks < WATCH_BLOCKS {
+        w = SilenceWatch { blocks, active }
+        return .Undecided
+    }
+    w = SilenceWatch {}
+    if active < LEAST_ACTIVE_BLOCKS { .Silent } else { .HasSound }
+}
+
+/// Samples in 10 ms at 16 kHz.
+pub const PAIR: u64 = 160
+
+/// The limits of `StreamPairs`, in samples at 16 kHz.
+@derive(Copy, Eq)
+pub struct PairLimits {
+    /// The microphone waits this long for the speakers: 200 ms.
+    pub wait: u64 = 3_200
+    /// The speakers may be this far ahead: 2 s.
+    pub lead: u64 = 32_000
+    /// The most that one queue holds: 4 s.
+    pub queue: u64 = 64_000
+}
+
+/// Puts the microphone and the speakers next to each other. The microphone gives the time.
+@derive(Eq)
+pub struct StreamPairs {
+    pub limits: PairLimits = PairLimits {}
+    priv microphone: Vec<f32> = []
+    priv speakers: Vec<f32> = []
+}
+
+/// Drops the oldest samples when the queue is full.
+pub fn StreamPairs.add_microphone(mut p: StreamPairs, samples: [f32]) {
+    append(mut p.microphone, samples)
+    keep_last(mut p.microphone, p.limits.queue)
+}
+
+/// Drops the oldest samples when the speakers are too far ahead.
+pub fn StreamPairs.add_speakers(mut p: StreamPairs, samples: [f32]) {
+    append(mut p.speakers, samples)
+    keep_last(mut p.speakers, std.num.min(p.microphone.len() + p.limits.lead, p.limits.queue))
+}
+
+priv fn append(mut out: Vec<f32>, samples: [f32]) { for s in samples { out.push(s) } }
+
+priv fn keep_last(mut samples: Vec<f32>, most: u64) { if samples.len() > most { samples.drop_front(samples.len() - most) } }
+
+/// Moves all complete pairs of 10 ms to the two lists, which get the same number of samples. Speakers that are
+/// too late become silence.
+pub fn StreamPairs.take(mut p: StreamPairs, mut microphone: Vec<f32>, mut speakers: Vec<f32>) {
+    while p.microphone.len() >= PAIR {
+        if p.speakers.len() < PAIR && p.microphone.len() < PAIR + p.limits.wait { return }
+        append(mut microphone, p.microphone[0..PAIR])
+        p.microphone.drop_front(PAIR)
+        let there = std.num.min(p.speakers.len(), PAIR)
+        append(mut speakers, p.speakers[0..there])
+        p.speakers.drop_front(there)
+        for _ in there..PAIR { speakers.push(0.0) }
+    }
+}

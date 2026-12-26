@@ -1,0 +1,71 @@
+namespace moustache.text
+
+priv fn edited(before: str, after: str) -> str {
+    std.text.join([ "${r.heard}>${r.written}" for r in respellings(before, after)], "|")
+}
+
+priv fn learns(heard: str, written: str) -> bool {
+    is_learnable(Respelling { heard: heard.clone(), written: written.clone() })
+}
+
+test "two words that become one are one respelling" {
+    assert edited("Deploy on super base today.", "Deploy on Supabase today.") == "super base>Supabase"
+}
+
+test "a change inside a word gives the whole word" {
+    assert edited("I met Jon.", "I met John.") == "Jon>John"
+    assert edited("Bel Danielle even", "Bel Daniëlle even") == "Danielle>Daniëlle"
+    assert edited("cliënten", "Cliënten") == "cliënten>Cliënten"
+}
+
+test "an equal number of words is compared word by word" {
+    assert edited("bel jan snyders nu", "bel Jan Snijders nu") == "jan>Jan|snyders>Snijders"
+}
+
+test "added, removed and equal text teach nothing" {
+    assert edited("bel Jan", "bel Jan morgen") == ""
+    assert edited("bel Jan morgen", "bel Jan") == ""
+    assert edited("bel Jan", "bel Jan") == ""
+    assert edited("", "Jan") == ""
+}
+
+test "a long rewrite teaches nothing" {
+    assert edited("a1 b1 c1 d1 e1", "a2 b2 c2 d2 e2") == ""
+}
+
+test "code and addresses teach nothing" {
+    assert edited("see foo now", "see https://example.com now") == ""
+    assert !learns("foo", "https://example.com")
+    assert !learns("foo", "foo_bar")
+    assert !learns("deadbeaf", "deadbeef")
+    assert !learns("abc", "abc1")
+}
+
+test "names are learned" {
+    assert learns("super base", "Supabase")
+    assert learns("cooper netties", "Kubernetes")
+    assert learns("snyders", "Snijders")
+    assert learns("reunie", "reünie")
+    assert learns("splunk", "Splunk")
+}
+
+test "common words are not learned and not replaced" {
+    assert !learns("cat", "the")
+    assert !learns("side", "Snijders")
+    assert !learns("lijn", "Lane")
+    assert !learns("will", "Will")
+}
+
+test "a change of mind is not a spelling" {
+    assert !learns("Rotterdam", "Schiphol")
+    assert !learns("monday", "tuesday")
+}
+
+test "a lower-case form of the same word is not learned" {
+    assert !learns("Splunk", "splunk")
+}
+
+test "an edit teaches only what the dictionary can use" {
+    assert learned("bel jan snyders nu", "bel Jan Snijders nu").len() == 2
+    assert learned("the side door", "the back door").is_empty()
+}

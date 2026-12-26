@@ -1,0 +1,45 @@
+/// The parts of the main window for the mouse. The window has no title bar of Windows.
+namespace moustache.platform
+
+/// The height of the part that moves the window, in points.
+pub const GRIP_HEIGHT: i32 = 34
+/// The three buttons at the right of that part, in points.
+pub const GRIP_BUTTONS: i32 = 138
+
+@derive(Copy, Eq, Show)
+pub enum FrameAction {
+    Minimize
+    /// Fills the screen, or goes back to the earlier size.
+    Maximize
+}
+
+/// `RECT`
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct ScreenArea { pub left: i32 = 0, pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum WindowPart { Inside, Grip, Top, TopLeft, TopRight }
+
+/// The number of Windows: `HTCLIENT`, `HTCAPTION`, `HTTOP`, `HTTOPLEFT` and `HTTOPRIGHT`.
+pub fn WindowPart.code(p: WindowPart) -> i64 { match p { .Inside => 1, .Grip => 2, .Top => 12, .TopLeft => 13, .TopRight => 14 } }
+
+/// The part below the mouse. `edge` is 0 when the window fills the screen. Windows itself knows the other three edges.
+pub fn window_part(window: ScreenArea, at: ScreenPoint, edge: i32, dpi: u32) -> WindowPart {
+    let from_top = at.y - window.top
+    if from_top < edge {
+        if at.x < window.left + 2 * edge { return .TopLeft }
+        if at.x >= window.right - 2 * edge { return .TopRight }
+        return .Top
+    }
+    if from_top < std.num.max(scaled(GRIP_HEIGHT, dpi), edge) && at.x < window.right - scaled(GRIP_BUTTONS, dpi) - edge { .Grip } else { .Inside }
+}
+
+priv fn scaled(points: i32, dpi: u32) -> i32 { points * dpi.to_i32() / 96 }
+
+priv fn signed_half(half: i64) -> i32 { (if half >= 0x8000 { half - 0x1_0000 } else { half }).to_i32() }
+
+/// The place of the mouse in a message of Windows: x in the low half and y in the high half. Both can be below zero.
+priv fn point_of(long: i64) -> ScreenPoint {
+    ScreenPoint { x: signed_half(long & 0xFFFF), y: signed_half((long >> 16) & 0xFFFF) }
+}

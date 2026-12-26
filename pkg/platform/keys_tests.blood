@@ -1,0 +1,93 @@
+namespace moustache.platform
+
+priv fn event(key: u32, motion: KeyMotion) -> RawKey { RawKey { key, scan: 0x3A, flags: 0, tag: 0, motion } }
+priv fn filter() -> KeyFilter { KeyFilter.new(KeyOptions {}, Modifiers {}) }
+priv fn caps(mut f: KeyFilter, motion: KeyMotion) -> KeyDecision { f.handle(event(VK_CAPITAL, motion)) { false } }
+
+priv const DOWN: KeyDecision = KeyDecision { path: .Swallow, report: .Some(.Down(.NotNeeded)) }
+priv const UP: KeyDecision = KeyDecision { path: .Swallow, report: .Some(.Up) }
+
+test "Caps Lock down, repeat and up do not reach Windows" {
+    let f = filter()
+    assert caps(mut f, .Down) == DOWN
+    assert caps(mut f, .Down) == SWALLOW
+    assert caps(mut f, .Up) == UP
+}
+
+test "a flood of repeats gives one down and one up" {
+    let f = filter()
+    let first = caps(mut f, .Down)
+    let repeats: u64 = 0
+    for _ in 0..30 { if caps(mut f, .Down) == SWALLOW { repeats += 1 } }
+    assert first == DOWN
+    assert repeats == 30
+    assert caps(mut f, .Up) == UP
+}
+
+test "a Caps Lock release without a press does not reach Windows" {
+    let f = filter()
+    assert caps(mut f, .Up) == SWALLOW
+}
+
+test "a release without a press of another dictation key goes to Windows" {
+    let f = KeyFilter.new(KeyOptions { key: .RightCtrl }, Modifiers {})
+    assert f.handle(event(VK_RCONTROL, .Up)) { false } == PASS
+}
+
+test "keys from other programs pass, so a sent Caps Lock works" {
+    let f = filter()
+    let injected = RawKey { flags: KEY_INJECTED, ..event(VK_CAPITAL, .Down) }
+    assert f.handle(injected) { false } == PASS
+}
+
+test "keys from Moustache itself pass" {
+    let f = filter()
+    let own = RawKey { tag: OWN_KEY_TAG, ..event(VK_CAPITAL, .Up) }
+    assert f.handle(own) { false } == PASS
+}
+
+test "the invented Ctrl of AltGr is not the dictation key" {
+    let f = KeyFilter.new(KeyOptions { key: .RightCtrl }, Modifiers {})
+    let phantom = RawKey { scan: ALTGR_PHANTOM_SCAN, ..event(VK_LCONTROL, .Down) }
+    assert f.handle(phantom) { false } == PASS
+}
+
+test "Shift with Caps Lock goes to Windows, also when Shift is released first" {
+    let f = filter()
+    assert f.handle(event(VK_LSHIFT, .Down)) { true } == PASS
+    assert f.handle(event(VK_CAPITAL, .Down)) { true } == PASS
+    assert f.handle(event(VK_LSHIFT, .Up)) { false } == PASS
+    assert caps(mut f, .Up) == PASS
+    assert caps(mut f, .Down) == DOWN
+}
+
+test "Shift with Caps Lock can start dictation" {
+    let f = KeyFilter.new(KeyOptions { shift_caps_lock: .Dictate }, Modifiers { left_shift: .Down })
+    assert f.handle(event(VK_CAPITAL, .Down)) { true } == DOWN
+}
+
+test "a Shift release that the hook missed does not block dictation" {
+    let f = filter()
+    let _ = f.handle(event(VK_LSHIFT, .Down)) { false }
+    assert caps(mut f, .Down) == DOWN
+}
+
+test "Alt with the dictation key asks one time for a masking key" {
+    let f = filter()
+    let _ = f.handle(event(VK_LMENU, .Down)) { false }
+    assert caps(mut f, .Down) == KeyDecision { path: .Swallow, report: .Some(.Down(.Needed)) }
+    let _ = caps(mut f, .Up)
+    assert caps(mut f, .Down) == DOWN
+}
+
+test "Escape is reported and reaches Windows" {
+    let f = filter()
+    assert f.handle(event(VK_ESCAPE, .Down)) { false } == KeyDecision { path: .Pass, report: .Some(.Escape) }
+}
+
+test "a new dictation key works immediately" {
+    let f = filter()
+    f.configure(KeyOptions { key: .Insert })
+    assert caps(mut f, .Down) == PASS
+    assert f.handle(event(VK_INSERT, .Down)) { false } == DOWN
+}

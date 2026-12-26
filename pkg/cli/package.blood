@@ -1,0 +1,26 @@
+/// `moustache.cli`: the command line of Moustache and its server for coding agents (Model Context Protocol).
+/// No C files. `main` only connects the C interfaces of `moustache.speech` and `moustache.platform`, and Blood asks for
+/// an `ffi` part in a package that does that.
+Package {
+    name: "moustache.cli"
+    version: "3.0.0"
+    entry: "moustache.cli.main"
+    caps: [.Fs, .Clock, .Stdio, .Env, .Process]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "moustache" }
+        Dep { name: "moustache.text" }
+        Dep { name: "moustache.flow" }
+        Dep { name: "moustache.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "moustache.speech", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "moustache.platform", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        Dep { name: "flac", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["memcpy"] }
+    batches: [
+        Batch { name: "cli", include: ["pkg/cli/*.blood"], exclude: ["pkg/cli/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/cli/*_tests.blood"] }
+    ]
+}

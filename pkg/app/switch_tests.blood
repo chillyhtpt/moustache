@@ -1,0 +1,41 @@
+namespace moustache.app
+
+test "a stop covers the earlier work of one dictation and nothing else" {
+    provide { Switch.Live } {
+        Switch.stop(Ticket { dictation: 1, number: 4 })
+        assert Switch.is_stopped(.Some(Ticket { dictation: 1, number: 3 }))
+        assert Switch.is_stopped(.Some(Ticket { dictation: 1, number: 4 }))
+        assert !Switch.is_stopped(.Some(Ticket { dictation: 1, number: 5 }))
+        assert !Switch.is_stopped(.Some(Ticket { dictation: 2, number: 4 }))
+    }
+}
+
+/// Waits as an engine does: it asks whether its scope is cancelled.
+fn work_until_stopped(started: std.sync.Channel<u64>) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let _ = started.try_send(1)
+    for _ in 0..500 {
+        if std.tasks.scope_cancelled() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+fn run_ticket(ticket: Ticket, started: std.sync.Channel<u64>) -> bool needs { Switch, std.tasks.Tasks, std.sys.Clock } {
+    let was_stopped = false
+    stoppable(.Some(ticket)) { was_stopped = work_until_stopped(started) }
+    was_stopped
+}
+
+test "a stop reaches work that runs on another task" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, Switch.Live } {
+        let started = std.sync.Channel.unbounded<u64>()
+        defer std.sync.Channel.release(move started)
+        let was_stopped = scope {
+            let work = fork { run_ticket(Ticket { dictation: 1, number: 4 }, started) }
+            let _ = started.recv_timeout(5_000_000_000)
+            Switch.stop(Ticket { dictation: 1, number: 4 })
+            std.tasks.Task.join_ok(move work)
+        }
+        assert was_stopped
+    }
+}

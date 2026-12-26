@@ -1,0 +1,7 @@
+/// `moustache`: the domain types and the services every other package meets at.
+/// Pure: no host capabilities and no C.
+Package {
+    name: "moustache"
+    version: "3.0.0"
+    caps: []
+}

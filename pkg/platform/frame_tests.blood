@@ -1,0 +1,33 @@
+namespace moustache.platform
+
+const WINDOW: ScreenArea = ScreenArea { left: 100, top: 50, right: 1_100, bottom: 850 }
+
+fn part_at(x: i32, y: i32) -> WindowPart { window_part(WINDOW, ScreenPoint { x, y }, 8, 96) }
+
+test "the upper edge changes the size, and the part below it moves the window" {
+    assert part_at(600, 52) is .Top
+    assert part_at(105, 52) is .TopLeft
+    assert part_at(1_095, 52) is .TopRight
+    assert part_at(600, 70) is .Grip
+    assert part_at(600, 90) is .Inside
+}
+
+test "the buttons of the window get the mouse" {
+    for x in [960i32, 1_010, 1_090] { assert part_at(x, 70) is .Inside }
+    assert part_at(940, 70) is .Grip
+}
+
+test "a large scale makes the parts larger" {
+    assert window_part(WINDOW, ScreenPoint { x: 600, y: 110 }, 8, 192) is .Grip
+    assert window_part(WINDOW, ScreenPoint { x: 830, y: 110 }, 8, 192) is .Inside
+}
+
+test "a window over the complete screen moves from its first line" {
+    assert window_part(WINDOW, ScreenPoint { x: 600, y: 50 }, 0, 96) is .Grip
+    assert window_part(WINDOW, ScreenPoint { x: 1_099, y: 50 }, 0, 96) is .Inside
+}
+
+test "a second screen at the left or above has places below zero" {
+    assert point_of(0xFFF6_FF38) == ScreenPoint { x: -200, y: -10 }
+    assert point_of(0x0014_000A) == ScreenPoint { x: 10, y: 20 }
+}

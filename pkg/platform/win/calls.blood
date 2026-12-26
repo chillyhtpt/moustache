@@ -1,0 +1,104 @@
+/// The sound sessions, processes and windows behind `CallProbe`.
+namespace moustache.platform
+
+/// `TH32CS_SNAPPROCESS`
+priv const ALL_PROCESSES: u32 = 2
+priv const NO_SNAPSHOT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Windows can change the order while we read the list. Then this limit ends the loop.
+priv const MOST_WINDOWS: u64 = 4_096
+
+priv fn process_table() -> Vec<ProcessRow> needs { Kernel32 } {
+    if !(std.os.target() is .Windows) { return [] }
+    let rows: Vec<ProcessRow> = []
+    let snapshot = Kernel32.snapshot(ALL_PROCESSES, 0)
+    if snapshot == NO_SNAPSHOT { return rows }
+    defer { let _ = Kernel32.close_handle(snapshot) }
+    let record = ProcessRecord {}
+    let more = Kernel32.first_process(snapshot, mut record)
+    while more != 0 {
+        rows.push(ProcessRow { process: record.process, parent: record.parent, executable: text_of(record.executable) })
+        more = Kernel32.next_process(snapshot, mut record)
+    }
+    rows
+}
+
+@derive(Eq)
+priv struct OpenWindow { executable: str, title: str }
+
+/// The visible windows with a title. The names of the programs are in small letters.
+priv fn open_windows(table: [ProcessRow]) -> Vec<OpenWindow> needs { User32 } {
+    if !(std.os.target() is .Windows) { return [] }
+    let out: Vec<OpenWindow> = []
+    let window: u64 = 0
+    for _ in 0..MOST_WINDOWS {
+        window = User32.next_window(0, window, 0, 0)
+        if window == 0 { break }
+        if User32.is_visible(window) == 0 { continue }
+        let title = window_title(window)
+        if title.is_empty() { continue }
+        let executable = name_in(table, window_process(window))
+        out.push(OpenWindow { executable, title })
+    }
+    out
+}
+
+priv fn name_in(table: [ProcessRow], process: u32) -> str {
+    for row in table { if row.process == process { return std.text.ascii_lower_str(row.executable) } }
+    ""
+}
+
+priv fn recording_processes() -> Vec<u32> needs { SoundNative } fails { SystemError } { processes_on(.Microphone)? }
+
+/// The processes with sound on any device of this kind. A device that goes away in this moment is skipped.
+priv fn processes_on(source: SoundSource) -> Vec<u32> needs { SoundNative } fails { SystemError } {
+    let out: Vec<u32> = []
+    for device in active_devices(source)? {
+        let found: Vec<u32> = match move (try active_processes(device)) { .Ok(list) => list, .Err(_) => [] }
+        release(device)
+        for process in found { if !out.contains(process) { out.push(process) } }
+    }
+    out
+}
+
+/// The programs on the microphone, with their windows.
+priv fn microphone_users() -> Vec<MicrophoneUser> needs { Native } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let processes = recording_processes()?
+    if processes.is_empty() { return [] }
+    let table = process_table()
+    let windows = open_windows(table)
+    let front = User32.foreground()
+    let front_name = name_in(table, window_process(front))
+    let out: Vec<MicrophoneUser> = []
+    for process in processes {
+        let chain = process_chain(table, process)
+        let executable = call_app_of(chain) ?? name_in(table, process)
+        let titles = [w.title.clone() for w in windows if w.executable == executable]
+        let domain: Option<str> = if front_name == executable { browser_domain(executable, window_title(front)) } else { .None }
+        out.push(MicrophoneUser { process, executable, titles, domain })
+    }
+    out
+}
+
+priv fn sound_sessions(table: [ProcessRow]) -> Vec<SoundSession> needs { SoundNative } fails { SystemError } {
+    let out: Vec<SoundSession> = []
+    for process in processes_on(.Microphone)? { out.push(SoundSession { call_app: call_app_of(process_chain(table, process)), direction: .Records }) }
+    for process in processes_on(.Speakers)? { out.push(SoundSession { call_app: call_app_of(process_chain(table, process)), direction: .Plays }) }
+    out
+}
+
+pub layer CallProbe.Live(): CallProbe needs { Native } {
+    fn active_call() -> Option<str> fails { SystemError } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        let com = start_com()?
+        defer stop_com(com)
+        active_call(microphone_users()?, Kernel32.current_process())
+    }
+    fn signs(app: str) -> CallSigns fails { SystemError } {
+        let com = start_com()?
+        defer stop_com(com)
+        let table = process_table()
+        let titles = [w.title.clone() for w in open_windows(table) if is_browser(w.executable) || belongs_to(w.executable, app)]
+        call_signs(app, sound_sessions(table)?, titles)
+    }
+}

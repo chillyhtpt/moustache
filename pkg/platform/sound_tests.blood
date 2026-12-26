@@ -1,0 +1,23 @@
+namespace moustache.platform
+
+test "a line without a device opens one" { assert line_step(.None, "a") == .OpenAgain }
+
+test "a line follows the choice of the user in Windows" {
+    assert line_step(.Some("a"), "b") == .OpenAgain
+    assert line_step(.Some("a"), "a") == .Continue
+}
+
+test "a line keeps its device when Windows names no other" { assert line_step(.Some("a"), "") == .Continue }
+
+test "silent speakers change to the ones that play the call" {
+    assert must_change_speakers(.Silent, "a", "b", .Active)
+}
+
+test "speakers do not change without a reason" {
+    assert !must_change_speakers(.HasSound, "a", "b", .Active)
+    assert !must_change_speakers(.Silent, "a", "a", .Active)
+    assert !must_change_speakers(.Silent, "a", "b", .Inactive)
+    assert !must_change_speakers(.Silent, "a", "", .Active)
+}
+
+test "calls use the communication role of Windows" { assert role_code(.Calls) == 2 }

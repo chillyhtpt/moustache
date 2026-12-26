@@ -1,0 +1,141 @@
+/// What the dictations tell about the user: when, how fast, where and which words.
+namespace moustache.store
+
+/// The page shows the words of this many days, the last one is today.
+pub const INSIGHT_DAYS: u64 = 84
+/// The most-said words come from this many of the newest dictations, so that the page opens at once.
+priv const TEXTS: u64 = 3_000
+priv const TOP: u64 = 5
+priv const TOP_WORDS: u64 = 12
+priv const DAY_MS: i64 = 24 * 60 * 60 * 1_000
+
+/// A name with its number, such as an application with its words.
+@derive(Eq)
+pub struct Tally { pub name: str, pub n: u64 }
+
+@derive(Eq)
+pub struct Insights {
+    /// The words of each day, the oldest day first. It has `INSIGHT_DAYS` numbers.
+    pub days: Vec<u64> = []
+    /// The days in a row with a dictation. Today does not break the row before the day ends.
+    pub streak: u64 = 0
+    pub longest_streak: u64 = 0
+    /// Zero without a recording.
+    pub words_per_minute: u64 = 0
+    pub seconds_saved: u64 = 0
+    pub words_total: u64 = 0
+    pub fillers_removed: u64 = 0
+    /// The names of the programs, with the most words first.
+    pub apps: Vec<Tally> = []
+    /// The codes of the languages, with the most words first.
+    pub languages: Vec<Tally> = []
+    pub said: Vec<Tally> = []
+}
+
+/// The dictations outside the trash. `day_start` is midnight of today at the place of the user.
+priv fn load_insights(mut c: Connection, day_start: std.time.Timestamp) -> Insights needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut c, """
+        SELECT t.at_ms, d.words, d.audio_ms, d.app, d.language
+        FROM dictations d JOIN timeline t ON t.id = d.id WHERE t.trashed_ms IS NULL ORDER BY t.at_ms DESC
+        """, [])?
+    let out = Insights { days: [0u64 for _ in 0..INSIGHT_DAYS] }
+    let apps: Map<str, u64> = Map.new()
+    let languages: Map<str, u64> = Map.new()
+    // The numbers of the days with a dictation, the newest first. Today is 0 and yesterday is 1.
+    let active: Vec<i64> = []
+    let timed_words = 0u64
+    let timed_ms = 0u64
+    for row in rows {
+        let cells = cells_of(row)
+        let at = cells.int()?
+        let words = cells.count()?
+        let audio_ms = cells.count()?
+        let app = cells.text()?
+        let language = cells.maybe_text()?
+        let ago = days_before(to_ms(day_start), at)
+        if ago >= 0 && ago.to_u64() < INSIGHT_DAYS { out.days[INSIGHT_DAYS - 1 - ago.to_u64()] += words }
+        if active.is_empty() || active[active.len() - 1] != ago { active.push(ago) }
+        out.words_total += words
+        if audio_ms > 0 { timed_words += words; timed_ms += audio_ms }
+        if !app.is_empty() { add(mut apps, app, words) }
+        if language is .Some(code) && !code.is_empty() { add(mut languages, code, words) }
+    }
+    out.streak = streak_from(active)
+    out.longest_streak = longest_streak(active)
+    out.words_per_minute = if timed_ms > 0 { (timed_words * 60_000 + timed_ms / 2) / timed_ms } else { 0 }
+    out.seconds_saved = load_stats(mut c, day_start)?.seconds_saved
+    out.apps = most(apps, TOP)
+    out.languages = most(languages, TOP)
+    count_texts(mut c, mut out)?
+    out
+}
+
+priv fn count_texts(mut c: Connection, mut out: Insights) needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut c, """
+        SELECT d.heard, d.written FROM dictations d JOIN timeline t ON t.id = d.id
+        WHERE t.trashed_ms IS NULL ORDER BY t.at_ms DESC LIMIT ?
+        """, [count(TEXTS)])?
+    // The user sees a word as they wrote it last, and "Planning" is the same word as "planning".
+    let shown: Map<str, str> = Map.new()
+    let said: Map<str, u64> = Map.new()
+    for row in rows {
+        let cells = cells_of(row)
+        let heard = cells.text()?
+        let written = cells.text()?
+        let before = moustache.text.count_fillers(heard)
+        let after = moustache.text.count_fillers(written)
+        if before > after { out.fillers_removed += before - after }
+        for word in moustache.text.telling_words(written) {
+            let key = word.lower()
+            if !shown.contains(key) { shown.insert(key.clone(), word.clone()) }
+            add(mut said, key, 1)
+        }
+    }
+    out.said = most(said, TOP_WORDS)
+    // A word that the user said once tells nothing.
+    out.said.retain { t => t.n > 1 }
+    for i in 0..out.said.len() {
+        if shown.lookup(out.said[i].name) is .Some(word) { out.said[i].name = word }
+    }
+}
+
+priv fn add(mut into: Map<str, u64>, name: str, n: u64) {
+    let before = into.lookup(name) ?? 0
+    into.insert(name.clone(), before + n)
+}
+
+/// The largest numbers first. Equal numbers have the order of the alphabet.
+priv fn most(from: Map<str, u64>, limit: u64) -> Vec<Tally> {
+    let out: Vec<Tally> = []
+    from.for_each { name, n => if n > 0 { out.push(Tally { name: name.clone(), n }) } }
+    out.sort_by { a, b => match b.n.cmp(a.n) { .Equal => a.name.cmp(b.name), order => order } }
+    out.truncate(std.num.min(limit, out.len()))
+    out
+}
+
+/// 0 for a time after `day_start`, 1 for the day before it.
+priv fn days_before(day_start_ms: i64, at_ms: i64) -> i64 {
+    if at_ms >= day_start_ms { return 0 }
+    (day_start_ms - at_ms + DAY_MS - 1) / DAY_MS
+}
+
+priv fn streak_from(active: [i64]) -> u64 {
+    if active.is_empty() || active[0] > 1 { return 0 }
+    let n = 1u64
+    for i in 1..active.len() {
+        if active[i] != active[i - 1] + 1 { break }
+        n += 1
+    }
+    n
+}
+
+priv fn longest_streak(active: [i64]) -> u64 {
+    if active.is_empty() { return 0 }
+    let best = 1u64
+    let n = 1u64
+    for i in 1..active.len() {
+        n = if active[i] == active[i - 1] + 1 { n + 1 } else { 1 }
+        best = std.num.max(best, n)
+    }
+    best
+}

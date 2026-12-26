@@ -1,0 +1,182 @@
+namespace moustache.store
+
+test "a meeting keeps its speakers, segments and notes" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("Weekly sync", .OnlineCall, .Some("Teams"), at(100))?
+        let other = Store.add_speaker(id, NewSpeaker { label: "Speaker 1", certainty: .Low })?
+        let me = Store.add_speaker(id, NewSpeaker { label: "You", person: .Me })?
+        let _ = Store.add_segment(id, said(other, 2_100, 5_200, "The sorter is ready."))?
+        let _ = Store.add_segment(id, NewSegment {
+            speaker: .Some(me), channel: .Some(.Microphone), start_ms: 0, end_ms: 2_000, text: "Hello."
+            words: [moustache.Word { text: "Hello.", start_ms: 100, end_ms: 600 }]
+        })?
+        Store.set_user_notes(id, "ask about sorter")?
+        let m = Store.meeting(id)?
+        assert m.at == at(100)
+        assert m.summary.stage == .Recording
+        assert m.summary.app == .Some("Teams")
+        assert m.user_notes == "ask about sorter"
+        assert [s.label.clone() for s in m.speakers] == ["You", "Speaker 1"]
+        assert m.speakers[0].person == .Me
+        assert m.speakers[1].certainty == .Low
+        assert texts(m) == ["Hello.", "The sorter is ready."]
+        assert m.segments[0].words == [moustache.Word { text: "Hello.", start_ms: 100, end_ms: 600 }]
+        assert m.segments[0].channel == .Some(.Microphone)
+    }
+}
+
+test "the end of the recording sets the duration one time" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("Sync", .OnlineCall, .None, at(100))?
+        assert summary(id)?.duration_ms is .None
+        Store.set_stage(id, .Refining, at(160))?
+        Store.set_stage(id, .Ready, at(500))?
+        let after = summary(id)?
+        assert after.stage == .Ready
+        assert after.ended_at == .Some(at(160))
+        assert after.duration_ms == .Some(60_000)
+    }
+}
+
+test "a meeting that a crash left open is ready at the next start" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("Teams sync", .OnlineCall, .None, at(100))?
+        let me = Store.add_speaker(id, NewSpeaker { label: "You", person: .Me })?
+        let _ = Store.add_segment(id, said(me, 0, 2_000, "Hello everyone, let us begin."))?
+        let _ = Store.add_segment(id, said(me, 2_200, 4_500, "Today we review v2.4.3 stability."))?
+        Store.set_stage(id, .Refining, at(110))?
+        let lost = Store.start_meeting("Lost", .InPerson, .None, at(200))?
+        assert Store.recover_meetings(at(260))? == 2
+        assert Store.recover_meetings(at(300))? == 0
+        assert summary(id)?.duration_ms == .Some(10_000)
+        assert summary(id)?.excerpt == "Hello everyone, let us begin. Today we review v2.4.3 stability."
+        assert summary(lost)?.stage == .Ready
+        assert summary(lost)?.ended_at == .Some(at(260))
+    }
+}
+
+test "a search shows the segment with the word" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("Weekly", .InPerson, .None, at(100))?
+        let _ = Store.add_segment(id, NewSegment { start_ms: 0, end_ms: 900, text: "Good morning." })?
+        let _ = Store.add_segment(id, NewSegment { start_ms: 900, end_ms: 1_900, text: "The sorter at the airport is ready." })?
+        let hits = Store.timeline(find("airp"))?
+        assert hits.len() == 1
+        assert hits[0].content is .Meeting(m) && m.excerpt == "The sorter at the airport is ready."
+    }
+}
+
+test "a long excerpt starts near the word of the search" {
+    let words = ["word$i" for i in 0..60]
+    let long = std.text.join(words, " ")
+    assert excerpt([long.clone()], "").starts_with("word0 word1")
+    assert excerpt([long.clone()], "word50").starts_with("word46 word47")
+    assert char_count(excerpt([long], "word50")) <= EXCERPT_CHARS
+}
+
+test "a title and notes are searchable and can change" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("Untitled", .InPerson, .None, at(100))?
+        Store.rename_meeting(id, " Budget 2027 ")?
+        Store.set_user_notes(id, "Call the supplier")?
+        assert Store.timeline(find("budget"))?.len() == 1
+        assert Store.timeline(find("supplier"))?.len() == 1
+        assert Store.timeline(find("untitled"))?.is_empty()
+        assert (try Store.rename_meeting(id, "  ")) is .Err(.Empty)
+    }
+}
+
+test "the language auto means no choice" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("t", .OnlineCall, .None, at(100))?
+        Store.set_meeting_language(id, .Some("nl"))?
+        assert summary(id)?.language == .Some("nl")
+        Store.set_meeting_language(id, .Some("auto"))?
+        assert summary(id)?.language is .None
+    }
+}
+
+test "an audio file becomes a ready meeting" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.save_recording(ImportedRecording {
+            title: "Design review", file_name: "review.m4a", mode: .InPerson, duration_ms: 125_000
+            speakers: [NewSpeaker { label: "Anna", voiceprint: [1.0, 0.0] }, NewSpeaker { label: "Speaker 2", certainty: .Low }]
+            segments: [
+                RecordedSegment { speaker: .Some(0), segment: NewSegment { start_ms: 0, end_ms: 4_000, text: "The sorter needs a new merge." } }
+                RecordedSegment { speaker: .Some(1), segment: NewSegment { start_ms: 4_000, end_ms: 9_000, text: "Agreed." } }
+            ]
+        }, at(100))?
+        let m = Store.meeting(id)?
+        assert m.summary.origin == .File("review.m4a")
+        assert m.summary.stage == .Ready
+        assert m.summary.duration_ms == .Some(125_000)
+        assert m.segments[1].speaker == .Some(m.speakers[1].id)
+        assert Store.timeline(find("merge"))?.len() == 1
+    }
+}
+
+test "a deleted meeting leaves nothing in the file" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("Weekly", .InPerson, .None, at(100))?
+        let segment = Store.add_segment(id, NewSegment { start_ms: 0, end_ms: 900, text: "The sorter." })?
+        let _ = Store.correct_segment(segment, heard_as("sorter", "Sorter"), .Terms)?
+        Store.replace_ai_notes(id, [AiNote { kind: .Point, text: "Sorter", sources: [segment] }])?
+        Store.move_to_trash(id, at(200))?
+        Store.delete_forever(id)?
+        assert Store.timeline(TimelineQuery { text: "sorter", shelf: .Trash })?.is_empty()
+        assert (try Store.set_correction(CorrectionId { raw: 1 }, .Undone)) is .Err(.NotFound)
+        assert (try Store.hide_segments([segment])) is .Err(.NotFound)
+    }
+}
+
+test "one turn can go to another speaker and no voice changes" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let _ = Store.enroll_voice("Anna", .Other, [1.0, 0.0], 4_000, at(1))?
+        let id = Store.start_meeting("Review", .InPerson, .None, at(100))?
+        let one = Store.add_speaker(id, NewSpeaker { label: "Speaker 1", voiceprint: [0.0, 1.0] })?
+        let two = Store.add_speaker(id, NewSpeaker { label: "Speaker 2", voiceprint: [0.6, 0.8] })?
+        let turn = Store.add_segment(id, said(one, 0, 1_500, "Yeah"))?
+        let before = Store.voiceprints()?
+        assert Store.move_segment(id, turn, .Existing(two))?.id == two
+        assert Store.meeting(id)?.segments[0].speaker == .Some(two)
+        assert Store.voiceprints()? == before
+        assert Store.move_segment(id, turn, .Named("speaker 1"))?.id == one
+        assert Store.move_segment(id, turn, .Named("Bram"))?.label == "Bram"
+        assert Store.meeting(id)?.speakers.len() == 3
+    }
+}
+
+test "a turn cannot go to a speaker of another meeting" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("A", .InPerson, .None, at(100))?
+        let other = Store.start_meeting("B", .InPerson, .None, at(100))?
+        let stranger = Store.add_speaker(other, NewSpeaker { label: "Speaker 1" })?
+        let turn = Store.add_segment(id, NewSegment { start_ms: 0, end_ms: 900, text: "Yeah" })?
+        assert (try Store.move_segment(id, turn, .Existing(stranger))) is .Err(.NotFound)
+        assert Store.meeting(id)?.segments[0].speaker is .None
+    }
+}
+
+test "speakers without words go away, but not the user" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("A", .InPerson, .None, at(100))?
+        let _ = Store.add_speaker(id, NewSpeaker { label: "You", person: .Me })?
+        let one = Store.add_speaker(id, NewSpeaker { label: "Speaker 1" })?
+        let two = Store.add_speaker(id, NewSpeaker { label: "Speaker 2" })?
+        let turn = Store.add_segment(id, said(one, 0, 900, "Yeah"))?
+        Store.set_speakers([SpeakerChange { segment: turn, speaker: two }])?
+        Store.remove_silent_speakers(id)?
+        assert [s.label.clone() for s in Store.meeting(id)?.speakers] == ["You", "Speaker 2"]
+    }
+}
+
+test "a set of speaker changes happens completely or not at all" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.start_meeting("A", .InPerson, .None, at(100))?
+        let one = Store.add_speaker(id, NewSpeaker { label: "Speaker 1" })?
+        let turn = Store.add_segment(id, NewSegment { start_ms: 0, end_ms: 900, text: "Yeah" })?
+        let changes = [SpeakerChange { segment: turn, speaker: one }, SpeakerChange { segment: SegmentId { raw: 99 }, speaker: one }]
+        assert (try Store.set_speakers(changes)) is .Err(.NotFound)
+        assert Store.meeting(id)?.segments[0].speaker is .None
+    }
+}

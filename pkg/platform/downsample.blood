@@ -1,0 +1,86 @@
+/// Turns the sound of Windows (48 kHz stereo, 16 bits) into the sound of the speech models (16 kHz mono).
+namespace moustache.platform
+
+/// Frames per second that every WASAPI stream delivers here.
+pub const DEVICE_RATE: u64 = 48_000
+/// Bytes of one stereo frame of 16-bit samples.
+pub const DEVICE_FRAME_BYTES: u64 = 4
+priv const RATIO: u64 = 3
+/// An odd length has a middle, so the filter adds no fraction of a sample to the delay.
+priv const TAPS: u64 = 97
+priv const HALF: u64 = 48
+/// Just below 8 kHz, the highest tone that 16 kHz can hold.
+priv const CUTOFF_HZ: f64 = 7_200.0
+priv const PI: f64 = 3.141592653589793
+
+/// A low-pass filter that keeps every third sample. It keeps its state between packets.
+pub struct Downsampler {
+    priv filter: Vec<f32>
+    priv waiting: Vec<f32>
+}
+
+pub fn Downsampler.new() -> Downsampler { Downsampler { filter: low_pass(), waiting: Vec.filled<f32>(HALF, 0.0) } }
+
+/// A sinc filter with a Blackman window. The sum is 1, so the level does not change.
+priv fn low_pass() -> Vec<f32> {
+    let raw: Vec<f64> = []
+    let sum: f64 = 0.0
+    let step = 2.0 * CUTOFF_HZ / DEVICE_RATE.to_f64()
+    for i in 0..TAPS {
+        let from_middle = i.to_f64() - HALF.to_f64()
+        let x = PI * step * from_middle
+        let sinc = if i == HALF { 1.0 } else { x.sin() / x }
+        let turn = 2.0 * PI * i.to_f64() / (TAPS - 1).to_f64()
+        let value = sinc * (0.42 - 0.5 * turn.cos() + 0.08 * (2.0 * turn).cos())
+        raw.push(value)
+        sum += value
+    }
+    raw.map() { v => (v / sum).to_f32() }
+}
+
+/// Adds the 16 kHz sound of one packet of 16-bit stereo bytes to `out`.
+pub fn Downsampler.add(mut d: Downsampler, packet: [u8], mut out: Vec<f32>) {
+    let at: u64 = 0
+    while at + DEVICE_FRAME_BYTES <= packet.len() {
+        d.waiting.push((sample_at(packet, at) + sample_at(packet, at + 2)) * 0.5)
+        at += DEVICE_FRAME_BYTES
+    }
+    d.run(mut out)
+}
+
+pub fn Downsampler.add_silence(mut d: Downsampler, frames: u64, mut out: Vec<f32>) {
+    for _ in 0..frames { d.waiting.push(0.0) }
+    d.run(mut out)
+}
+
+/// Adds the last samples to `out`. The next packet starts a new recording.
+pub fn Downsampler.finish(mut d: Downsampler, mut out: Vec<f32>) {
+    d.add_silence(HALF, mut out)
+    d.waiting = Vec.filled<f32>(HALF, 0.0)
+}
+
+priv fn Downsampler.run(mut d: Downsampler, mut out: Vec<f32>) {
+    let at: u64 = 0
+    while at + TAPS <= d.waiting.len() {
+        let sum: f32 = 0.0
+        for i in 0..TAPS { sum += d.filter[i] * d.waiting[at + i] }
+        out.push(sum)
+        at += RATIO
+    }
+    d.waiting.drop_front(at)
+}
+
+/// The 16-bit sample at byte `at`, from -1 to 1. The bytes need no alignment.
+pub fn sample_at(bytes: [u8], at: u64) -> f32 {
+    let word = bytes[at].to_i32() | (bytes[at + 1].to_i32() << 8)
+    let signed = if word >= 32_768 { word - 65_536 } else { word }
+    signed.to_f32() / 32_768.0
+}
+
+/// Adds a sample as 16 bits, low byte first. Louder than 1 becomes 1.
+pub fn push_sample(mut out: Vec<u8>, sample: f32) {
+    let level = (sample.max(-1.0).min(1.0) * 32_767.0).round().to_i32()
+    let word = if level < 0 { level + 65_536 } else { level }
+    out.push((word & 0xFF).to_u8())
+    out.push((word >> 8).to_u8())
+}

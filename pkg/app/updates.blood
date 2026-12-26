@@ -1,0 +1,90 @@
+/// Looks for a new version, gets the files that changed, and puts them in the place of the old ones. There is no installer:
+/// the new copy starts at once, and the old copy ends.
+namespace moustache.app
+
+/// The new files of a version, checked and ready.
+@derive(Eq)
+pub struct ReadyUpdate { pub version: str, pub files: Vec<str> }
+
+/// The first look waits until the start is complete.
+pub const FIRST_LOOK: std.time.Duration = std.time.seconds(30)
+pub const LOOK_AGAIN: std.time.Duration = std.time.seconds(21_600)
+
+/// The new copy waits this long for the end of the old copy.
+pub const OLD_COPY_TIME: std.time.Duration = std.time.seconds(30)
+
+/// Windows can rename a program that runs, but it cannot delete it. The next start deletes the files with this end.
+priv const OLD_FILE: str = ".old"
+
+/// Gets the files that are not the same in `program`. `folder` keeps them until the user installs them.
+pub fn look_for_update(folder: str, program: str, current: str, tell: |move News| -> () from { tell })
+    needs { moustache.Fetch, moustache.Sha256, moustache.platform.Signature, std.sys.Fs } {
+    tell(.Tell(.UpdateIs(.Looking)))
+    match move (try moustache.platform.published_release()) {
+        .Err(_) => tell(.Tell(.UpdateIs(.Failed))),
+        .Ok(release) => {
+            if !moustache.platform.is_newer(release.version, current) {
+                let _ = try std.sys.Fs.remove_tree(folder)
+                tell(.Tell(.UpdateIs(.Newest)))
+                return
+            }
+            tell(.Tell(.UpdateIs(.Loading { version: release.version.clone() })))
+            let _ = try std.sys.Fs.make_dir_all(folder)
+            let files: Vec<str> = []
+            for file in release.files {
+                if moustache.speech.has_content("$program${file.name}", file.sha256) { continue }
+                if !get_file(file, folder) {
+                    tell(.Tell(.UpdateIs(.Failed)))
+                    return
+                }
+                files.push(file.name.clone())
+            }
+            tell(.UpdateReady(ReadyUpdate { version: release.version.clone(), files }))
+        },
+    }
+}
+
+/// `false` when the file did not come, or has other bytes than the release.
+priv fn get_file(file: moustache.platform.ReleaseFile, folder: str) -> bool needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } {
+    let path = "$folder/${file.name}"
+    if moustache.speech.has_content(path, file.sha256) { return true }
+    let packed = "$path.gz"
+    let remote = moustache.speech.RemoteFile { url: file.url.clone(), size: file.packed_size, sha256: file.packed_sha256.clone() }
+    // A part of an older version has the wrong content. The first try deletes it.
+    let result = try moustache.speech.download(remote, packed) { _ => }
+    if result is .Err(.WrongContent) { result = try moustache.speech.download(remote, packed) { _ => } }
+    if result is .Err(_) { return false }
+    let .Ok(bytes) = move (try std.sys.Fs.read(packed)) else { return false }
+    let _ = try std.sys.Fs.remove(packed)
+    let .Ok(content) = move (try std.compress.gzip.decompress(bytes, file.size)) else { return false }
+    if (try std.sys.Fs.write(path, content)) is .Err(_) { return false }
+    moustache.speech.has_content(path, file.sha256)
+}
+
+/// Puts the new files in the folder of the program. After a problem all old files are back, and the answer is `false`.
+pub fn put_update(files: [str], folder: str, program: str) -> bool needs { std.sys.Fs } {
+    let done: Vec<str> = []
+    for name in files {
+        let here = "$program$name"
+        let _ = try std.sys.Fs.remove("$here$OLD_FILE")
+        let was_here = std.sys.Fs.exists(here) ?? false
+        let is_free = !was_here || (try std.sys.Fs.rename(here, "$here$OLD_FILE")) is .Ok(_)
+        if is_free && (try std.sys.Fs.rename("$folder/$name", here)) is .Ok(_) {
+            done.push(name.clone())
+            continue
+        }
+        if is_free && was_here { let _ = try std.sys.Fs.rename("$here$OLD_FILE", here) }
+        for other in done {
+            let _ = try std.sys.Fs.rename("$program$other", "$folder/$other")
+            let _ = try std.sys.Fs.rename("$program$other$OLD_FILE", "$program$other")
+        }
+        return false
+    }
+    true
+}
+
+/// Deletes the files of the version before this one.
+pub fn clear_old_files(program: str) needs { std.sys.Fs } {
+    let .Ok(entries) = move (try std.sys.Fs.list(if program.is_empty() { "." } else { program.clone() })) else { return }
+    for entry in entries { if entry.name.ends_with(OLD_FILE) { let _ = try std.sys.Fs.remove("$program${entry.name}") } }
+}

@@ -1,0 +1,210 @@
+/// Voices that the user asked Moustache to remember.
+///
+/// A voiceprint is a list of numbers from the speaker model. The profile holds the mean of its samples,
+/// with length 1.
+namespace moustache.store
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VoiceId { pub raw: i64 }
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VoiceSampleId { pub raw: i64 }
+
+@derive(Eq)
+pub struct Voice { pub id: VoiceId, pub name: str, pub owner: Voice.Owner, pub samples: u64, pub changed_at: std.time.Timestamp }
+
+@derive(Copy, Eq, Show)
+pub enum Voice.Owner { Me, Other }
+
+@derive(Copy, Eq)
+pub struct VoiceSample { pub id: VoiceSampleId, pub duration_ms: u64, pub at: std.time.Timestamp }
+
+/// One sample, for a comparison with a new speaker.
+@derive(Eq)
+pub struct Voiceprint { pub voice: VoiceId, pub name: str, pub owner: Voice.Owner, pub values: Vec<f32> }
+
+/// A shorter part of speech does not give a reliable voiceprint.
+pub const CLEAN_SPEECH_MS: u64 = 3_000
+
+priv const VOICE_COLUMNS: str = "id, name, is_me, samples, changed_ms"
+
+/// The user comes first.
+priv fn load_voices(mut c: Connection) -> Vec<Voice> needs { std.sys.Fs } fails { Error } {
+    read_voices(query(mut c, "SELECT $VOICE_COLUMNS FROM voices ORDER BY is_me DESC, name COLLATE NOCASE", [])?)?
+}
+
+priv fn load_voice(mut c: Connection, id: VoiceId) -> Voice needs { std.sys.Fs } fails { Error } {
+    let found = read_voices(query(mut c, "SELECT $VOICE_COLUMNS FROM voices WHERE id = ?", [int(id.raw)])?)?
+    if found.is_empty() { fail .NotFound }
+    found[0].clone()
+}
+
+priv fn owner_of(is_me: bool) -> Voice.Owner { if is_me { .Me } else { .Other } }
+
+priv fn read_voices(rows: [bsqlite.OutRow]) -> Vec<Voice> fails { Error } {
+    let out: Vec<Voice> = []
+    for row in rows {
+        let cells = cells_of(row)
+        out.push(Voice {
+            id: VoiceId { raw: cells.int()? }, name: cells.text()?, owner: owner_of(cells.flag()?)
+            samples: cells.count()?, changed_at: cells.time()?
+        })
+    }
+    out
+}
+
+/// The newest sample first.
+priv fn load_voice_samples(mut c: Connection, voice: VoiceId) -> Vec<VoiceSample> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<VoiceSample> = []
+    for row in query(mut c, "SELECT id, duration_ms, at_ms FROM voice_samples WHERE voice_id = ? ORDER BY at_ms DESC, id DESC", [int(voice.raw)])? {
+        let cells = cells_of(row)
+        out.push(VoiceSample { id: VoiceSampleId { raw: cells.int()? }, duration_ms: cells.count()?, at: cells.time()? })
+    }
+    out
+}
+
+/// Every sample of every voice. The user comes first.
+priv fn load_voiceprints(mut c: Connection) -> Vec<Voiceprint> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Voiceprint> = []
+    for row in query(mut c, """
+        SELECT v.id, v.name, v.is_me, s.voiceprint FROM voice_samples s JOIN voices v ON v.id = s.voice_id
+        ORDER BY v.is_me DESC, v.id, s.id
+        """, [])? {
+        let cells = cells_of(row)
+        out.push(Voiceprint {
+            voice: VoiceId { raw: cells.int()? }, name: cells.text()?, owner: owner_of(cells.flag()?), values: cells.floats()?
+        })
+    }
+    out
+}
+
+/// Adds a sample to the voice of the user or to the voice with this name, and makes the voice when it is
+/// new. The user has one voice, so a new name for it replaces the old name.
+priv fn enroll_voice(mut c: Connection, name: str, owner: Voice.Owner, voiceprint: [f32], duration_ms: u64, now: std.time.Timestamp) -> Voice needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        let id = enroll(mut c, name, owner, voiceprint, duration_ms, now)?
+        load_voice(mut c, id)?
+    }?
+}
+
+/// Call this in a transaction.
+priv fn enroll(mut c: Connection, name: str, owner: Voice.Owner, voiceprint: [f32], duration_ms: u64, now: std.time.Timestamp) -> VoiceId needs { std.sys.Fs } fails { Error } {
+    let tidy = name.trim()
+    if tidy.is_empty() || voiceprint.is_empty() { fail .Empty }
+    let rows = match owner {
+        .Me => query(mut c, "SELECT id FROM voices WHERE is_me = 1 LIMIT 1", [])?
+        .Other => query(mut c, "SELECT id FROM voices WHERE name = ?", [text(tidy)])?
+    }
+    let raw = if rows.is_empty() {
+        insert(mut c, "INSERT INTO voices (name, is_me, voiceprint, samples, changed_ms) VALUES (?, ?, ?, 0, ?)", [
+            text(tidy), flag(owner is .Me), floats(voiceprint), time(now),
+        ])?
+    } else {
+        let cells = cells_of(rows[0])
+        cells.int()?
+    }
+    let id = VoiceId { raw }
+    if owner is .Me { rename_voice(mut c, id, tidy, now)? }
+    add_sample(mut c, id, voiceprint, duration_ms, now)?
+    id
+}
+
+priv fn add_voice_sample(mut c: Connection, id: VoiceId, voiceprint: [f32], duration_ms: u64, now: std.time.Timestamp) -> Voice needs { std.sys.Fs } fails { Error } {
+    if voiceprint.is_empty() { fail .Empty }
+    in_transaction(mut c) { mut c =>
+        let _ = load_voice(mut c, id)?
+        add_sample(mut c, id, voiceprint, duration_ms, now)?
+        load_voice(mut c, id)?
+    }?
+}
+
+priv fn add_sample(mut c: Connection, id: VoiceId, voiceprint: [f32], duration_ms: u64, now: std.time.Timestamp) needs { std.sys.Fs } fails { Error } {
+    let _ = insert(mut c, "INSERT INTO voice_samples (voice_id, voiceprint, duration_ms, at_ms) VALUES (?, ?, ?, ?)", [
+        int(id.raw), floats(with_length_one(voiceprint)), count(duration_ms), time(now),
+    ])?
+    update_mean(mut c, id, now)?
+}
+
+priv fn update_mean(mut c: Connection, id: VoiceId, now: std.time.Timestamp) needs { std.sys.Fs } fails { Error } {
+    let samples: Vec<Vec<f32>> = []
+    for row in query(mut c, "SELECT voiceprint FROM voice_samples WHERE voice_id = ? ORDER BY id", [int(id.raw)])? {
+        let cells = cells_of(row)
+        samples.push(cells.floats()?)
+    }
+    let mean = mean_voiceprint(samples)
+    change_one(mut c, "UPDATE voices SET voiceprint = ?, samples = ?, changed_ms = ? WHERE id = ?", [
+        floats(mean.values), count(mean.samples), time(now), int(id.raw),
+    ])?
+}
+
+priv struct Mean { values: Vec<f32>, samples: u64 }
+
+/// A sample from another model has another length. It does not count.
+priv fn mean_voiceprint(samples: [Vec<f32>]) -> Mean {
+    if samples.is_empty() { return Mean { values: [], samples: 0 } }
+    let sum = Vec.filled(samples[0].len(), 0.0f32)
+    let used: u64 = 0
+    for s in samples {
+        if s.len() != sum.len() { continue }
+        for i in 0..s.len() { sum[i] += s[i] }
+        used += 1
+    }
+    // The division by the number of samples has no effect, because the result gets length 1.
+    Mean { values: with_length_one(sum), samples: used }
+}
+
+priv fn with_length_one(xs: [f32]) -> Vec<f32> {
+    let squares: f32 = 0.0
+    for x in xs { squares += x * x }
+    let length = squares.sqrt()
+    if length > 0.000_000_1 { [x / length for x in xs] } else { xs.to_vec() }
+}
+
+priv fn rename_voice(mut c: Connection, id: VoiceId, name: str, now: std.time.Timestamp) needs { std.sys.Fs } fails { Error } {
+    if name.trim_view().is_empty() { fail .Empty }
+    change_one(mut c, "UPDATE voices SET name = ?, changed_ms = ? WHERE id = ?", [text(name.trim()), time(now), int(id.raw)])?
+}
+
+/// Moustache forgets the voice. The labels in the meetings stay.
+priv fn delete_voice(mut c: Connection, id: VoiceId) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "DELETE FROM voices WHERE id = ?", [int(id.raw)])?
+}
+
+/// A voice without samples cannot match, so the last sample takes the voice with it.
+priv fn delete_voice_sample(mut c: Connection, id: VoiceSampleId, now: std.time.Timestamp) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        let rows = query(mut c, "SELECT voice_id FROM voice_samples WHERE id = ?", [int(id.raw)])?
+        if rows.is_empty() { fail Error.NotFound }
+        let cells = cells_of(rows[0])
+        let voice = VoiceId { raw: cells.int()? }
+        change_one(mut c, "DELETE FROM voice_samples WHERE id = ?", [int(id.raw)])?
+        if load_voice_samples(mut c, voice)?.is_empty() { delete_voice(mut c, voice)? } else { update_mean(mut c, voice, now)? }
+    }?
+}
+
+/// Whether a new name for a speaker also stores the voice.
+@derive(Copy, Eq, Show)
+pub enum Remember { Voice, NameOnly }
+
+/// Gives a speaker a name in the complete meeting. Returns the voice when Moustache stored a sample: not for
+/// the user, and only with `CLEAN_SPEECH_MS` of speech in one segment.
+priv fn name_speaker(mut c: Connection, id: SpeakerId, name: str, remember: Remember, now: std.time.Timestamp) -> Option<VoiceId> needs { std.sys.Fs } fails { Error } {
+    let tidy = name.trim()
+    if tidy.is_empty() { fail .Empty }
+    in_transaction(mut c) { mut c =>
+        let rows = query(mut c, """
+            SELECT is_me, voiceprint, (SELECT COALESCE(MAX(end_ms - start_ms), 0) FROM segments WHERE speaker_id = ?1)
+            FROM speakers WHERE id = ?1
+            """, [int(id.raw)])?
+        if rows.is_empty() { fail Error.NotFound }
+        let cells = cells_of(rows[0])
+        let is_me = cells.flag()?
+        let voiceprint = cells.floats()?
+        let longest_ms = cells.count()?
+        let stores = remember is .Voice && !is_me && voiceprint.len() > 0 && longest_ms >= CLEAN_SPEECH_MS
+        let voice: Option<VoiceId> = if stores { .Some(enroll(mut c, tidy, .Other, voiceprint, longest_ms, now)?) } else { .None }
+        change_one(mut c, "UPDATE speakers SET label = ?, voice_id = COALESCE(?, voice_id), certainty = ? WHERE id = ?", [
+            text(tidy), if voice is .Some(v) { int(v.raw) } else { .Null }, text(name_of(Certainty.High)), int(id.raw),
+        ])?
+        voice
+    }?
+}

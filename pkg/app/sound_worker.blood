@@ -1,0 +1,200 @@
+/// The microphone: dictations, the test in setup, and the sample of the voice of the user. One task owns it, and calls
+/// `Recorder.listen` many times per second.
+namespace moustache.app
+
+pub enum SoundJob {
+    Open { id: u64, engine: moustache.Engine, language: Option<str> }
+    Close { id: u64 }
+    /// Keeps the sound for some days, because the words are safe.
+    Archive { id: u64 }
+    Drop { id: u64 }
+    /// The recognition failed. The sound becomes a lost recording, so the user can try again later.
+    Release { id: u64 }
+    /// Follows the choice of Windows when there is no name.
+    Choose(Option<str>)
+    ListMicrophones
+    Test(MicrophoneTest)
+    Enroll
+    /// Looks for the recording of a crash.
+    FindLost
+    KeepLost(moustache.platform.LostRecording)
+}
+
+@derive(Copy, Eq, Show)
+pub enum MicrophoneTest { On, Off }
+
+/// The speech for a voiceprint.
+pub const ENROLL_TIME: std.time.Duration = std.time.seconds(10)
+
+priv enum Listening {
+    Idle
+    Dictation { id: u64, spill: Option<moustache.platform.Spill> }
+    Enrolling { samples: Vec<f32> }
+}
+
+/// The file of a dictation that is closed.
+priv struct SpilledFile { id: u64, path: str }
+
+pub struct Recorder {
+    priv folder: str
+    priv listening: Listening = .Idle
+    /// Setup shows the level when nothing else uses the microphone.
+    priv trial: MicrophoneTest = .Off
+    priv files: Vec<SpilledFile> = []
+}
+
+/// `folder` keeps the sound until the words are safe.
+pub fn Recorder.new(folder: str) -> Recorder { Recorder { folder: folder.clone() } }
+
+/// Whether `listen` has work now.
+pub fn Recorder.is_open(r: Recorder) -> bool { !(r.listening is .Idle) || r.trial is .On }
+
+pub bundle Recording = { moustache.Microphone, moustache.Desktop, moustache.platform.SoundDevices, Tapes, std.sys.Fs, std.sys.Clock }
+
+pub fn Recorder.work(mut r: Recorder, move job: SoundJob) -> Vec<News> needs { Recording } {
+    match move job {
+        .Open { id, engine, language } => r.open(id, engine, language),
+        .Close(id) => r.close(id),
+        .Archive(id) => { r.settle(id, .Keep); [] },
+        .Drop(id) => { r.settle(id, .Delete); [] },
+        .Choose(name) => { choose_microphone(name); [] },
+        .ListMicrophones => [.Tell(.Microphones([d.name.clone() for d in moustache.platform.SoundDevices.microphones() ?? []]))],
+        .Test(to) => { r.set_trial(to); [] },
+        .Enroll => r.enroll(),
+        .Release(id) => {
+            Tapes.drop(id)
+            r.files.retain { f => f.id != id }
+            r.find_lost()
+        },
+        .FindLost => r.find_lost(),
+        .KeepLost(recording) => {
+            let _ = try moustache.platform.keep_recent(r.folder, recording.path)
+            r.find_lost()
+        },
+    }
+}
+
+/// Moves the new samples to their place.
+pub fn Recorder.listen(mut r: Recorder) -> Vec<News> needs { Recording } {
+    if !r.is_open() { return [] }
+    let samples: Vec<f32> = []
+    let failure = (try moustache.Microphone.drain(mut samples)).err()
+    match r.listening {
+        .Dictation { id, .. } => {
+            let news = r.record(id, samples)
+            if failure is .Some(error) { news.push(.Session(.MicrophoneFailed { id, error })) }
+            news
+        },
+        .Enrolling { .. } => r.enroll_more(move samples, failure),
+        .Idle => {
+            if failure is .Some(_) { r.trial = .Off }
+            if samples.is_empty() { [] } else { [.Tell(.MicrophoneLevel(level_of(samples)))] }
+        },
+    }
+}
+
+/// Moustache stops. An open dictation stays on the disk, and the next start finds it.
+pub fn Recorder.shut_down(mut r: Recorder) needs { Recording } {
+    if r.listening is .Dictation { id, .. } { let _ = r.close(id) }
+    if r.is_open() { let _ = try moustache.Microphone.stop() }
+}
+
+/// The height of the level meter: 0 for a quiet room and 1 for loud speech.
+pub fn level_of(samples: [f32]) -> f32 { ((moustache.flow.dbfs(moustache.flow.rms(samples)) + 60.0) / 50.0).clamp(0.0, 1.0) }
+
+priv fn Recorder.open(mut r: Recorder, id: u64, engine: moustache.Engine, language: Option<str>) -> Vec<News> needs { Recording } {
+    if r.is_open() { let _ = try moustache.Microphone.stop() }
+    let target = (try moustache.Desktop.target()).ok()
+    Tapes.open(id, engine)
+    if (try moustache.Microphone.start()).err() is .Some(error) {
+        r.listening = .Dictation { id, spill: .None }
+        return [.Session(.Opened { id, target }), .Session(.MicrophoneFailed { id, error })]
+    }
+    let note = moustache.platform.RecordingNote {
+        language: language.clone() ?? "", app_name: if target is .Some(t) { t.executable.clone() } else { "" }, started_ms: std.time.wall_ns() / 1_000_000,
+    }
+    // A full disk is no reason to refuse the dictation.
+    r.listening = .Dictation { id, spill: (try moustache.platform.Spill.start(r.folder, note)).ok() }
+    [.Session(.Opened { id, target })]
+}
+
+priv fn Recorder.record(mut r: Recorder, id: u64, samples: [f32]) -> Vec<News> needs { Recording } {
+    if samples.is_empty() { return [] }
+    if std.mem.replace(mut r.listening, .Idle) is .Dictation { spill, .. } {
+        let kept: Option<moustache.platform.Spill> = match move spill {
+            .Some(file) => { let open = move file; if (try open.add(samples)) is .Ok(_) { .Some(open) } else { .None } },
+            .None => .None,
+        }
+        r.listening = .Dictation { id, spill: move kept }
+    }
+    let news: Vec<News> = [.Session(.Samples { id, level: level_of(samples) })]
+    if Tapes.add(id, samples) is .More { news.push(.PartReady { id }) }
+    news
+}
+
+priv fn Recorder.close(mut r: Recorder, id: u64) -> Vec<News> needs { Recording } {
+    if !(r.listening is .Dictation { id: open, .. } && open == id) { return [] }
+    let last: Vec<f32> = []
+    let _ = try moustache.Microphone.drain(mut last)
+    let _ = r.record(id, last)
+    let _ = try moustache.Microphone.stop()
+    if std.mem.replace(mut r.listening, .Idle) is .Dictation { spill: .Some(spill), .. } {
+        if (try moustache.platform.Spill.finish(move spill, r.folder)) is .Ok(path) { r.files.push(SpilledFile { id, path }) }
+    }
+    if r.trial is .On { r.set_trial(.On) }
+    [.Session(.Closed { id, length: Tapes.finish(id) })]
+}
+
+@derive(Copy, Eq)
+priv enum Fate { Keep, Delete }
+
+priv fn Recorder.settle(mut r: Recorder, id: u64, fate: Fate) needs { Recording } {
+    Tapes.drop(id)
+    let .Some(at) = r.files.find_index({ f => f.id == id }) else { return }
+    let .Some(file) = r.files.try_remove(at) else { return }
+    // The sound is a copy for emergencies. A file that stays shows as lost sound at the next start.
+    let _ = match fate { .Keep => try moustache.platform.keep_recent(r.folder, file.path), .Delete => try moustache.platform.delete_recording(file.path) }
+}
+
+priv fn Recorder.set_trial(mut r: Recorder, to: MicrophoneTest) needs { Recording } {
+    let was_open = r.is_open()
+    r.trial = to
+    if !(r.listening is .Idle) { return }
+    if to is .On && (try moustache.Microphone.start()) is .Err(_) { r.trial = .Off }
+    if to is .Off && was_open { let _ = try moustache.Microphone.stop() }
+}
+
+priv fn Recorder.enroll(mut r: Recorder) -> Vec<News> needs { Recording } {
+    if !(r.listening is .Idle) { return [.Tell(.Said("Stop the dictation first."))] }
+    if r.is_open() { let _ = try moustache.Microphone.stop() }
+    if (try moustache.Microphone.start()) is .Err(_) { return [.Tell(.Said("The microphone did not start."))] }
+    r.listening = .Enrolling { samples: [] }
+    [.Tell(.Said("Speak for ${ENROLL_TIME.ns / 1_000_000_000} seconds."))]
+}
+
+priv fn Recorder.enroll_more(mut r: Recorder, move samples: Vec<f32>, failure: Option<moustache.AudioError>) -> Vec<News> needs { Recording } {
+    let .Enrolling { samples: all } = std.mem.replace(mut r.listening, .Idle) else { return [] }
+    let voice = move all
+    voice.append_move(move samples)
+    let is_done = ms_of(voice.len()) >= (ENROLL_TIME.ns / 1_000_000).to_u64()
+    if !is_done && failure is .None {
+        r.listening = .Enrolling { samples: move voice }
+        return []
+    }
+    let _ = try moustache.Microphone.stop()
+    if is_done { [.VoiceSample(move voice)] } else { [.Tell(.Said("The microphone stopped. Try again."))] }
+}
+
+/// The settings keep the name, because the id changes when Windows installs the device again.
+priv fn choose_microphone(name: Option<str>) needs { moustache.platform.SoundDevices } {
+    let devices = moustache.platform.SoundDevices.microphones() ?? []
+    let at = if name is .Some(wanted) { devices.find_index { d => d.name == wanted } } else { Option<u64>.None }
+    moustache.platform.SoundDevices.choose(if at is .Some(i) { .Some(devices[i].id.clone()) } else { .None })
+}
+
+/// The recording that the user can get back. The files of dictations that still run are not lost.
+priv fn Recorder.find_lost(r: Recorder) -> Vec<News> needs { std.sys.Fs } {
+    let busy = [f.path.clone() for f in r.files]
+    if r.listening is .Dictation { spill: .Some(spill), .. } { busy.push(spill.path.clone()) }
+    match move moustache.platform.find_lost_recording(r.folder, busy) { .Some(recording) => [.LostRecording(recording)], .None => [] }
+}

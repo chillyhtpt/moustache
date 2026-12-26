@@ -1,0 +1,144 @@
+/// The dictation key: hold to talk, or double-press for hands-free. The caller supplies the time,
+/// so every timing rule runs in a test.
+namespace moustache.flow
+
+/// What one short press does when no second press follows.
+@derive(Copy, Eq, Show)
+pub enum ShortPress { Ignore, PassToWindows }
+
+@derive(Copy, Eq)
+pub struct GestureOptions {
+    /// A press of this length or longer is push-to-talk.
+    pub hold: std.time.Duration = std.time.millis(250)
+    /// The time for the second press of a double-press.
+    pub double_press: std.time.Duration = std.time.millis(420)
+    pub short_press: ShortPress = .Ignore
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyInput {
+    Down
+    Up
+    /// The timer of `KeyCommand.ArmDoublePress` fired.
+    DoublePressElapsed { token: u64 }
+    /// A click on the resting bar.
+    BarStart
+    /// A click on the listening bar, or the end of a hands-free turn.
+    Stop
+    Cancel
+    /// The computer left lock or sleep. The key-up event can be lost there.
+    Resumed
+}
+
+@derive(Copy, Eq)
+pub enum KeyCommand {
+    Start(moustache.Trigger)
+    /// The open recording continues without the key.
+    KeepOpen
+    ArmDoublePress { token: u64, after: std.time.Duration }
+    Finish
+    /// The user stopped a recording that can contain words.
+    Cancel
+    /// One short press: no dictation was intended.
+    Discard(ShortPress)
+}
+
+@derive(Copy, Eq)
+pub enum KeyPhase {
+    Idle
+    Holding { since: std.time.Instant }
+    AwaitingSecondPress { token: u64 }
+    HandsFree
+}
+
+@derive(Copy, Eq)
+priv enum KeyPosition { Up, Down }
+
+@derive(Copy, Eq)
+pub struct Gestures {
+    pub options: GestureOptions = GestureOptions {}
+    priv phase: KeyPhase = .Idle
+    priv position: KeyPosition = .Up
+    priv last_token: u64 = 0
+}
+
+pub fn Gestures.new(options: GestureOptions) -> Gestures { Gestures { options } }
+
+pub fn Gestures.phase_now(g: Gestures) -> KeyPhase { g.phase }
+
+/// Forgets the open gesture, for example after a microphone failure. The key can still be down,
+/// so its repeat events must not start a new recording.
+pub fn Gestures.abandon(mut g: Gestures) { g.phase = .Idle }
+
+/// Applies one input. Returns the one command that it causes, if any.
+pub fn Gestures.handle(mut g: Gestures, input: KeyInput, now: std.time.Instant) -> Option<KeyCommand> {
+    match input {
+        .Down => {
+            // Windows repeats key-down while the key is held.
+            if g.position is .Down { return .None }
+            g.position = .Down
+            g.press(now)
+        }
+        .Up => {
+            if g.position is .Up { return .None }
+            g.position = .Up
+            g.release(now)
+        }
+        .DoublePressElapsed(fired) => {
+            let .AwaitingSecondPress(token) = g.phase else { return .None }
+            if fired != token { return .None }
+            g.phase = .Idle
+            .Some(.Discard(g.options.short_press))
+        }
+        .BarStart => {
+            if !(g.phase is .Idle) { return .None }
+            g.phase = .HandsFree
+            .Some(.Start(.HandsFree))
+        }
+        .Stop => {
+            if !(g.phase is .HandsFree) { return .None }
+            g.phase = .Idle
+            .Some(.Finish)
+        }
+        .Cancel => {
+            if g.phase is .Idle { return .None }
+            g.phase = .Idle
+            .Some(.Cancel)
+        }
+        .Resumed => {
+            g.position = .Up
+            if g.phase is .Idle | .HandsFree { return .None }
+            g.phase = .Idle
+            .Some(.Cancel)
+        }
+    }
+}
+
+priv fn Gestures.press(mut g: Gestures, now: std.time.Instant) -> Option<KeyCommand> {
+    match g.phase {
+        .Idle => {
+            g.phase = .Holding { since: now }
+            .Some(.Start(.Hold))
+        }
+        .AwaitingSecondPress(_) => {
+            g.phase = .HandsFree
+            .Some(.KeepOpen)
+        }
+        .HandsFree => {
+            g.phase = .Idle
+            .Some(.Finish)
+        }
+        .Holding(_) => .None
+    }
+}
+
+priv fn Gestures.release(mut g: Gestures, now: std.time.Instant) -> Option<KeyCommand> {
+    let .Holding(since) = g.phase else { return .None }
+    if std.time.since(since, now) >= g.options.hold {
+        g.phase = .Idle
+        return .Some(.Finish)
+    }
+    g.last_token += 1
+    g.phase = .AwaitingSecondPress { token: g.last_token }
+    .Some(.ArmDoublePress { token: g.last_token, after: g.options.double_press })
+}

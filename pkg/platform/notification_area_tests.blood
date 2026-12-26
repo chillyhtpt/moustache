@@ -1,0 +1,22 @@
+namespace moustache.platform
+
+test "a click and the Enter key open the window" {
+    assert tray_gesture(0x1_0400) == .Some(.Click)
+    assert tray_gesture(0x1_0401) == .Some(.Click)
+}
+
+test "the other mouse button opens the menu" { assert tray_gesture(0x1_007B) == .Some(.Menu) }
+
+test "a move of the pointer does nothing" { assert tray_gesture(0x1_0200) == .None }
+
+test "a long tip ends in a zero" {
+    let units = tip_units("a".repeat(200))
+    assert units[126] == 97
+    assert units[127] == 0
+}
+
+test "a long tip does not end in half a character" {
+    let units = tip_units("${"a".repeat(126)}\u{1F600}")
+    assert units[125] == 97
+    assert units[126] == 0
+}

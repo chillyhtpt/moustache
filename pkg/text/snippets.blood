@@ -1,0 +1,40 @@
+/// Spoken triggers that paste a prepared text.
+namespace moustache.text
+
+@derive(Eq)
+pub struct Snippet {
+    /// The row in the store. `0` before the snippet is stored.
+    pub id: i64 = 0
+    pub trigger: str
+    /// Can contain `{{date}}`, `{{time}}` and `{{clipboard}}`.
+    pub expansion: str
+}
+
+/// Local calendar time. The caller reads the clock.
+@derive(Copy, Eq)
+pub struct Moment { pub year: u64, pub month: u64, pub day: u64, pub hour: u64, pub minute: u64 }
+
+/// The text of the snippet that `spoken` names, or `.None` when `spoken` is not a trigger.
+/// Recognizers end a phrase with a period, so "Clip note." names "clip note".
+pub fn expand_snippet(spoken: str, snippets: [Snippet], now: Moment, clipboard: str) -> Option<str> {
+    let phrase = trigger_key(spoken)
+    if phrase.is_empty() { return .None }
+    for s in snippets {
+        if trigger_key(s.trigger) != phrase { continue }
+        let date = "${now.year}-${two_digits(now.month)}-${two_digits(now.day)}"
+        let time = "${two_digits(now.hour)}:${two_digits(now.minute)}"
+        // The clipboard goes last, so a "{{date}}" inside it stays as it is.
+        return .Some(s.expansion.replace("{{date}}", date).replace("{{time}}", time).replace("{{clipboard}}", clipboard))
+    }
+    .None
+}
+
+priv fn trigger_key(phrase: str) -> str {
+    let key = phrase.trim()
+    let end = key.rskip_bytes(key.len()) { b => b == '.' || b == ',' || b == '!' || b == '?' }
+    key[0..end].lower()
+}
+
+priv fn two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}

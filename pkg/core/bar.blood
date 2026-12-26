@@ -1,0 +1,26 @@
+/// What the floating bar tells the user. One value, so the bar cannot show two states at once.
+namespace moustache
+
+/// The step the user can take when something went wrong.
+@derive(Copy, Eq, Show)
+pub enum NextStep { None, PasteByHand, Retry, OpenSettings, RestoreAudio }
+
+@derive(Eq)
+pub enum Bar {
+    Hidden
+    Resting
+    /// The key is down, but no sample has arrived yet.
+    Opening
+    /// Samples arrive. `level` is the loudness in `[0, 1]`.
+    Listening { trigger: Trigger, level: f32, elapsed_ms: u64 }
+    /// `waiting` counts the later dictations in the queue.
+    Working { waiting: u64 }
+    Done(Delivery)
+    /// The audio is kept. One action brings the words back.
+    Cancelled
+    /// A corrected word was learned. One action removes it again.
+    Learned { word: str }
+    Problem { message: str, next: NextStep }
+    /// `silent` is true when no sound arrived for a while.
+    Meeting { elapsed_ms: u64, muted: bool, silent: bool }
+}

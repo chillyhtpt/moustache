@@ -1,0 +1,202 @@
+/// The user's terms, snippets and application rules.
+namespace moustache.store
+
+/// What a correction by the user did to the terms.
+@derive(Copy, Eq, Show)
+pub enum Learned {
+    /// One action removes the term again: `Store.unlearn_term`.
+    Added { id: i64 }
+    Known
+    /// The user removed this word before. Moustache does not learn it again.
+    Refused
+}
+
+priv fn load_terms(mut c: Connection) -> Vec<moustache.text.Term> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<moustache.text.Term> = []
+    for row in query(mut c, "SELECT id, text, misheard, pinned, uses FROM terms ORDER BY pinned DESC, uses DESC, text COLLATE NOCASE", [])? {
+        let cells = cells_of(row)
+        out.push(moustache.text.Term {
+            id: cells.int()?, text: cells.text()?, misheard: cells.maybe_text()?, pinned: cells.flag()?, uses: cells.count()?,
+        })
+    }
+    out
+}
+
+/// The row that already has this misheard text, or this term without a misheard text.
+priv fn find_term(mut c: Connection, term: str, misheard: Option<str>) -> Option<moustache.text.Term> needs { std.sys.Fs } fails { Error } {
+    let wanted = "SELECT id, text, misheard, pinned, uses FROM terms WHERE"
+    let rows = if misheard is .Some(heard) {
+        query(mut c, "$wanted misheard = ? COLLATE NOCASE", [text(heard)])?
+    } else {
+        query(mut c, "$wanted misheard IS NULL AND text = ? COLLATE NOCASE", [text(term)])?
+    }
+    if rows.is_empty() { return .None }
+    let cells = cells_of(rows[0])
+    .Some(moustache.text.Term {
+        id: cells.int()?, text: cells.text()?, misheard: cells.maybe_text()?, pinned: cells.flag()?, uses: cells.count()?,
+    })
+}
+
+/// Adds a term, or changes the term with the same id or the same misheard text. Returns its id.
+/// The user wants this word now, so an earlier removal does not count.
+priv fn save_term(mut c: Connection, term: moustache.text.Term) -> i64 needs { std.sys.Fs } fails { Error } {
+    let tidy = tidy_term(term)
+    if tidy.text.is_empty() { fail .Empty }
+    in_transaction(mut c) { mut c =>
+        let _ = change(mut c, "DELETE FROM refused_terms WHERE text = ?", [text(tidy.text)])?
+        let same = find_term(mut c, tidy.text, tidy.misheard)?
+        if tidy.id == 0 {
+            if same is .Some(old) { update_term(mut c, old.id, tidy)? } else { insert_term(mut c, tidy)? }
+        } else {
+            if same is .Some(old) && old.id != tidy.id {
+                let _ = change(mut c, "DELETE FROM terms WHERE id = ?", [int(old.id)])?
+            }
+            update_term(mut c, tidy.id, tidy)?
+        }
+    }?
+}
+
+priv fn tidy_term(term: moustache.text.Term) -> moustache.text.Term {
+    let misheard = (term.misheard.clone() ?? "").trim()
+    moustache.text.Term {
+        id: term.id, text: term.text.trim(), misheard: if misheard.is_empty() { .None } else { .Some(misheard) }
+        pinned: term.pinned, uses: term.uses,
+    }
+}
+
+priv fn insert_term(mut c: Connection, term: moustache.text.Term) -> i64 needs { std.sys.Fs } fails { Error } {
+    insert(mut c, "INSERT INTO terms (text, misheard, pinned, uses) VALUES (?, ?, ?, ?)", [
+        text(term.text), maybe_text(term.misheard), flag(term.pinned), count(term.uses),
+    ])?
+}
+
+/// The number of uses stays.
+priv fn update_term(mut c: Connection, id: i64, term: moustache.text.Term) -> i64 needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "UPDATE terms SET text = ?, misheard = ?, pinned = ? WHERE id = ?", [
+        text(term.text), maybe_text(term.misheard), flag(term.pinned), int(id),
+    ])?
+    id
+}
+
+priv fn delete_term(mut c: Connection, id: i64) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "DELETE FROM terms WHERE id = ?", [int(id)])?
+}
+
+/// Learns one correction immediately. The caller first checks `moustache.text.is_learnable`.
+priv fn learn_term(mut c: Connection, r: moustache.text.Respelling) -> Learned needs { std.sys.Fs } fails { Error } {
+    let term = tidy_term(moustache.text.Term { text: r.written.clone(), misheard: .Some(r.heard.clone()) })
+    if term.text.is_empty() || term.misheard is .None { fail .Empty }
+    in_transaction(mut c) { mut c =>
+        if is_refused(mut c, term.text)? { return .Refused }
+        if find_term(mut c, term.text, term.misheard)? is .Some(old) {
+            if old.text == term.text { return .Known }
+            // The last correction is the correct one.
+            return .Added(update_term(mut c, old.id, term)?)
+        }
+        .Added(insert_term(mut c, term)?)
+    }?
+}
+
+priv fn is_refused(mut c: Connection, term: str) -> bool needs { std.sys.Fs } fails { Error } {
+    query(mut c, "SELECT id FROM refused_terms WHERE text = ?", [text(term)])?.len() > 0
+}
+
+/// Removes a learned term, and never learns the same word again.
+priv fn unlearn_term(mut c: Connection, id: i64) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        let _ = change(mut c, "INSERT OR IGNORE INTO refused_terms (text) SELECT text FROM terms WHERE id = ?", [int(id)])?
+        delete_term(mut c, id)?
+    }?
+}
+
+/// The recognizer gets the most used terms first.
+priv fn count_term_uses(mut c: Connection, ids: [i64]) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        for id in ids { let _ = change(mut c, "UPDATE terms SET uses = uses + 1 WHERE id = ?", [int(id)])? }
+    }?
+}
+
+priv fn load_snippets(mut c: Connection) -> Vec<moustache.text.Snippet> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<moustache.text.Snippet> = []
+    for row in query(mut c, "SELECT id, phrase, expansion FROM snippets ORDER BY phrase COLLATE NOCASE", [])? {
+        let cells = cells_of(row)
+        out.push(moustache.text.Snippet { id: cells.int()?, trigger: cells.text()?, expansion: cells.text()? })
+    }
+    out
+}
+
+/// Adds a snippet, or changes the snippet with the same id or the same trigger. Returns its id.
+priv fn save_snippet(mut c: Connection, s: moustache.text.Snippet) -> i64 needs { std.sys.Fs } fails { Error } {
+    let phrase = s.trigger.trim()
+    if phrase.is_empty() || s.expansion.is_empty() { fail .Empty }
+    in_transaction(mut c) { mut c =>
+        if s.id != 0 { let _ = change(mut c, "DELETE FROM snippets WHERE phrase = ? AND id <> ?", [text(phrase), int(s.id)])? }
+        let rows = query(mut c, "SELECT id FROM snippets WHERE id = ? OR phrase = ?", [int(s.id), text(phrase)])?
+        if rows.is_empty() {
+            if s.id != 0 { fail Error.NotFound }
+            return insert(mut c, "INSERT INTO snippets (phrase, expansion) VALUES (?, ?)", [text(phrase), text(s.expansion)])?
+        }
+        let cells = cells_of(rows[0])
+        let id = cells.int()?
+        change_one(mut c, "UPDATE snippets SET phrase = ?, expansion = ? WHERE id = ?", [text(phrase), text(s.expansion), int(id)])?
+        id
+    }?
+}
+
+priv fn delete_snippet(mut c: Connection, id: i64) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "DELETE FROM snippets WHERE id = ?", [int(id)])?
+}
+
+priv fn load_rules(mut c: Connection) -> Vec<moustache.text.AppRule> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<moustache.text.AppRule> = []
+    for row in query(mut c, """
+        SELECT id, kind, pattern, style, cleanup, instructions, vocabulary, after_paste, enabled, priority
+        FROM app_rules ORDER BY priority, pattern
+        """, [])? {
+        let cells = cells_of(row)
+        out.push(moustache.text.AppRule {
+            id: cells.text()?
+            kind: cells.one_of(moustache.text.RuleKind.values())?
+            pattern: cells.text()?
+            style: cells.one_of(moustache.text.Style.values())?
+            cleanup: cells.one_of(moustache.text.Cleanup.values())?
+            instructions: cells.text()?
+            vocabulary: read_list(cells.text()?)?
+            after_paste: cells.one_of(moustache.text.AfterPaste.values())?
+            enabled: cells.flag()?
+            priority: cells.int()?
+        })
+    }
+    out
+}
+
+priv fn read_list(json: str) -> Vec<str> fails { Error } {
+    std.json.decode<Vec<str>>(json) catch { std.json.Bad { .. } => fail .Damaged }
+}
+
+/// Adds the rule, or replaces the rule with the same id or for the same application.
+priv fn save_rule(mut c: Connection, r: moustache.text.AppRule) needs { std.sys.Fs } fails { Error } {
+    if r.id.is_empty() || r.pattern.trim_view().is_empty() { fail .Empty }
+    in_transaction(mut c) { mut c =>
+        let _ = change(mut c, "DELETE FROM app_rules WHERE id = ? OR (kind = ? AND pattern = ?)", [
+            text(r.id), text(name_of(r.kind)), text(r.pattern.trim()),
+        ])?
+        insert_rule(mut c, r)?
+    }?
+}
+
+/// Keeps an earlier rule for the same application.
+priv fn insert_rule(mut c: Connection, r: moustache.text.AppRule) needs { std.sys.Fs } fails { Error } {
+    let _ = change(mut c, """
+        INSERT OR IGNORE INTO app_rules (id, kind, pattern, style, cleanup, instructions, vocabulary, after_paste, enabled, priority)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+        text(r.id), text(name_of(r.kind)), text(r.pattern.trim()), text(name_of(r.style)), text(name_of(r.cleanup)),
+        text(r.instructions), text(std.json.encode(r.vocabulary)), text(name_of(r.after_paste)),
+        flag(r.enabled), int(r.priority),
+    ])?
+}
+
+priv fn delete_rule(mut c: Connection, id: str) needs { std.sys.Fs } fails { Error } {
+    change_one(mut c, "DELETE FROM app_rules WHERE id = ?", [text(id)])?
+}

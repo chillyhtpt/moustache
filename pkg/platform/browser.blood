@@ -1,0 +1,27 @@
+/// The site that a browser shows, read from the window title.
+namespace moustache.platform
+
+priv struct TitleSite { part: str, domain: str }
+priv const TITLE_SITES: [TitleSite; 7] = [
+    TitleSite { part: "gmail", domain: "mail.google.com" },
+    TitleSite { part: "google docs", domain: "docs.google.com" },
+    TitleSite { part: "google meet", domain: "meet.google.com" },
+    TitleSite { part: "slack", domain: "app.slack.com" },
+    TitleSite { part: "github", domain: "github.com" },
+    TitleSite { part: "notion", domain: "notion.so" },
+    TitleSite { part: "linear", domain: "linear.app" },
+]
+
+/// `None` for other programs and for sites that Moustache does not know.
+pub fn browser_domain(executable: str, title: str) -> Option<str> {
+    if !is_browser(executable) { return .None }
+    let lower = std.text.ascii_lower_str(title)
+    for site in TITLE_SITES { if lower.contains(site.part) { return .Some(site.domain.clone()) } }
+    .None
+}
+
+/// The last part of a Windows path.
+pub fn file_name(path: str) -> str {
+    let at = std.text.rfind(path, "\\") catch { NotFound => return path.clone() }
+    path[at + 1..path.len()].clone()
+}

@@ -1,0 +1,25 @@
+namespace moustache.platform
+
+test "a microphone that Windows blocks has its own message" {
+    assert SystemError.Windows(0x8007_0005u32.cast_signed()).audio() == .AccessDenied
+}
+
+test "a computer without a microphone has its own message" {
+    assert SystemError.Windows(0x8007_0490u32.cast_signed()).audio() == .NoDevice
+}
+
+test "a device that went away has its own message" {
+    assert SystemError.Windows(0x8889_0004u32.cast_signed()).audio() == .DeviceLost
+}
+
+test "another error keeps its code" { assert SystemError.Windows(-5).audio() == .Failed { code: -5 } }
+
+test "another operating system is not implemented" {
+    assert NOT_IMPLEMENTED == 0x8000_4001u32.cast_signed()
+    assert SystemError.Unsupported.desktop() == .Unsupported
+}
+
+test "only a negative result is an error" {
+    assert (try check_result(1)) is .Ok(_)
+    assert (try check_result(-1)) is .Err(.Windows(-1))
+}

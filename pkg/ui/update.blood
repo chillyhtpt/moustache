@@ -1,0 +1,484 @@
+/// The rules of both windows: a message changes the state and gives the work for the app.
+namespace moustache.ui
+
+/// The number of entries in one page of the timeline.
+pub const PAGE_SIZE: u64 = 50
+/// The wait after the last key before a search or a save.
+const TYPING_PAUSE_MS: u64 = 250
+const NOTE_MS: u64 = 8_000
+/// A page shows at most this many entries. The search finds the older ones.
+pub const MOST_SHOWN: u64 = 300
+/// The rows that a held transcript keeps above its end.
+const ROWS_BACK: u64 = 6
+
+/// The first requests of a new window.
+pub fn State.start(mut s: State) -> Vec<Request> {
+    let out: Vec<Request> = [.LoadMicrophones, .LoadVoices, .LoadWords]
+    s.load_lists(mut out)
+    if s.is_setup() {
+        out.push(.Download)
+        if s.settings.setup is .Microphone { out.push(.TestMicrophone) }
+    }
+    out
+}
+
+pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
+    let out: Vec<Request> = []
+    match move msg {
+        .Go(page) => { s.go(page, mut out); s.main_open = true },
+        .CloseMain => { let here = s.page; s.go(here, mut out); s.main_open = false },
+        .OpenMain => { s.main_open = true },
+        .Quit => { s.save_notes(mut out); out.push(.Quit) },
+        .Theme(theme) => { s.theme = theme },
+        .Motion(motion) => { s.motion = motion },
+        .Tick(clock) => {
+            let is_new_day = clock.day_start() != s.clock.day_start()
+            s.clock = clock
+            if is_new_day { out.push(s.stats_request()) }
+        },
+        .Screen(screen) => { s.screen = .Some(screen) },
+
+        .BarStart => out.push(.BarStart),
+        .BarStop => out.push(.BarStop),
+        .BarCancel => out.push(.BarCancel),
+        .BarRecover => out.push(.BarRecover),
+        .BarCopy => out.push(.BarCopy),
+        .BarSettings => {
+            s.go(.Settings, mut out)
+            s.main_open = true
+            // The problem is about sound or about the key, and both are on the short page.
+            s.settings_page.section = .Short
+            out.push(.BarCancel)
+        },
+        .BarMeeting => {
+            s.main_open = true
+            s.go(.Meetings, mut out)
+            if s.recording is .Some(id) { s.open(id, mut out) }
+        },
+        .BarDrag { dx, dy } => {
+            let at = s.drag ?? (0.0, 0.0)
+            s.drag = .Some((at.0 + dx, at.1 + dy))
+        },
+        .BarDrop => s.drop_bar(mut out),
+        .BarDragCancelled => { s.drag = .None },
+        .KeepRecording => { s.call_end = .None; out.push(.KeepRecording) },
+        .BarIs(bar) => s.take_bar(move bar, mut out),
+        .Sway(turn) => if turn == s.sway_turn && s.bar is .Working { .. } {
+            s.sway += 1
+            out.push(.Wait { ms: SWAY_MS, then: .Sway(turn) })
+        },
+        .ShowCut(cut) => { s.lab = Lab { cut, turn: s.lab.turn + 1 } },
+        .StartCut => {
+            s.lab = Lab { cut: s.lab.cut, is_cutting: true, turn: s.lab.turn + 1 }
+            out.push(.Wait { ms: CUT_MS, then: .NextCut(s.lab.turn) })
+        },
+        .NextCut(turn) => s.next_cut(turn, mut out),
+        .CallEnds(seconds) => { s.call_end = seconds },
+
+        .Search { list, text } => {
+            let turn: u64 = 0
+            s.with_list(list) { mut t =>
+                t.search = text.clone()
+                t.turn += 1
+                turn = t.turn
+                // The older entries of the old search have no place in the new one.
+                t.has_more = false
+            }
+            out.push(.Wait { ms: TYPING_PAUSE_MS, then: .Search { list, turn } })
+        },
+        .SearchPause { list, turn } => s.with_list(list) { mut t => if turn == t.turn { out.push(t.reload()) } },
+        .Shelf { list, shelf } => {
+            s.save_notes(mut out)
+            if list is .Meetings { s.detail = .Nothing } else { s.open_row = .None }
+            s.with_list(list) { mut t => t.shelf = shelf; t.entries = []; out.push(t.reload()) }
+        },
+        .ShowOlder(list) => s.with_list(list) { mut t => if t.load_more() is .Some(request) { out.push(request) } },
+        .ToggleRow(id) => { s.open_row = if s.open_row == .Some(id) { .None } else { .Some(id) } },
+        .ShowInHistory(id) => { s.go(.History, mut out); s.open_row = .Some(id) },
+        .Open(id) => { s.save_notes(mut out); s.open(id, mut out) },
+        .CloseDetail => { s.save_notes(mut out); s.detail = .Nothing },
+        .Reload => {
+            match s.page {
+                .Home | .History | .Meetings | .Lab => s.load_lists(mut out),
+                .Insights => s.load_insights(mut out),
+                .Dictionary | .Snippets | .Style => { s.words.loading = .Waiting; out.push(.LoadWords) },
+                .Settings => { out.push(.LoadMicrophones); out.push(.LoadVoices) },
+            }
+        },
+        .Trash(id) => {
+            s.forget(id, mut out)
+            out.push(.Trash(id))
+            s.say("Moved to the trash. It stays there for 30 days.", .Some(.Untrash(id)), mut out)
+        },
+        .Untrash(id) => {
+            s.forget(id, mut out)
+            out.push(.Untrash(id))
+            s.say("Restored.", .Some(.Trash(id)), mut out)
+        },
+        .DeleteForever(id) => { s.forget(id, mut out); out.push(.DeleteForever(id)) },
+        .Copy(text) => { out.push(.Copy(move text)); s.say("Copied.", .None, mut out) },
+        .PasteAgain(id) => out.push(.PasteAgain(id)),
+        .UseHeard(id) => s.use_heard(id, mut out),
+        .UndoNote => s.undo(mut out),
+        .CloseNote => { s.note = .None },
+        .NoteTimeout(turn) => if turn == s.note_turn { s.note = .None },
+        .ToggleBanner => if s.banners.get_view(0) is .Some(.Crash { summary, details, open }) {
+            s.banners[0] = .Crash { summary: summary.clone(), details: details.clone(), open: !open }
+        },
+        .CloseBanner => s.leave_banner(mut out),
+        .AcceptBanner => s.accept_banner(mut out),
+        .Banner(banner) => if !s.banners.contains(banner) { s.banners.push(move banner) },
+        .Said(text) => s.say(move text, .None, mut out),
+
+        .TimelineLoaded { list, turn, entries } => s.with_list(list) { mut t => t.take_page(turn, entries.clone()) },
+        .TimelineChanged => s.load_lists(mut out),
+        .TimelineFailed { list, turn, error } => s.with_list(list) { mut t => if turn == t.turn { t.loading = .Failed(error) } },
+        .StatsAre(stats) => { s.stats = stats },
+        .InsightsAre(facts) => { s.insights = InsightsPage { facts: move facts, loading: .Ready } },
+        .InsightsFailed(error) => { s.insights.loading = .Failed(error) },
+        .EntryFailed { id, error } => if s.awaits(id) { s.detail = .Failed { id, error } },
+        .SaveFailed(error) => s.say("Moustache could not save the change. ${advice(error)}", .None, mut out),
+
+        .StartMeeting(mode) => out.push(.StartMeeting(mode)),
+        .StopMeeting => { s.call_end = .None; out.push(.StopMeeting) },
+        .MuteMeeting => if s.recording is .Some(_) { s.is_muted = true; out.push(.MuteMeeting) },
+        .UnmuteMeeting => { s.is_muted = false; out.push(.UnmuteMeeting) },
+        .ImportRecording => out.push(.ImportRecording),
+        .CancelImport => { s.import = .Idle; out.push(.CancelImport) },
+        .CloseImport => { s.import = .Idle },
+        .ImportIs(import) => { s.import = move import },
+        .ExportMeeting => if s.detail is .Meeting(m) {
+            out.push(.Export { name: "${file_name_of(meeting_title(m.record.summary))}.md", text: m.as_text() })
+        },
+        .MeetingStarted(id) => {
+            s.recording = .Some(id)
+            s.is_muted = false
+            s.go(.Meetings, mut out)
+            s.open(id, mut out)
+            s.load_lists(mut out)
+        },
+        .MeetingStopped => {
+            if s.recording is .Some(id) && s.awaits(id) { out.push(.LoadEntry(id)) }
+            s.recording = .None
+            s.is_muted = false
+            s.call_end = .None
+            s.load_lists(mut out)
+        },
+
+        .WordsLoaded { terms, snippets, rules } => {
+            s.words.terms = move terms
+            s.words.snippets = move snippets
+            s.words.rules = move rules
+            s.words.loading = .Ready
+        },
+        .WordsFailed(error) => { s.words.loading = .Failed(error) },
+
+        .Settings(settings) => { s.settings = settings.clone(); out.push(.SaveSettings(move settings)) },
+        .OpenSection(section) => {
+            s.stop_test(mut out)
+            s.settings_page.section = section
+            s.settings_page.menu = .None
+        },
+        .ToggleMenu(setting) => { s.settings_page.menu = if s.settings_page.menu == .Some(setting) { .None } else { .Some(setting) } },
+        .StartWithWindows => out.push(.StartWithWindows),
+        .StartsWithWindows(on) => { s.settings_page.starts_with_windows = on },
+        .RetryKey => { s.settings_page.key = .Working; out.push(.RetryKey) },
+        .KeyIs(key) => { s.settings_page.key = key },
+        .TestMicrophone => if s.settings_page.is_testing { s.stop_test(mut out) } else {
+            s.trial = Trial {}
+            s.settings_page.is_testing = true
+            out.push(.TestMicrophone)
+        },
+        .EditVoice(id) => for voice in s.settings_page.voices {
+            if voice.id == id { s.settings_page.renaming = .Some(VoiceDraft { id, name: voice.name.clone() }) }
+        },
+        .EditVoiceName(name) => if s.settings_page.renaming is .Some(draft) {
+            s.settings_page.renaming = .Some(VoiceDraft { id: draft.id, name: move name })
+        },
+        .SaveVoiceName => if std.mem.take(mut s.settings_page.renaming) is .Some(draft) {
+            let name = draft.name.trim()
+            if name.is_empty() { return out }
+            for voice in mut s.settings_page.voices { if voice.id == draft.id { voice.name = name.clone() } }
+            out.push(.RenameVoice { id: draft.id, name })
+        },
+        .CancelVoiceName => { s.settings_page.renaming = .None },
+        .DeleteVoice(id) => { s.settings_page.voices.retain { v => v.id != id }; out.push(.DeleteVoice(id)) },
+        .DeleteModel(part) => out.push(.DeleteModel(part)),
+        .InstalledAre(installed) => { s.settings_page.installed = installed },
+        .ConnectClaude => { s.settings_page.connection = .Connecting; out.push(.ConnectClaude) },
+        .DisconnectClaude => { s.settings_page.connection = .Connecting; out.push(.DisconnectClaude) },
+        .Minimize => out.push(.Minimize),
+        .Maximize => out.push(.Maximize),
+        .ConnectionIs(connection) => { s.settings_page.connection = connection },
+        .EnrollVoice => out.push(.EnrollVoice),
+        .Do(action) => out.push(.Help(action)),
+        .Microphones(names) => { s.settings_page.microphones = move names },
+        .Voices(voices) => { s.settings_page.voices = move voices },
+        .PrepareReport { dumps } => { s.settings_page.report = .Preparing { dumps }; out.push(.PrepareReport { dumps }) },
+        .ReportReady(text) => if s.settings_page.report is .Preparing { dumps } {
+            s.settings_page.report = .Preview { text: move text, dumps }
+        },
+        .SendReport => if s.settings_page.report is .Preview { dumps, .. } {
+            s.settings_page.report = .Sending
+            out.push(.SendReport { dumps })
+        },
+        .ReportSent(path) => { s.settings_page.report = .Sent { path: move path } },
+        .ReportFailed => { s.settings_page.report = .Failed },
+        .CloseReport => { s.settings_page.report = .Closed },
+
+        .LookForUpdate => out.push(.LookForUpdate),
+        .InstallUpdate => out.push(.InstallUpdate),
+        .UpdateIs(update) => { s.settings_page.update = move update },
+        .Download => { s.download = .Waiting; out.push(.Download) },
+        .DownloadIs(download) => { s.download = download },
+        .RunSetup => { s.stop_test(mut out); s.trial = Trial {}; s.go_setup(.Microphone, mut out) },
+        .SetupNext => s.go_setup(step_after(s.settings.setup), mut out),
+        .SetupBack => s.go_setup(step_before(s.settings.setup), mut out),
+        .EditTrial(text) => { s.trial.typed = move text },
+        .MicrophoneLevel(level) => if std.f32.is_finite(level) {
+            s.trial.level = level
+            s.trial.loudest = std.num.max(s.trial.loudest, level)
+        },
+        .KeyPressed => { s.trial.key_seen = true },
+        .FirstWords(text) => { s.trial.words = .Some(move text) },
+
+        other => if !s.update_meeting(other, mut out) { s.update_words(other, mut out) },
+    }
+    out
+}
+
+/// Does the requests of the window itself, and gives the others to the app.
+pub fn State.apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Vec<Request> {
+    let rest: Vec<Request> = []
+    for r in move s.update(move msg) {
+        match move r {
+            .Focus(id) => cmds.focus(id),
+            .Wait { ms, then } => cmds.after(std.time.millis(ms.to_i64()), then.message()),
+            other => rest.push(move other),
+        }
+    }
+    rest
+}
+
+fn Request.Later.message(l: Request.Later) -> Msg {
+    match l {
+        .Search { list, turn } => .SearchPause { list, turn },
+        .SaveNotes(turn) => .NotesPause(turn),
+        .CloseNote(turn) => .NoteTimeout(turn),
+        .Sway(turn) => .Sway(turn),
+        .NextCut(turn) => .NextCut(turn),
+    }
+}
+
+fn State.say(mut s: State, move text: str, move undo: Option<Undo>, mut out: Vec<Request>) {
+    s.note = .Some(Note { text, undo })
+    s.note_turn += 1
+    out.push(.Wait { ms: NOTE_MS, then: .CloseNote(s.note_turn) })
+}
+
+fn State.undo(mut s: State, mut out: Vec<Request>) {
+    let .Some(note) = std.mem.take(mut s.note) else { return }
+    let .Some(undo) = move note.undo else { return }
+    match move undo {
+        .Untrash(id) => { out.push(.Untrash(id)); s.load_lists(mut out) },
+        .Trash(id) => { out.push(.Trash(id)); s.load_lists(mut out) },
+        .Words { id, text } => s.set_words(id, move text, mut out),
+        .AiNotes(id) => { out.push(.UndoAiNotes(id)); out.push(.LoadEntry(id)) },
+        .Term(term) => { out.push(.SaveTerm(moustache.text.Term { id: 0, ..term })); out.push(.LoadWords) },
+        .Snippet(snippet) => { out.push(.SaveSnippet(moustache.text.Snippet { id: 0, ..snippet })); out.push(.LoadWords) },
+        .Rule(rule) => { out.push(.SaveRule(move rule)); out.push(.LoadWords) },
+    }
+}
+
+// The pages.
+
+fn State.go(mut s: State, page: Page, mut out: Vec<Request>) {
+    s.save_notes(mut out)
+    s.stop_test(mut out)
+    s.settings_page.menu = .None
+    // The menu always opens the short page.
+    s.settings_page.section = .Short
+    s.page = page
+    if page is .Insights { s.load_insights(mut out) }
+    if page is .Lab { s.lab = Lab { turn: s.lab.turn + 1 } }
+}
+
+/// The time of one picture while the moustache moves from side to side.
+const SWAY_MS: u64 = 90
+/// The part of the last sound that stays for one picture.
+const LOUD_STAYS: f32 = 0.72
+
+fn State.take_bar(mut s: State, move bar: moustache.Bar, mut out: Vec<Request>) {
+    let was_working = s.bar is .Working { .. }
+    s.loud = if bar is .Listening { level, .. } && std.f32.is_finite(level) { std.num.max(level, s.loud * LOUD_STAYS) } else { 0.0 }
+    s.bar = move bar
+    if s.bar is .Working { .. } && !was_working {
+        s.sway = 0
+        s.sway_turn += 1
+        if s.motion is .Full { out.push(.Wait { ms: SWAY_MS, then: .Sway(s.sway_turn) }) }
+    }
+}
+
+/// The microphone stays open only while the user looks at its level.
+fn State.stop_test(mut s: State, mut out: Vec<Request>) {
+    if !s.settings_page.is_testing { return }
+    s.settings_page.is_testing = false
+    out.push(.StopMicrophoneTest)
+}
+
+// The lists.
+
+fn State.load_lists(mut s: State, mut out: Vec<Request>) {
+    out.push(s.home.reload())
+    out.push(s.meetings.reload())
+    out.push(s.stats_request())
+}
+
+/// The numbers on the screen stay until the new ones come.
+fn State.load_insights(mut s: State, mut out: Vec<Request>) {
+    if !(s.insights.loading is .Ready) { s.insights.loading = .Waiting }
+    out.push(.LoadInsights { day_start: s.clock.day_start() })
+}
+
+fn State.stats_request(s: State) -> Request { .LoadStats { day_start: s.clock.day_start() } }
+
+fn State.with_list(mut s: State, list: moustache.store.Kind, change: |mut Timeline| -> () from { change }) {
+    match list { .Dictations => change(mut s.home), .Meetings => change(mut s.meetings) }
+}
+
+/// Asks for the first page again. The entries on the screen stay until the answer comes.
+fn Timeline.reload(mut t: Timeline) -> Request {
+    t.turn += 1
+    t.loading = .Waiting
+    t.has_more = false
+    t.request(.None)
+}
+
+fn Timeline.request(t: Timeline, after: Option<moustache.store.Cursor>) -> Request {
+    .LoadTimeline {
+        list: t.only
+        turn: t.turn
+        query: moustache.store.TimelineQuery { text: t.search.clone(), shelf: t.shelf, only: .Some(t.only), limit: PAGE_SIZE, after }
+    }
+}
+
+fn Timeline.load_more(mut t: Timeline) -> Option<Request> {
+    if !t.has_more || !(t.loading is .Ready) || t.entries.is_empty() { return .None }
+    t.turn += 1
+    t.loading = .Waiting
+    .Some(t.request(.Some(t.entries[t.entries.len() - 1].cursor())))
+}
+
+fn Timeline.take_page(mut t: Timeline, turn: u64, move entries: Vec<moustache.store.Entry>) {
+    if turn != t.turn { return }
+    let is_next = t.has_more
+    t.has_more = entries.len() == PAGE_SIZE && t.entries.len() + PAGE_SIZE < MOST_SHOWN
+    t.loading = .Ready
+    if is_next { for e in move entries { t.entries.push(move e) } } else { t.entries = move entries }
+}
+
+fn State.open(mut s: State, id: moustache.store.EntryId, mut out: Vec<Request>) {
+    if !s.awaits(id) { s.detail = .Opening(id) }
+    out.push(.LoadEntry(id))
+}
+
+/// Whether the right side shows this entry or waits for it. Any other answer is too late.
+fn State.awaits(s: State, id: moustache.store.EntryId) -> bool { s.detail.id() == .Some(id) }
+
+pub fn Detail.id(d: Detail) -> Option<moustache.store.EntryId> {
+    match d {
+        .Nothing => .None,
+        .Opening(id) => .Some(id),
+        .Meeting(m) => .Some(m.id),
+        .Failed { id, .. } => .Some(id),
+    }
+}
+
+/// Takes the entry off the screen.
+fn State.forget(mut s: State, id: moustache.store.EntryId, mut out: Vec<Request>) {
+    if s.awaits(id) { s.save_notes(mut out); s.detail = .Nothing }
+    if s.open_row == .Some(id) { s.open_row = .None }
+    s.home.entries.retain { e => e.id != id }
+    s.meetings.entries.retain { e => e.id != id }
+}
+
+fn State.use_heard(mut s: State, id: moustache.store.EntryId, mut out: Vec<Request>) {
+    let .Some(at) = s.home.entries.find_index({ e => e.id == id }) else { return }
+    let .Dictation(d) = s.home.entries[at].content else { return }
+    if d.heard == d.written { return }
+    let before = d.written.clone()
+    let heard = d.heard.clone()
+    s.set_words(id, move heard, mut out)
+    s.say("The words as heard are the final words now.", .Some(.Words { id, text: before }), mut out)
+}
+
+fn State.set_words(mut s: State, id: moustache.store.EntryId, move text: str, mut out: Vec<Request>) {
+    for entry in mut s.home.entries { if entry.id == id { entry = with_words(entry, text) } }
+    out.push(.SetWords { id, text })
+}
+
+/// A title as a file name that Windows accepts.
+pub fn file_name_of(title: str) -> str {
+    let out = title.clone()
+    for mark in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] { out = out.replace(mark, "-") }
+    let name = snippet(out, 80).trim()
+    if name.is_empty() { "Meeting" } else { name }
+}
+
+fn with_words(e: moustache.store.Entry, text: str) -> moustache.store.Entry {
+    let .Dictation(d) = e.content else { return e.clone() }
+    moustache.store.Entry { content: .Dictation(moustache.store.Dictation { written: text.clone(), ..d.clone() }), ..e.clone() }
+}
+
+fn State.leave_banner(mut s: State, mut out: Vec<Request>) {
+    let .Some(banner) = s.banners.try_remove(0) else { return }
+    if banner is .Crash { .. } { out.push(.DismissCrash) }
+}
+
+fn State.accept_banner(mut s: State, mut out: Vec<Request>) {
+    let .Some(banner) = s.banners.try_remove(0) else { return }
+    match banner {
+        .Crash { .. } => {
+            out.push(.DismissCrash)
+            s.go(.Settings, mut out)
+            s.settings_page.section = .Help
+            s.settings_page.report = .Preparing { dumps: false }
+            out.push(.PrepareReport { dumps: false })
+        },
+        .SavedAudio => out.push(.RecoverSavedAudio),
+        .CallOffer { .. } => out.push(.StartMeeting(.OnlineCall)),
+        .Update { .. } => out.push(.InstallUpdate),
+    }
+}
+
+// Setup.
+
+fn State.go_setup(mut s: State, step: moustache.store.SetupStep, mut out: Vec<Request>) {
+    if s.settings.setup is .Microphone { out.push(.StopMicrophoneTest) }
+    s.settings.setup = step
+    if step is .Microphone { out.push(.TestMicrophone) }
+    out.push(.SaveSettings(s.settings.clone()))
+}
+
+fn step_after(step: moustache.store.SetupStep) -> moustache.store.SetupStep {
+    match step { .Microphone => .Key, .Key => .FirstDictation, .FirstDictation | .Finished => .Finished }
+}
+
+fn step_before(step: moustache.store.SetupStep) -> moustache.store.SetupStep {
+    match step { .Microphone | .Key => .Microphone, .FirstDictation => .Key, .Finished => .Finished }
+}
+
+/// What the user can do about a store error.
+pub fn advice(e: moustache.store.Error) -> str {
+    match e {
+        .Busy => "Another copy of Moustache uses the data. Close it and try again."
+        .DiskFull => "The disk is full. Free some space and try again."
+        .Disk => "Windows cannot read or write the data file. Try again."
+        .Damaged => "The data file is damaged. Copy the diagnostics in Settings, Help and data."
+        .NewerVersion => "A newer version of Moustache wrote the data. Install that version."
+        .OlderVersion => "Start Moustache 2.4.9 one time to update the data."
+        .NotFound => "This entry is not there any more."
+        .Empty => "Type a text first."
+        .Rejected => "Moustache has a defect. Copy the diagnostics in Settings, Help and data."
+    }
+}

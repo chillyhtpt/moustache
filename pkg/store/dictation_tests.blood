@@ -1,0 +1,93 @@
+namespace moustache.store
+
+test "the words as heard stay after the AI step" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("um hello team we need to deploy"), at(10))?
+        assert dictation(id)?.written == "um hello team we need to deploy"
+        assert dictation(id)?.polish is .None
+        Store.finish_polish(id, "Hello team, we need to deploy.", .Applied, 410)?
+        let after = dictation(id)?
+        assert after.heard == "um hello team we need to deploy"
+        assert after.written == "Hello team, we need to deploy."
+        assert after.polish == .Some(.Applied)
+        assert after.polish_ms == 410
+    }
+}
+
+test "a search finds the words of the AI step" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("deploy cooper netties"), at(10))?
+        Store.finish_polish(id, "Deploy Kubernetes", .Applied, 5)?
+        assert shown(Store.timeline(find("kubernetes"))?) == ["Deploy Kubernetes"]
+        assert shown(Store.timeline(find("cooper"))?) == ["Deploy Kubernetes"]
+    }
+}
+
+test "every reason for plain words survives the file" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let reasons: [moustache.Unpolished; 5] = [.TurnedOff, .TooSlow, .StillLoading, .RejectedAnswer, .EngineFailed]
+        for why in reasons {
+            let id = Store.add_dictation(spoken("hello"), at(10))?
+            Store.finish_polish(id, "hello", .Skipped(why), 0)?
+            assert dictation(id)?.polish == .Some(.Skipped(why))
+        }
+    }
+}
+
+test "new final words keep the words as heard and the result of the AI step" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("um hello"), at(10))?
+        Store.finish_polish(id, "Hello.", .Applied, 40)?
+        Store.set_written(id, "um hello")?
+        assert dictation(id)?.written == "um hello"
+        assert dictation(id)?.heard == "um hello"
+        assert dictation(id)?.polish == .Some(.Applied)
+        assert dictation(id)?.polish_ms == 40
+    }
+}
+
+test "a dictation keeps all its details" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(NewDictation {
+            app: "chrome.exe", domain: .Some("mail.example.com"), started_by: .HandsFree, engine: .Parakeet,
+            language: .Some("nl"), heard: "goedemorgen", written: "Goedemorgen", audio_ms: 900, recognize_ms: 70,
+        }, at(10))?
+        Store.finish_delivery(id, .CopiedOnly, 12)?
+        assert dictation(id)? == Dictation {
+            app: "chrome.exe", domain: .Some("mail.example.com"), started_by: .HandsFree, engine: .Some(.Parakeet),
+            language: .Some("nl"), heard: "goedemorgen", written: "Goedemorgen", polish: .None, delivery: .Some(.CopiedOnly),
+            audio_ms: 900, recognize_ms: 70, polish_ms: 0, paste_ms: 12,
+        }
+    }
+}
+
+test "a change of an unknown dictation is an error" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        assert (try Store.finish_polish(EntryId { raw: 9 }, "x", .Applied, 1)) is .Err(.NotFound)
+        assert (try Store.finish_delivery(EntryId { raw: 9 }, .Pasted, 1)) is .Err(.NotFound)
+    }
+}
+
+test "the numbers count the words that the user got" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let old = Store.add_dictation(spoken("deploy cooper netties"), at(10))?
+        Store.finish_polish(old, "Deploy Kubernetes", .Applied, 5)?
+        assert Store.stats(at(0))? == Stats { words_today: 2, words_total: 2, dictations_total: 1, seconds_saved: 2 }
+        assert Store.stats(at(11))?.words_today == 0
+    }
+}
+
+test "the numbers do not count the trash" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let id = Store.add_dictation(spoken("one two"), at(10))?
+        Store.move_to_trash(id, at(20))?
+        assert Store.stats(at(0))? == Stats { words_today: 0, words_total: 0, dictations_total: 0, seconds_saved: 0 }
+    }
+}
+
+test "words are counted in each script" {
+    assert spoken_words("Hello, world!") == 2
+    assert spoken_words("我们明天开会") == 6
+    assert spoken_words("Olá, tudo bem? Ja hoor.") == 5
+    assert spoken_words("  - ") == 0
+}

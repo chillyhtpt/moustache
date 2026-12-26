@@ -1,0 +1,141 @@
+/// The timing rules of the dictation key. All times are milliseconds after the first press.
+namespace moustache.flow
+
+priv fn at(ms: u64) -> std.time.Instant { std.time.Instant { ns: ms * 1_000_000 } }
+
+priv fn short_press(mut g: Gestures) -> u64 {
+    let _ = g.handle(.Down, at(0))
+    let _ = g.handle(.Up, at(80))
+    let .AwaitingSecondPress(token) = g.phase_now() else { return 0 }
+    token
+}
+
+priv fn hands_free(mut g: Gestures, gap: u64) {
+    let _ = short_press(mut g)
+    let _ = g.handle(.Down, at(80 + gap))
+    let _ = g.handle(.Up, at(130 + gap))
+}
+
+test "a 600 ms hold starts on press and finishes on release" {
+    let g = Gestures.new(GestureOptions {})
+    assert g.handle(.Down, at(0)) == .Some(.Start(.Hold))
+    assert g.handle(.Up, at(600)) == .Some(.Finish)
+    assert g.phase_now() == .Idle
+}
+
+test "a hold of exactly the limit is push-to-talk" {
+    let g = Gestures.new(GestureOptions {})
+    let _ = g.handle(.Down, at(0))
+    assert g.handle(.Up, at(250)) == .Some(.Finish)
+}
+
+test "a second dictation can start immediately after the first" {
+    let g = Gestures.new(GestureOptions {})
+    let _ = g.handle(.Down, at(0))
+    let _ = g.handle(.Up, at(600))
+    assert g.handle(.Down, at(601)) == .Some(.Start(.Hold))
+}
+
+test "one short press waits for the second press and then discards the recording" {
+    let g = Gestures.new(GestureOptions {})
+    let _ = g.handle(.Down, at(0))
+    assert g.handle(.Up, at(80)) == .Some(.ArmDoublePress { token: 1, after: std.time.millis(420) })
+    assert g.handle(.DoublePressElapsed(1), at(520)) == .Some(.Discard(.Ignore))
+    assert g.phase_now() == .Idle
+}
+
+test "one short press can pass to Windows" {
+    let g = Gestures.new(GestureOptions { short_press: .PassToWindows })
+    let token = short_press(mut g)
+    assert g.handle(.DoublePressElapsed(token), at(520)) == .Some(.Discard(.PassToWindows))
+}
+
+test "an old double-press timer has no effect" {
+    let g = Gestures.new(GestureOptions {})
+    let old = short_press(mut g)
+    let _ = g.handle(.DoublePressElapsed(old), at(520))
+    let _ = short_press(mut g)
+    assert g.handle(.DoublePressElapsed(old), at(530)) == .None
+}
+
+test "fast and medium double presses keep the recording open" {
+    for gap in [120u64, 350] {
+        let g = Gestures.new(GestureOptions {})
+        let _ = short_press(mut g)
+        assert g.handle(.Down, at(80 + gap)) == .Some(.KeepOpen)
+        assert g.handle(.Up, at(130 + gap)) == .None
+        assert g.phase_now() == .HandsFree
+    }
+}
+
+test "a press and a stop each finish a hands-free recording" {
+    for gap in [120u64, 350] {
+        for stop in [KeyInput.Down, KeyInput.Stop] {
+            let g = Gestures.new(GestureOptions {})
+            hands_free(mut g, gap)
+            assert g.handle(stop, at(4_000)) == .Some(.Finish)
+            assert g.phase_now() == .Idle
+        }
+    }
+}
+
+test "key repeat does not extend a short press" {
+    let g = Gestures.new(GestureOptions {})
+    let _ = g.handle(.Down, at(0))
+    for i in 1..=20u64 {
+        assert g.handle(.Down, at(i * 7)) == .None
+    }
+    assert g.handle(.Up, at(160)) is .Some(.ArmDoublePress { .. })
+}
+
+test "key repeat does not stop a hands-free recording" {
+    let g = Gestures.new(GestureOptions {})
+    let _ = short_press(mut g)
+    let _ = g.handle(.Down, at(280))
+    for i in 1..=10u64 {
+        assert g.handle(.Down, at(280 + i * 10)) == .None
+    }
+    assert g.phase_now() == .HandsFree
+}
+
+test "a click on the bar starts hands-free and a second click stops it" {
+    let g = Gestures.new(GestureOptions {})
+    assert g.handle(.BarStart, at(0)) == .Some(.Start(.HandsFree))
+    assert g.handle(.BarStart, at(1)) == .None
+    assert g.handle(.Stop, at(2_000)) == .Some(.Finish)
+}
+
+test "a cancel stops each open gesture" {
+    let holding = Gestures.new(GestureOptions {})
+    let _ = holding.handle(.Down, at(0))
+    assert holding.handle(.Cancel, at(100)) == .Some(.Cancel)
+    let waiting = Gestures.new(GestureOptions {})
+    let _ = short_press(mut waiting)
+    assert waiting.handle(.Cancel, at(100)) == .Some(.Cancel)
+    let open = Gestures.new(GestureOptions {})
+    hands_free(mut open, 120)
+    assert open.handle(.Cancel, at(900)) == .Some(.Cancel)
+}
+
+test "key repeat after a cancel does not start a new recording" {
+    let g = Gestures.new(GestureOptions {})
+    let _ = g.handle(.Down, at(0))
+    let _ = g.handle(.Cancel, at(300))
+    assert g.handle(.Down, at(330)) == .None
+    assert g.handle(.Up, at(400)) == .None
+    assert g.handle(.Down, at(500)) == .Some(.Start(.Hold))
+}
+
+test "a resume frees a key that is stuck down" {
+    let g = Gestures.new(GestureOptions {})
+    let _ = g.handle(.Down, at(0))
+    assert g.handle(.Resumed, at(9_000)) == .Some(.Cancel)
+    assert g.handle(.Down, at(9_100)) == .Some(.Start(.Hold))
+}
+
+test "a resume keeps a hands-free recording open" {
+    let g = Gestures.new(GestureOptions {})
+    hands_free(mut g, 120)
+    assert g.handle(.Resumed, at(9_000)) == .None
+    assert g.phase_now() == .HandsFree
+}

@@ -1,0 +1,105 @@
+/// Joins the texts of consecutive audio windows. Two windows share about 0.2 s of audio, so the
+/// words at the seam can be there twice, and the recognizer ends each window like a sentence.
+namespace moustache.text
+
+/// The recognizer repeats at most this many words at a seam.
+priv const MAX_SEAM_WORDS: u64 = 3
+/// After a pause, one equal word is a coincidence when it is shorter than this.
+priv const MIN_REPEATED_CHARS: u64 = 4
+
+/// Why the audio was cut at the end of a window.
+@derive(Copy, Eq, Show)
+pub enum Seam { Pause, MidThought }
+
+@derive(Eq)
+pub struct Window { pub text: str, pub end: Seam }
+
+/// The text so far. Add each window when its words arrive.
+@derive(Eq)
+pub struct Transcript { pub text: str = "", pub end: Seam = .Pause }
+
+/// The text of all windows in order.
+pub fn join_windows(windows: [Window]) -> str {
+    let t = Transcript {}
+    for w in windows { t.add(w) }
+    t.text
+}
+
+/// Adds the words of `window` without the words that the last window already has. This can also
+/// remove the period and the capital that the cut put inside a sentence.
+pub fn Transcript.add(mut t: Transcript, window: Window) {
+    let spans = words(window.text)
+    if spans.is_empty() { return }
+    let repeated = repeated_words(t, window.text, spans)
+    let goes_on = repeated < spans.len() || window.end is .MidThought
+    if repeated > 0 && ((t.end is .MidThought && goes_on) || !window.text[0..spans[repeated - 1].to].ends_with(".")) {
+        drop_cut_period(mut t.text)
+    }
+    if repeated < spans.len() {
+        let next = window.text[spans[repeated].from..spans[spans.len() - 1].to].clone()
+        let first = text_at(next, words(next)[0])
+        if t.end is .MidThought && (is_continuation(first) || is_connector(last_word(t.text))) {
+            drop_cut_period(mut t.text)
+        }
+        if !t.text.is_empty() {
+            if !closes_clause(t.text) && belongs_inside(first, last_word(t.text)) { next = uncapitalized(next) }
+            t.text.push(" ")
+        }
+        t.text.push(next)
+    }
+    t.end = window.end
+}
+
+/// How many words at the start of the window repeat the end of the transcript.
+priv fn repeated_words(t: Transcript, text: str, spans: [Span]) -> u64 {
+    let before = words(t.text)
+    let most = std.num.min(MAX_SEAM_WORDS, std.num.min(before.len(), spans.len()))
+    for fewer in 0..most {
+        let n = most - fewer
+        let tail = [text_at(t.text, span) for span in before[before.len() - n..before.len()]]
+        let head = [text_at(text, span) for span in spans[0..n]]
+        if !same_words(tail, head) { continue }
+        if n == 1 && t.end is .Pause && count_chars(bare(tail[0])) < MIN_REPEATED_CHARS { continue }
+        return n
+    }
+    0
+}
+
+priv fn same_words(a: [str], b: [str]) -> bool {
+    for i in 0..a.len() {
+        let word = bare(a[i])
+        if word.is_empty() || !word.eq_fold(bare(b[i])) { return false }
+    }
+    true
+}
+
+priv fn text_at(text: str, span: Span) -> str { text[span.from..span.to].clone() }
+
+priv fn last_word(text: str) -> str {
+    let spans = words(text)
+    if spans.is_empty() { "" } else { text_at(text, spans[spans.len() - 1]) }
+}
+
+/// Removes a period after a small letter. "etc..." and "B.V." keep theirs.
+priv fn drop_cut_period(mut text: str) {
+    if !text.ends_with(".") || text.ends_with("..") { return }
+    let end = text.len() - 1
+    if char_before(text, end) is .Some(c) && is_lower(c) { text = text[0..end].clone() }
+}
+
+priv fn closes_clause(text: str) -> bool { ends_sentence(text) || text.ends_with(":") }
+
+/// Whether `word` needs no capital after `previous`. A name after "to" keeps its capital.
+priv fn belongs_inside(word: str, previous: str) -> bool {
+    is_continuation(word) || (is_connector(previous) && is_common_word(bare(word)))
+}
+
+/// `text` with a small first letter, when the first word has no other capitals: "SSL" stays.
+priv fn uncapitalized(text: str) -> str {
+    let first = text.decode_char(0)
+    let rest: view str = text[first.len..words(text)[0].to]
+    if has_capital(rest) { return text.clone() }
+    let out = std.text.from_scalar(std.text.lower_char(first.c))
+    out.push(text[first.len..text.len()])
+    out
+}

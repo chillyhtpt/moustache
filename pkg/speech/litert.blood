@@ -1,0 +1,100 @@
+/// The LiteRT-LM 0.21.0 C API, called directly. Only `gemma_engine.blood` uses this file.
+///
+/// The library's rule: calls on one engine or conversation never overlap. The stream callback runs on a
+/// thread of the library, copies its chunk and returns.
+namespace moustache.speech
+
+/// An object that the library owns. It is never null: a null in a call or an answer stops the program, so
+/// each place where the library can give null is an `Option`.
+@derive(Copy)
+@repr(transparent)
+pub struct Handle { priv raw: u64 }
+
+priv const STATUS_OK: i32 = 0
+priv const STATUS_CANCELLED: i32 = 1
+priv const STATUS_BAD_ARGUMENT: i32 = 3
+priv const STATUS_INTERNAL: i32 = 13
+/// The library writes nothing to stderr. Its log could contain the prompt.
+priv const LOG_SILENT: i32 = 1_000
+/// Always takes the most probable token.
+priv const SAMPLER_GREEDY: i32 = 3
+
+/// The app provides it at its root. Only this package calls it.
+pub shareable extern service LiteRt {
+    fn log_level(level: i32) -> i32 = "litert_lm_set_min_log_level"
+    fn version(mut major: i32, mut minor: i32, mut patch: i32) -> i32 = "litert_lm_get_api_version"
+    fn last_error() -> Option<std.ffi.CStr> = "litert_lm_get_last_error_message"
+
+    fn settings_create(model: std.ffi.CStr, main: std.ffi.CStr, vision: Option<std.ffi.CStr>, audio: Option<std.ffi.CStr>, mut out: Option<Handle>) -> i32 = "litert_lm_engine_settings_create"
+    fn settings_max_tokens(settings: Handle, count: i32) -> i32 = "litert_lm_engine_settings_set_max_num_tokens"
+    fn settings_cache_dir(settings: Handle, dir: std.ffi.CStr) -> i32 = "litert_lm_engine_settings_set_cache_dir"
+    fn settings_delete(settings: Handle) = "litert_lm_engine_settings_delete"
+
+    fn engine_create(settings: Handle, mut out: Option<Handle>) -> i32 = "litert_lm_engine_create"
+    fn engine_delete(engine: Handle) = "litert_lm_engine_delete"
+
+    fn sampler_create(kind: i32, mut out: Option<Handle>) -> i32 = "litert_lm_sampler_params_create"
+    fn sampler_delete(sampler: Handle) = "litert_lm_sampler_params_delete"
+
+    fn session_create(mut out: Option<Handle>) -> i32 = "litert_lm_session_config_create"
+    fn session_max_output(session: Handle, tokens: i32) -> i32 = "litert_lm_session_config_set_max_output_tokens"
+    fn session_sampler(session: Handle, sampler: Handle) -> i32 = "litert_lm_session_config_set_sampler_params"
+    fn session_delete(session: Handle) = "litert_lm_session_config_delete"
+
+    fn thinking_create(mut out: Option<Handle>) -> i32 = "litert_lm_thinking_config_create"
+    fn thinking_enable(thinking: Handle, on: bool) -> i32 = "litert_lm_thinking_config_set_enable_thinking"
+    fn thinking_delete(thinking: Handle) = "litert_lm_thinking_config_delete"
+
+    fn config_create(mut out: Option<Handle>) -> i32 = "litert_lm_conversation_config_create"
+    fn config_session(config: Handle, session: Handle) -> i32 = "litert_lm_conversation_config_set_session_config"
+    fn config_thinking(config: Handle, thinking: Handle) -> i32 = "litert_lm_conversation_config_set_thinking_config"
+    fn config_delete(config: Handle) = "litert_lm_conversation_config_delete"
+
+    fn conversation_create(engine: Handle, config: Handle, mut out: Option<Handle>) -> i32 = "litert_lm_conversation_create"
+    fn conversation_send(conversation: Handle, message: std.ffi.CStr, context: Option<std.ffi.CStr>, options: Option<Handle>, callback: std.ffi.CFn<fn(u64, Chunk) -> ()>, data: u64) -> i32 = "litert_lm_conversation_send_message_stream"
+    fn conversation_cancel(conversation: Handle) -> i32 = "litert_lm_conversation_cancel_process"
+    fn conversation_wait(conversation: Handle) -> i32 = "litert_lm_conversation_wait_until_done"
+    fn conversation_delete(conversation: Handle) = "litert_lm_conversation_delete"
+
+    fn chunk_text(chunk: Chunk, mut out: Option<std.ffi.CStr>) -> i32 = "litert_lm_stream_chunk_get_text"
+    fn chunk_final(chunk: Chunk, mut out: bool) -> i32 = "litert_lm_stream_chunk_is_final"
+    fn chunk_error(chunk: Chunk, mut out: Option<std.ffi.CStr>) -> i32 = "litert_lm_stream_chunk_get_error"
+    fn chunk_status(chunk: Chunk, mut out: i32) -> i32 = "litert_lm_stream_chunk_get_status_code"
+    @c_symbol("moustache_speech_on_chunk") fn on_chunk_entry() -> std.ffi.CFn<fn(u64, Chunk) -> ()>
+}
+
+/// One piece of an answer. The library owns it, and only during the callback.
+@derive(Copy)
+@repr(transparent)
+pub struct Chunk { priv raw: u64 }
+
+/// What the callback copies out of a chunk.
+@derive(Eq)
+priv enum Piece { Text(str), Done, Stopped { status: i32, detail: str } }
+
+/// Runs on a thread of the library. `inbox` is a `std.hot` handle for the sink of the waiting call.
+@c_fn("moustache_speech_on_chunk")
+pub fn on_chunk(inbox: u64, chunk: Chunk) {
+    provide { LiteRt } {
+        let piece = read_chunk(chunk)
+        let _ = std.hot.try_with_box<std.sync.Sink<Piece>, ()>(inbox) { sink => let _ = sink.send(move piece) }
+    }
+}
+
+priv fn read_chunk(chunk: Chunk) -> Piece needs { LiteRt } {
+    let status: i32 = STATUS_OK
+    let _ = LiteRt.chunk_status(chunk, mut status)
+    let error: Option<std.ffi.CStr> = .None
+    let _ = LiteRt.chunk_error(chunk, mut error)
+    if status != STATUS_OK || error is .Some(_) { return .Stopped { status, detail: text_of(error) } }
+    let last = false
+    let _ = LiteRt.chunk_final(chunk, mut last)
+    if last { return .Done }
+    let text: Option<std.ffi.CStr> = .None
+    let _ = LiteRt.chunk_text(chunk, mut text)
+    .Text(text_of(text))
+}
+
+priv fn text_of(text: Option<std.ffi.CStr>) -> str {
+    match text { .Some(t) => t.to_str() ?? "", .None => "" }
+}

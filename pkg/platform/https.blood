@@ -1,0 +1,55 @@
+/// The parts of an HTTPS download that need no network.
+namespace moustache.platform
+
+@derive(Eq)
+pub struct HttpsAddress { pub host: str, pub port: u16, pub path: str }
+
+/// The address is not a complete `https` address. (`ERROR_WINHTTP_INVALID_URL`)
+pub const BAD_ADDRESS: i32 = 12_005
+
+/// Only `https`. The part after `#` stays here.
+pub fn HttpsAddress.of(url: str) -> HttpsAddress fails { moustache.FetchError } {
+    let rest = std.text.strip_prefix(url, "https://") catch { NotFound => fail .Failed(BAD_ADDRESS) }
+    let end = rest.len()
+    for i in 0..rest.len() { if "/?#".contains(rest[i..i + 1]) {
+        end = i
+        break
+    } }
+    let server = rest[0..end].clone()
+    if server.is_empty() || server.contains("@") { fail .Failed(BAD_ADDRESS) }
+    let whole = rest[end..rest.len()]
+    let hash = std.text.find(whole, "#") catch { NotFound => whole.len() }
+    let path = whole[0..hash]
+    let (host, port) = split_port(server)?
+    HttpsAddress { host, port, path: if path.starts_with("/") { path.clone() } else { "/$path" } }
+}
+
+priv fn split_port(server: str) -> (str, u16) from {} fails { moustache.FetchError } {
+    let colon = std.text.rfind(server, ":") catch { NotFound => return (server.clone(), 443) }
+    let port = std.num.parse_u16(server[colon + 1..server.len()]) catch { _ => fail .Failed(BAD_ADDRESS) }
+    if colon == 0 || port == 0 { fail .Failed(BAD_ADDRESS) }
+    (server[0..colon].clone(), port)
+}
+
+/// The request header that continues a download. Empty for a download from the start.
+pub fn range_header(from: u64) -> str { if from == 0 { "" } else { "Range: bytes=$from-\r\n" } }
+
+/// Where the body starts, from the HTTP status.
+pub fn body_start(status: u64, from: u64) -> u64 fails { moustache.FetchError } {
+    match status {
+        200 => 0,
+        206 => from,
+        _ => fail .Refused { status },
+    }
+}
+
+/// Names a WinHTTP error code.
+pub fn http_error(code: u32) -> moustache.FetchError {
+    match code {
+        // Timeout, name not resolved, cannot connect.
+        12_002 | 12_007 | 12_029 => .Offline,
+        // Connection error, invalid server response.
+        12_030 | 12_152 => .Interrupted,
+        _ => .Failed { code: code.to_i32() },
+    }
+}

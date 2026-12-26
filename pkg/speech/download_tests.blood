@@ -1,0 +1,119 @@
+namespace moustache.speech
+
+priv const HELLO_HASH: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+/// A model with one file that contains "hello".
+priv fn hello_model(sha256: str) -> Vec<ModelFile> {
+    [ModelFile { model: .Gemma, name: "hello.bin", url: "https://example.test/hello.bin", size: 5, sha256: sha256.clone() }]
+}
+
+priv const HELLO_PATH: str = "/models/gemma-4-e2b-litert-lm/hello.bin"
+priv const HELLO_PART: str = "/models/gemma-4-e2b-litert-lm/hello.bin.part"
+
+priv fn hello() -> Vec<u8> { std.bytes.of_str("hello") }
+
+/// Leaves the first bytes of an earlier download.
+priv fn leave_part(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/models/gemma-4-e2b-litert-lm")?
+    std.sys.Fs.write(HELLO_PART, std.bytes.of_str(text))?
+}
+
+priv fn install_hello() -> Vec<u64> needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } fails { InstallError } {
+    let seen: Vec<u64> = []
+    install(hello_model(HELLO_HASH), "/models") { p => seen.push(p.done) }?
+    seen
+}
+
+test "a download is checked and gets its final name" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .Normal) } {
+        assert !is_installed(hello_model(HELLO_HASH), "/models")
+        assert install_hello()? == [4, 5, 5]
+        assert std.sys.Fs.read_text(HELLO_PATH)? == "hello"
+        assert !std.sys.Fs.exists(HELLO_PART)?
+        assert is_installed(hello_model(HELLO_HASH), "/models")
+    }
+}
+
+test "a download continues after the part that is there" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .Normal) } {
+        leave_part("hel")?
+        assert install_hello()? == [5, 5]
+        assert std.sys.Fs.read_text(HELLO_PATH)? == "hello"
+    }
+}
+
+test "a download starts again when the server cannot continue" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .NoResume) } {
+        leave_part("hel")?
+        assert install_hello()? == [4, 5, 5]
+        assert std.sys.Fs.read_text(HELLO_PATH)? == "hello"
+    }
+}
+
+test "a lost connection keeps the part for the next time" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .BreaksAfter { bytes: 4 }) } {
+        assert (try install_hello()) is .Err(.Network(.Interrupted))
+        assert std.sys.Fs.read_text(HELLO_PART)? == "hell"
+        assert install_hello()? == [5, 5]
+    }
+}
+
+test "a complete part is only checked" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .Offline) } {
+        leave_part("hello")?
+        assert install_hello()? == [5]
+        assert std.sys.Fs.exists(HELLO_PATH)?
+    }
+}
+
+test "a damaged part is deleted" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .Normal) } {
+        leave_part("HEL")?
+        assert (try install_hello()) is .Err(.WrongContent)
+        assert !std.sys.Fs.exists(HELLO_PART)?
+        assert !std.sys.Fs.exists(HELLO_PATH)?
+    }
+}
+
+test "a body that is too long is refused" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(std.bytes.of_str("hello world"), .Normal) } {
+        assert (try install_hello()) is .Err(.WrongContent)
+        assert !std.sys.Fs.exists(HELLO_PATH)?
+    }
+}
+
+test "an installed file with other content is downloaded again" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .Normal) } {
+        std.sys.Fs.make_dir_all("/models/gemma-4-e2b-litert-lm")?
+        std.sys.Fs.write(HELLO_PATH, std.bytes.of_str("jello"))?
+        let _ = install_hello()?
+        assert std.sys.Fs.read_text(HELLO_PATH)? == "hello"
+    }
+}
+
+test "without a network the user gets a clear error" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .Offline) } {
+        assert (try install_hello()) is .Err(.Network(.Offline))
+    }
+}
+
+test "uninstall deletes the file and its part" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .Normal) } {
+        let _ = install_hello()?
+        leave_part("he")?
+        uninstall(hello_model(HELLO_HASH), "/models")?
+        assert !std.sys.Fs.exists(HELLO_PATH)?
+        assert !std.sys.Fs.exists(HELLO_PART)?
+    }
+}
+
+test "a cancelled task stops the download and keeps the part" {
+    provide { std.sys.MemFs, moustache.Sha256.InBlood, moustache.Fetch.Memory(hello(), .Normal), std.tasks.PoolTasks } {
+        leave_part("he")?
+        scope {
+            std.tasks.scope_token().cancel()
+            assert (try install_hello()) is .Err(.Cancelled)
+        }
+        assert std.sys.Fs.read_text(HELLO_PART)? == "he"
+    }
+}

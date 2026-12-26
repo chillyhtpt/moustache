@@ -1,0 +1,120 @@
+/// The dictionary and the snippets of the user.
+namespace moustache.ui
+
+/// Shows why the words are not here. `false` when they are.
+fn draw_words_state(s: State, mut v: ui.View<Msg>, p: Palette) -> bool {
+    if s.words.loading is .Failed(error) {
+        state_text(mut v, p, "words failed", "Moustache cannot read your words", advice(error))
+        button(mut v, p, "words again", "Try again", .Quiet, .Reload)
+        return true
+    }
+    false
+}
+
+fn draw_dictionary(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let w = s.words.clone()
+    page(mut v, p, "dictionary", "", "") { mut v =>
+        back_to(mut v, p, .Settings)
+        name_of_page(mut v, p, "Dictionary", "Names and words that Moustache must spell your way.")
+        if draw_words_state(s, mut v, p) { return }
+        panel(mut v, p, "add") { mut v =>
+            v.row("fields", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                v.col("text", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    entry(mut v, p, "term", "Write it this way", w.term.text, |move text| .EditTerm(move text))
+                    v.on_key(.Enter, ui.Mods {}, .SaveTerm)
+                }
+                v.col("sound", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    entry(mut v, p, "misheard", "When Moustache hears this (optional)", w.term.misheard, |move text| .EditMisheard(move text))
+                    v.on_key(.Enter, ui.Mods {}, .SaveTerm)
+                }
+            }
+            v.row("actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                button(mut v, p, "save", if w.term.id == 0 { "Add the term" } else { "Save the term" }, .Primary, .SaveTerm)
+                if w.term.id != 0 { button(mut v, p, "cancel", "Cancel", .Bare, .ClearTerm) }
+                v.space()
+                button(mut v, p, "import", "Import a list", .Quiet, .ImportTerms)
+                button(mut v, p, "suggest", "Suggest from meetings", .Quiet, .SuggestTerms)
+            }
+        }
+        if !w.suggested.is_empty() {
+            panel(mut v, p, "suggested") { mut v =>
+                about(mut v, p, "From your last meetings", "Select a word to add it.")
+                choices(mut v, p, "words", [Choice { key: word.clone(), label: word.clone(), is_chosen: false, msg: .AddSuggested(word.clone()) } for word in w.suggested], 4)
+            }
+        }
+        v.row("find", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            line(mut v, "count", if w.terms.len() == 1 { "1 term" } else { "${w.terms.len()} terms" }, p.text, display(19.0))
+            v.space()
+            v.row("box", ui.Box { w: .Fixed(260.0) }) { mut v => plain_field(mut v, p, "search", "Search in terms", w.search, |move text| .SearchTerms(move text)) }
+        }
+        let shown = w.found_terms()
+        if shown.is_empty() {
+            state_text(mut v, p, "empty", if w.terms.is_empty() { "There are no terms yet" } else { "Nothing found" }, "Add names of persons, products and projects.")
+            return
+        }
+        panel(mut v, p, "terms") { mut v => for term in shown { draw_term(mut v, p, term) } }
+    }
+}
+
+/// The terms with the text of the search, at most `MOST_SHOWN`.
+pub fn WordsPage.found_terms(w: WordsPage) -> Vec<moustache.text.Term> {
+    let wanted = w.search.trim().lower()
+    let out = [t.clone() for t in w.terms if wanted.is_empty() || t.text.lower().contains(wanted) || (t.misheard.clone() ?? "").lower().contains(wanted)]
+    out.truncate(std.num.min(out.len(), MOST_SHOWN))
+    out
+}
+
+fn draw_term(mut v: ui.View<Msg>, p: Palette, term: moustache.text.Term) {
+    v.row_at("term", term.id.to_u64(), ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.col("about", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            para(mut v, "text", term.text, p.text, strong(15.0))
+            if term.misheard is .Some(heard) { para(mut v, "heard", "for \"$heard\"", p.muted, plain(13.5)) }
+        }
+        if term.uses > 0 { line(mut v, "uses", "used ${term.uses} times", p.muted, plain(13.5)) }
+        small(mut v, p, "pin", if term.pinned { "Unpin" } else { "Pin" }, term.text, .PinTerm(term.id))
+        small(mut v, p, "change", "Edit", term.text, .ChangeTerm(term.id))
+        small(mut v, p, "delete", "Delete", term.text, .DeleteTerm(term.id))
+    }
+}
+
+fn draw_snippets(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let w = s.words.clone()
+    page(mut v, p, "snippets", "", "") { mut v =>
+        back_to(mut v, p, .Settings)
+        name_of_page(mut v, p, "Snippets", "Say a few words, and Moustache types the complete text.")
+        if draw_words_state(s, mut v, p) { return }
+        panel(mut v, p, "write") { mut v =>
+            entry(mut v, p, "trigger", "When you say", w.snippet.trigger, |move text| .EditTrigger(move text))
+            line(mut v, "types", "Moustache types. Press Enter for a new line.", p.muted, plain(13.5))
+            for at in 0..w.snippet.lines.len() {
+                v.col_at("line", at, ui.Box { w: .Fill }) { mut v =>
+                    plain_field(mut v, p, "expansion", if at == 0 { "Text" } else { "Line ${at + 1}" }, w.snippet.lines[at], |move text| .EditExpansion { at, text: move text })
+                    v.on_key(.Enter, ui.Mods {}, .NextExpansion { at })
+                }
+            }
+            v.row("actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                button(mut v, p, "save", if w.snippet.id == 0 { "Add the snippet" } else { "Save the snippet" }, .Primary, .SaveSnippet)
+                if w.snippet.id != 0 { button(mut v, p, "cancel", "Cancel", .Bare, .ClearSnippet) }
+                v.space()
+                button(mut v, p, "date", "Insert date", .Quiet, .InsertField("{{date}}"))
+                button(mut v, p, "time", "Insert time", .Quiet, .InsertField("{{time}}"))
+                button(mut v, p, "clipboard", "Insert clipboard", .Quiet, .InsertField("{{clipboard}}"))
+            }
+        }
+        if w.snippets.is_empty() {
+            state_text(mut v, p, "empty", "There are no snippets yet", "For example, say \"my address\" and Moustache types your address.")
+            return
+        }
+        for one in w.snippets {
+            let style = v.style(card(p))
+            v.col_at("snippet", one.id.to_u64(), ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(16.0, 10.0), style }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    para(mut v, "trigger", one.trigger, p.text, strong(15.0))
+                    small(mut v, p, "change", "Edit", one.trigger, .ChangeSnippet(one.id))
+                    small(mut v, p, "delete", "Delete", one.trigger, .DeleteSnippet(one.id))
+                }
+                para(mut v, "text", snippet(one.expansion, 400), p.muted, plain(14.5))
+            }
+        }
+    }
+}

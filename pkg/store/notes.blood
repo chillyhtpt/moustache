@@ -1,0 +1,76 @@
+/// The AI notes of a meeting. They never change the notes of the user.
+namespace moustache.store
+
+@derive(Eq)
+pub struct AiNote {
+    pub kind: AiNote.Kind
+    pub text: str
+    /// The segments that this note comes from. Empty when the origin is not known.
+    pub sources: Vec<SegmentId> = []
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum AiNote.Kind { Heading, Point, Paragraph }
+
+/// Stores new AI notes. The notes before them stay for one undo.
+priv fn replace_ai_notes(mut c: Connection, meeting: EntryId, notes: [AiNote]) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c => write_ai_notes(mut c, meeting, notes)? }?
+}
+
+/// Call this in a transaction.
+priv fn write_ai_notes(mut c: Connection, meeting: EntryId, notes: [AiNote]) needs { std.sys.Fs } fails { Error } {
+    let before = notes_revision(mut c, meeting)?
+    let _ = change(mut c, "DELETE FROM ai_notes WHERE meeting_id = ? AND revision <> ?", [int(meeting.raw), int(before)])?
+    for note in notes {
+        let id = insert(mut c, "INSERT INTO ai_notes (meeting_id, revision, kind, text) VALUES (?, ?, ?, ?)", [
+            int(meeting.raw), int(before + 1), text(name_of(note.kind)), text(note.text),
+        ])?
+        for source in note.sources {
+            let _ = insert(mut c, "INSERT INTO ai_note_sources (note_id, segment_id) VALUES (?, ?)", [int(id), int(source.raw)])?
+        }
+    }
+    change_one(mut c, "UPDATE meetings SET notes_revision = ? WHERE id = ?", [int(before + 1), int(meeting.raw)])?
+}
+
+/// Brings back the AI notes from before the last replacement. `false` when there are none.
+priv fn undo_ai_notes(mut c: Connection, meeting: EntryId) -> bool needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c) { mut c =>
+        let now = notes_revision(mut c, meeting)?
+        let earlier = query(mut c, "SELECT id FROM ai_notes WHERE meeting_id = ? AND revision = ? LIMIT 1", [int(meeting.raw), int(now - 1)])?
+        if earlier.is_empty() { return false }
+        let _ = change(mut c, "DELETE FROM ai_notes WHERE meeting_id = ? AND revision = ?", [int(meeting.raw), int(now)])?
+        change_one(mut c, "UPDATE meetings SET notes_revision = ? WHERE id = ?", [int(now - 1), int(meeting.raw)])?
+        true
+    }?
+}
+
+priv fn notes_revision(mut c: Connection, meeting: EntryId) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut c, "SELECT notes_revision FROM meetings WHERE id = ?", [int(meeting.raw)])?
+    if rows.is_empty() { fail .NotFound }
+    let cells = cells_of(rows[0])
+    cells.int()?
+}
+
+priv fn load_ai_notes(mut c: Connection, meeting: EntryId) -> Vec<AiNote> needs { std.sys.Fs } fails { Error } {
+    let revision = notes_revision(mut c, meeting)?
+    let sources: Map<i64, Vec<SegmentId>> = Map.new()
+    for row in query(mut c, """
+        SELECT s.note_id, s.segment_id FROM ai_note_sources s JOIN ai_notes n ON n.id = s.note_id
+        WHERE n.meeting_id = ? AND n.revision = ? ORDER BY s.id
+        """, [int(meeting.raw), int(revision)])? {
+        let cells = cells_of(row)
+        let note = cells.int()?
+        let list = sources.remove(note) ?? []
+        list.push(SegmentId { raw: cells.int()? })
+        sources.insert(note, move list)
+    }
+    let out: Vec<AiNote> = []
+    for row in query(mut c, "SELECT id, kind, text FROM ai_notes WHERE meeting_id = ? AND revision = ? ORDER BY id", [
+        int(meeting.raw), int(revision),
+    ])? {
+        let cells = cells_of(row)
+        let id = cells.int()?
+        out.push(AiNote { kind: cells.one_of(AiNote.Kind.values())?, text: cells.text()?, sources: sources.remove(id) ?? [] })
+    }
+    out
+}

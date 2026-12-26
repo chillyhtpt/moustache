@@ -1,0 +1,62 @@
+namespace moustache.platform
+
+/// The same noise on each run, from -level to level.
+priv fn noise(count: u64, seed: u32, level: f32) -> Vec<f32> {
+    let state = seed.to_u64()
+    let out: Vec<f32> = []
+    for _ in 0..count {
+        state = (state * 1_664_525 + 1_013_904_223) & 0xFFFF_FFFF
+        out.push(((state >> 8).to_f32() / 16_777_216.0 * 2.0 - 1.0) * level)
+    }
+    out
+}
+
+/// The energy of the last half second before and after the filter. The microphone hears the speakers
+/// `delay` samples later at half the level, and `voice` on top of that.
+priv fn last_energy(seconds: u64, delay: u64, voice: f32) -> (f32, f32) {
+    let pairs = seconds * 100
+    let speakers = noise(pairs * PAIR, 7, 0.3)
+    let room = noise(pairs * PAIR, 99, voice)
+    let filter = EchoFilter.new(256)
+    let before: f32 = 0.0
+    let after: f32 = 0.0
+    for p in 0..pairs {
+        let start = p * PAIR
+        let microphone = Vec.from_fn(PAIR) { i =>
+            let at = start + i
+            room[at] + (if at >= delay { speakers[at - delay] * 0.5 } else { 0.0 })
+        }
+        let heard = energy_of(microphone)
+        filter.clean(speakers[start..start + PAIR], mut microphone)
+        if p + 50 >= pairs {
+            before += heard
+            after += energy_of(microphone)
+        }
+    }
+    (before, after)
+}
+
+test "a delayed echo becomes at least 10 dB quieter" {
+    let (before, after) = last_energy(2, 48, 0.0)
+    assert before > 0.0
+    assert after < before * 0.1
+}
+
+test "a voice in the room stays" {
+    let (before, after) = last_energy(1, 48, 0.8)
+    assert after > before * 0.7
+}
+
+test "silence stays silence" {
+    let filter = EchoFilter.new(256)
+    let microphone = Vec.filled<f32>(PAIR, 0.0)
+    filter.clean(Vec.filled<f32>(PAIR, 0.0), mut microphone)
+    assert microphone == Vec.filled<f32>(PAIR, 0.0)
+}
+
+test "the microphone does not change while the speakers are quiet" {
+    let filter = EchoFilter.new(256)
+    let microphone = noise(PAIR, 3, 0.2)
+    filter.clean(Vec.filled<f32>(PAIR, 0.0), mut microphone)
+    assert microphone == noise(PAIR, 3, 0.2)
+}

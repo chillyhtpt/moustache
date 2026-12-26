@@ -1,0 +1,117 @@
+/// New versions of Moustache. The release workflow signs a small list with the version and each file of the program.
+/// Moustache uses nothing from the network before the signature is correct.
+namespace moustache.platform
+
+/// This address always gives the newest release.
+pub const UPDATE_ADDRESS: str = "https://github.com/chillyhtpt/moustache/releases/latest/download/moustache.txt"
+
+/// The public ECDSA P-256 key of the release workflow: x and y. The private key is a secret of the repository.
+priv const UPDATE_KEY: str = "fc0a6f242a2058fd63dfdb90d765bed36dc5c178738072a6963986f8b97e1c9bb5d6c46526a32f84d6e40def6755bc49c333998e1361235c52b8939e8f7b5010"
+
+/// The update file is much smaller than this.
+priv const MOST_BYTES: u64 = 65_536
+
+/// One version and all files of its program.
+@derive(Eq)
+pub struct Release { pub version: str, pub files: Vec<ReleaseFile> }
+
+/// A file next to the program. The download is a gzip file.
+@derive(Eq)
+pub struct ReleaseFile {
+    pub name: str
+    pub size: u64
+    pub sha256: str
+    pub url: str
+    pub packed_size: u64
+    pub packed_sha256: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateError {
+    Network(moustache.FetchError)
+    /// The file has no correct signature, or it has another form.
+    NotTrusted
+}
+
+pub shareable service Signature {
+    /// Whether the owner of the update key signed `bytes`. `signature` is r and s, 32 bytes each.
+    fn is_valid(bytes: [u8], signature: [u8]) -> bool
+}
+
+/// Starts another program and does not wait for it.
+pub shareable service Programs {
+    fn start(path: str, arguments: str) fails { SystemError }
+    /// The folder with the speech libraries. Windows loads each of them at its first use.
+    fn use_libraries(folder: str)
+    /// Tells the list of applications in Windows which version is here. An update does not use the installer.
+    fn tell_version(version: str)
+    /// Ends this program at once. Windows does not start the shutdown code of the libraries and of the graphics driver,
+    /// because a fault there looks like a crash of Moustache. Close the data first.
+    fn end_now()
+}
+
+/// Gets the update file and checks its signature.
+pub fn published_release() -> Release needs { moustache.Fetch, Signature } fails { UpdateError } {
+    defer moustache.Fetch.close()
+    let _ = moustache.Fetch.open(UPDATE_ADDRESS, 0) catch { e => fail .Network(e) }
+    let bytes: Vec<u8> = []
+    loop {
+        let count = moustache.Fetch.read(mut bytes) catch { e => fail .Network(e) }
+        if count == 0 { break }
+        if bytes.len() > MOST_BYTES { fail .NotTrusted }
+    }
+    read_update_file(bytes)?
+}
+
+/// The first line is the signature of all bytes after it.
+pub fn read_update_file(bytes: [u8]) -> Release needs { Signature } fails { UpdateError } {
+    let .Some(end) = bytes.find_index({ b => b == 10 }) else { fail .NotTrusted }
+    let signature = std.text.from_hex(std.text.from_utf8_lossy(bytes[0..end])) catch { _ => fail .NotTrusted }
+    let body = bytes[end + 1..bytes.len()]
+    if signature.len() != 64 || !Signature.is_valid(body, signature) { fail .NotTrusted }
+    release_of(std.text.from_utf8_lossy(body)) ?? fail .NotTrusted
+}
+
+priv fn release_of(text: str) -> Option<Release> {
+    let version = ""
+    let files: Vec<ReleaseFile> = []
+    for line in text.split("\n") {
+        if line.starts_with("version=") { version = line["version=".len()..line.len()].trim() }
+        if line.starts_with("file=") { files.push(release_file(line["file=".len()..line.len()].trim())?) }
+    }
+    if numbers_of(version) is .None || files.is_empty() { .None } else { .Some(Release { version, files }) }
+}
+
+/// `name|size|sha256|packed size|packed sha256|address`
+priv fn release_file(line: str) -> Option<ReleaseFile> {
+    let parts = [part.clone() for part in line.split("|")]
+    if parts.len() != 6 || !is_file_name(parts[0]) || !parts[5].starts_with("https://") || parts[2].len() != 64 || parts[4].len() != 64 { return .None }
+    .Some(ReleaseFile { name: parts[0].clone(), size: number_of(parts[1])?, sha256: parts[2].clone(), packed_size: number_of(parts[3])?, packed_sha256: parts[4].clone(), url: parts[5].clone() })
+}
+
+priv fn number_of(text: str) -> Option<u64> { .Some(std.num.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }) }
+
+/// A name can never point to another folder.
+priv fn is_file_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
+/// Whether `version` is newer than `current`. An old version with a correct signature is not an update.
+pub fn is_newer(version: str, current: str) -> bool {
+    let .Some(new) = numbers_of(version) else { return false }
+    let .Some(old) = numbers_of(current) else { return false }
+    for i in 0..3 { if new[i] != old[i] { return new[i] > old[i] } }
+    false
+}
+
+/// The three numbers of a version such as "3.0.1".
+priv fn numbers_of(version: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in version.split(".") { out.push(std.num.parse_u64(part) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }) }
+    if out.len() == 3 { .Some(out) } else { .None }
+}

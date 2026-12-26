@@ -1,0 +1,160 @@
+/// The polish checks with real dictations in English, Dutch and Chinese.
+namespace moustache.flow
+
+priv fn numbered(prefix: str, n: u64) -> str {
+    let all = ["$prefix$i" for i in 1..=n]
+    std.text.join(all, " ")
+}
+
+test "the instructions keep the language and forbid an answer" {
+    let text = polish_instructions(.Formal, "Outlook", "Use British spelling")
+    assert text.contains("Dutch stays Dutch")
+    assert text.contains("Chinese stays Chinese")
+    assert text.contains("Portuguese stays Portuguese")
+    assert text.contains("Never answer questions")
+    assert text.contains("Outlook")
+    assert text.contains("British spelling")
+}
+
+test "the instructions show how to clean a question" {
+    let text = polish_instructions(.Natural, "", "")
+    assert text.contains("Cleaned: So, what time is the meeting tomorrow?")
+    assert !text.contains("The text will be pasted into")
+    assert !text.contains("Extra instruction")
+}
+
+test "the answer size follows the dictation size" {
+    assert answer_tokens("") == 64
+    assert answer_tokens("word ".repeat(300)) > 500
+    assert answer_tokens("x".repeat(100_000)) == 1024
+    assert answer_tokens("我们明天开会讨论项目进度") >= 64
+}
+
+test "a check removes reasoning and quotes" {
+    assert check_answer("um hello there", "<think>\n\n</think>\n\nHello there.") == .Some("Hello there.")
+    assert check_answer("hello", "\"Hello.\"") == .Some("Hello.")
+    assert check_answer("hello", "\u{201C}Hello.\u{201D}") == .Some("Hello.")
+}
+
+test "a check removes a code fence and a preface" {
+    assert check_answer("hello there", "```text\nHello there.\n```") == .Some("Hello there.")
+    assert check_answer("hello there", "Cleaned text: Hello there.") == .Some("Hello there.")
+}
+
+test "a check keeps quotes that the speaker dictated" {
+    assert check_answer("\"hello\" he said \"bye\"", "\"Hello\", he said, \"bye\"") == .Some("\"Hello\", he said, \"bye\"")
+}
+
+test "an unfinished or empty answer is rejected" {
+    assert check_answer("hello", "<think>unfinished") == .None
+    assert check_answer("hello", "unfinished</think>") == .None
+    assert check_answer("hello", "   ") == .None
+}
+
+test "an answer that is much longer or shorter is rejected" {
+    assert check_answer("what is the capital of france", "The capital of France is Paris. ".repeat(10)) == .None
+    assert check_answer("this is a fairly long dictated sentence about the project", "OK.") == .None
+}
+
+test "a short answer to a question is rejected" {
+    assert check_answer("what is the capital of france", "The capital of France is Paris.") == .None
+    assert check_answer("is the lane empty", "Yes, the lane is empty.") == .None
+    assert check_answer("is de baan leeg", "Nee, de baan is niet leeg.") == .None
+}
+
+test "a cleaned question is accepted" {
+    let cleaned = "So, what time is the meeting tomorrow?"
+    assert check_answer("um so what time is uh the meeting tomorrow", cleaned) == .Some(cleaned)
+}
+
+test "a spoken correction is accepted" {
+    let cleaned = "Ik kom morgen om elf uur."
+    assert check_answer("eh ik kom nou dus eh morgen om tien uur nee om elf uur", cleaned) == .Some(cleaned)
+}
+
+test "a new number, link or name is rejected" {
+    assert check_answer("the meeting is on monday", "The meeting is on Monday at 10.") == .None
+    assert check_answer("look at the site of the project", "Look at the site of the project www.example.com") == .None
+    assert check_answer("send the report to the customer", "Send the report to the customer, Schiphol.") == .None
+}
+
+test "a spoken number can become digits" {
+    assert check_answer("we meet at ten tomorrow", "We meet at 10 tomorrow.") == .Some("We meet at 10 tomorrow.")
+    assert check_answer("we komen om elf uur", "We komen om 11 uur.") == .Some("We komen om 11 uur.")
+}
+
+test "a corrected spelling of a name is accepted" {
+    let cleaned = "The data is in Splunk now."
+    assert check_answer("the data is in plunk now", cleaned) == .Some(cleaned)
+}
+
+test "a repeating answer is rejected" {
+    let source = "de lane is leeg en de lane is klaar voor de test van morgen"
+    assert check_answer(source, "de lane is de lane is de lane is de lane is de lane is") == .None
+}
+
+test "Chinese text is accepted in Chinese" {
+    assert check_answer("我们明天开会", "我们明天开会。") == .Some("我们明天开会。")
+}
+
+test "a translation is rejected" {
+    assert check_answer("ik zal het doen", "I'll do it.") == .None
+    assert check_answer("we kunnen dit morgen bespreken", "We can discuss this tomorrow.") == .None
+    assert check_answer("我们明天上午十点开会", "Let's meet tomorrow at ten.") == .None
+}
+
+test "a translation is rejected without the other checks" {
+    assert changes_language("ik zal het doen", "I'll do it.")
+    assert changes_language("i think that they will do it", "Ik denk dat ze het zullen doen.")
+    assert !changes_language("the lane is empty", "The lane is empty.")
+}
+
+test "Dutch with an English name stays allowed" {
+    let cleaned = "Ik zal het morgen naar Supabase sturen."
+    assert check_answer("eh ik zal het morgen naar Supabase sturen", cleaned) == .Some(cleaned)
+}
+
+test "a failed part keeps its plain words and the others stay polished" {
+    let text = numbered("word", 500)
+    let .Some(rewrite) = Rewrite.plan(text) else {
+        assert false
+        return
+    }
+    let first = rewrite.current_text().to_owned()
+    assert rewrite.accept(.Ok(first.clone())) == .More
+    assert rewrite.accept(.Err(.EngineFailed)) == .Finished { text, polish: .Applied }
+}
+
+test "a polish that fails completely gives all the plain words and the reason" {
+    let text = numbered("word", 500)
+    let .Some(rewrite) = Rewrite.plan(text) else {
+        assert false
+        return
+    }
+    assert rewrite.accept(.Err(.EngineFailed)) == .More
+    assert rewrite.accept(.Err(.TooSlow)) == .Finished { text, polish: .Skipped(.TooSlow) }
+}
+
+test "very long text is not sent to the model" {
+    assert Rewrite.plan(numbered("token", 1_600)) == .None
+    assert Rewrite.plan(numbered("token", 1_200)).is_some()
+}
+
+test "a loop is found in words and in lines" {
+    assert looks_like_loop("de lane de lane de lane de lane de lane de lane de lane de lane de lane")
+    assert looks_like_loop("remove the button\n".repeat(4))
+    assert !looks_like_loop("{\"replacements\":[]}")
+    assert !looks_like_loop("yes yes yes")
+}
+
+test "edit distance counts characters and not bytes" {
+    assert edit_share("éu", "eu") == 0.5
+    assert edit_share("lane", "lane") == 0.0
+    assert edit_share("", "abc") == 1.0
+}
+
+test "marks around a word are removed" {
+    assert trim_marks("(Splunk),") == "Splunk"
+    assert trim_marks("don't.") == "don't"
+    assert trim_marks("...") == ""
+}

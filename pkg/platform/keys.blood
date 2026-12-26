@@ -1,0 +1,165 @@
+/// Which key events belong to Moustache and which go on to Windows. The keyboard hook calls this for each key,
+/// so nothing here allocates or waits.
+namespace moustache.platform
+
+/// The mark on the keys that Moustache itself sends ("MOUS").
+pub const OWN_KEY_TAG: u64 = 0x4D4F_5553
+/// `LLKHF_INJECTED`: another program made this event.
+pub const KEY_INJECTED: u32 = 0x10
+
+priv const VK_SHIFT: u32 = 0x10
+priv const VK_CAPITAL: u32 = 0x14
+priv const VK_ESCAPE: u32 = 0x1B
+priv const VK_INSERT: u32 = 0x2D
+priv const VK_LWIN: u32 = 0x5B
+priv const VK_RWIN: u32 = 0x5C
+priv const VK_SCROLL: u32 = 0x91
+priv const VK_LSHIFT: u32 = 0xA0
+priv const VK_RSHIFT: u32 = 0xA1
+priv const VK_LCONTROL: u32 = 0xA2
+priv const VK_RCONTROL: u32 = 0xA3
+priv const VK_LMENU: u32 = 0xA4
+priv const VK_RMENU: u32 = 0xA5
+/// The scan code of the left Ctrl that Windows invents before AltGr.
+priv const ALTGR_PHANTOM_SCAN: u32 = 0x21D
+
+/// The dictation key.
+@derive(Copy, Eq, Show)
+pub enum TriggerKey { CapsLock, RightCtrl, ScrollLock, Insert }
+
+pub fn TriggerKey.virtual_key(key: TriggerKey) -> u32 {
+    match key {
+        .CapsLock => VK_CAPITAL,
+        .RightCtrl => VK_RCONTROL,
+        .ScrollLock => VK_SCROLL,
+        .Insert => VK_INSERT,
+    }
+}
+
+/// What Shift+Caps Lock does when Caps Lock is the dictation key.
+@derive(Copy, Eq, Show)
+pub enum ShiftCapsLock { PassToWindows, Dictate }
+
+@derive(Copy, Eq, Show)
+pub struct KeyOptions {
+    pub key: TriggerKey = .CapsLock
+    pub shift_caps_lock: ShiftCapsLock = .PassToWindows
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyMotion { Down, Up }
+
+/// One event as the hook gets it.
+@derive(Copy, Eq, Show)
+pub struct RawKey {
+    pub key: u32
+    pub scan: u32
+    pub flags: u32
+    pub tag: u64
+    pub motion: KeyMotion
+}
+
+/// Whether the other programs see the event.
+@derive(Copy, Eq, Show)
+pub enum KeyPath { Pass, Swallow }
+
+/// Without a masking key, the release of Alt or Win opens a menu, because Windows saw no other key.
+@derive(Copy, Eq, Show)
+pub enum MenuMask { NotNeeded, Needed }
+
+@derive(Copy, Eq, Show)
+pub enum KeyReport { Down(MenuMask), Up, Escape }
+
+@derive(Copy, Eq, Show)
+pub struct KeyDecision { pub path: KeyPath, pub report: Option<KeyReport> }
+
+/// The modifier keys that are down.
+@derive(Copy, Eq, Show)
+pub struct Modifiers {
+    pub left_shift: KeyMotion = .Up
+    pub right_shift: KeyMotion = .Up
+    pub alt_or_win: KeyMotion = .Up
+}
+
+/// Where the current press of the dictation key goes.
+@derive(Copy, Eq)
+priv enum Press { None, Swallowed, Passed }
+
+@derive(Copy, Eq)
+pub struct KeyFilter {
+    pub options: KeyOptions
+    priv held: Modifiers
+    priv press: Press = .None
+    priv mask: MenuMask = .Needed
+}
+
+pub fn KeyFilter.new(options: KeyOptions, held: Modifiers) -> KeyFilter { KeyFilter { options, held } }
+
+/// Uses new options from the next press.
+pub fn KeyFilter.configure(mut f: KeyFilter, options: KeyOptions) {
+    f.options = options
+    f.press = .None
+    f.mask = .Needed
+}
+
+priv const PASS: KeyDecision = KeyDecision { path: .Pass, report: .None }
+priv const SWALLOW: KeyDecision = KeyDecision { path: .Swallow, report: .None }
+
+/// Decides about one event. `shift_is_down` asks Windows, and runs only when the filter thinks that Shift is
+/// down: an elevated window can hide the release from the hook.
+pub fn KeyFilter.handle(mut f: KeyFilter, key: RawKey, shift_is_down: || -> bool from { shift_is_down }) -> KeyDecision {
+    if key.flags & KEY_INJECTED != 0 || key.tag == OWN_KEY_TAG { return PASS }
+    if key.key == VK_LCONTROL && key.scan == ALTGR_PHANTOM_SCAN { return PASS }
+    if key.key != f.options.key.virtual_key() { return f.other_key(key) }
+    match key.motion {
+        .Down => f.trigger_down() { shift_is_down() },
+        .Up => f.trigger_up(),
+    }
+}
+
+priv fn KeyFilter.other_key(mut f: KeyFilter, key: RawKey) -> KeyDecision {
+    if key.key == VK_LSHIFT || key.key == VK_SHIFT {
+        f.held.left_shift = key.motion
+    } else if key.key == VK_RSHIFT {
+        f.held.right_shift = key.motion
+    } else if key.key == VK_LMENU || key.key == VK_RMENU || key.key == VK_LWIN || key.key == VK_RWIN {
+        f.held.alt_or_win = key.motion
+        if key.motion is .Up { f.mask = .Needed }
+    } else if key.key == VK_ESCAPE && key.motion is .Down {
+        return KeyDecision { path: .Pass, report: .Some(.Escape) }
+    }
+    PASS
+}
+
+priv fn KeyFilter.trigger_down(mut f: KeyFilter, shift_is_down: || -> bool from { shift_is_down }) -> KeyDecision {
+    if f.wants_shift_caps_lock() {
+        if shift_is_down() {
+            f.press = .Passed
+            return PASS
+        }
+        f.held.left_shift = .Up
+        f.held.right_shift = .Up
+    }
+    // Windows repeats key-down while the key is held.
+    if f.press is .Swallowed { return SWALLOW }
+    f.press = .Swallowed
+    let mask: MenuMask = if f.held.alt_or_win is .Down { f.mask } else { .NotNeeded }
+    if mask is .Needed { f.mask = .NotNeeded }
+    KeyDecision { path: .Swallow, report: .Some(.Down(mask)) }
+}
+
+priv fn KeyFilter.wants_shift_caps_lock(f: KeyFilter) -> bool {
+    f.options.key is .CapsLock && f.options.shift_caps_lock is .PassToWindows && !(f.press is .Swallowed)
+        && (f.held.left_shift is .Down || f.held.right_shift is .Down)
+}
+
+priv fn KeyFilter.trigger_up(mut f: KeyFilter) -> KeyDecision {
+    let press = f.press
+    f.press = .None
+    match press {
+        .Passed => PASS,
+        .Swallowed => KeyDecision { path: .Swallow, report: .Some(.Up) },
+        // The hook saw no key-down, for example because Moustache just started.
+        .None => if f.options.key is .CapsLock { SWALLOW } else { PASS },
+    }
+}

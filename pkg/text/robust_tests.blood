@@ -1,0 +1,75 @@
+/// Random text of every kind that a recognizer or a user can give.
+namespace moustache.text
+
+priv const PARTS: [str; 34] = [
+    "um", "Uh,", "euh.", "UM", "é", "ß", "İ", "ĳ", "IJ", "e\u{301}", "\u{a0}", " ", "  ", "\n\n", ".", ",", "...",
+    "\"", "'", "\u{2019}", "-", "(", "de", "the", "super base", "splunk", "plunkdata", "België", "ё", "語", "\u{1f600}",
+    "to.", "Het", "1.5",
+]
+
+priv fn random_text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(30) {
+        out.push(PARTS[t.pick(PARTS.len())])
+        if t.pick(3) > 0 { out.push(" ") }
+    }
+    out
+}
+
+priv fn spaced(text: str) -> str {
+    std.text.join([text_at(text, span) for span in words(text)], " ")
+}
+
+test "no text stops the filler pass and a second pass changes nothing" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..200 {
+        let once = clean_fillers(random_text(mut t))
+        assert clean_fillers(once) == once
+    }
+}
+
+test "a correct dictionary pass is stable" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let d = Dictionary.new([
+        Term { text: "Splunk", misheard: .Some("splunk") }, Term { text: "Supabase" }, Term { text: "België" },
+        Term { text: "İstanbul" },
+    ])
+    for _ in 0..100 {
+        let once = d.correct(random_text(mut t))
+        assert d.correct(once) == once
+    }
+}
+
+test "every respelling fits the text that it came from" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let d = Dictionary.new([Term { text: "Splunk" }, Term { text: "Supabase" }, Term { text: "België" }])
+    for _ in 0..100 {
+        let text = random_text(mut t)
+        for r in d.respellings(text) { assert replace_phrase(text, r) is .Some(_) }
+    }
+}
+
+test "pieces hold every word of any text" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..200 {
+        let text = random_text(mut t)
+        assert spaced(join_pieces(split_words(text, 1 + t.pick(8)))) == spaced(text)
+    }
+}
+
+test "a large dictionary corrects a long dictation" {
+    let d = Dictionary.new(Vec.from_fn(MAX_HOTWORDS) { i => Term { text: "Produkt${i}naam" } })
+    let text = std.text.join([ "woordje$i lopend" for i in 0u64..150], " ")
+    assert d.correct(text) == text
+}
+
+test "no pair of windows or edits stops the program" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..200 {
+        let a = random_text(mut t)
+        let b = random_text(mut t)
+        let joined = join_windows([Window { text: a.clone(), end: .MidThought }, Window { text: b.clone(), end: .Pause }])
+        assert count_words(joined) <= count_words(a) + count_words(b)
+        for r in respellings(a, b) { assert r.heard != r.written }
+    }
+}

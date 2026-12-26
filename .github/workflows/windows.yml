@@ -1,0 +1,436 @@
+# Checks, tests and builds Moustache on Windows. It publishes nothing.
+#
+# Blood 0.0.19 has no release for Windows. This workflow makes the compiler as docs/windows-bootstrap.md
+# of the Blood repository tells: Linux writes the compiler as LLVM IR for Windows, then Windows compiles it.
+# The cache keeps the result, so only the first run is slow.
+name: Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Test only: build with this version number, and then update to the newest release"
+        type: string
+        default: ""
+  # .github/workflows/release.yml uses the installer of this run.
+  workflow_call:
+  pull_request:
+    paths:
+      - "pkg/**"
+      - "workspace.blood"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  # The commit of the tag v0.0.19.
+  BLOOD_COMMIT: 2d107f137191b2c89b36998034017627a48fbf34
+  BLOOD_LINUX_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+  LLVM_VERSION: "21.1.8"
+  # Change the last number to make the compiler again.
+  TOOLCHAIN_KEY: blood-windows-0.0.19-2d107f13-llvm-21.1.8-v1
+
+jobs:
+  compiler-ir:
+    name: Write the compiler as LLVM IR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      ready: ${{ steps.toolchain.outputs.cache-hit }}
+    steps:
+      - name: Look for the finished compiler
+        id: toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: blood-windows
+          key: ${{ env.TOOLCHAIN_KEY }}
+          enableCrossOsArchive: true
+          lookup-only: true
+
+      - name: Check out Blood
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: anomalyco/blood
+          ref: ${{ env.BLOOD_COMMIT }}
+          path: blood-src
+          persist-credentials: false
+
+      - name: Install Blood for Linux
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_LINUX_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          blood=$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)
+          test -n "$blood"
+          "$blood" --version
+          dirname "$blood" >> "$GITHUB_PATH"
+
+      - name: Write the IR for Windows
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sh blood-src/tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap/ws" blood-src
+          cd "$RUNNER_TEMP/bootstrap/ws"
+          blood --db "$RUNNER_TEMP/store" build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc \
+            -o "$RUNNER_TEMP/bootstrap/ir"
+          grep -qx 'target: x86_64-pc-windows-msvc' "$RUNNER_TEMP/bootstrap/ir/MANIFEST.txt"
+
+      - name: Give the IR to the Windows job
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-windows-bootstrap
+          path: ${{ runner.temp }}/bootstrap
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    name: Check, test and build
+    needs: compiler-ir
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep LF line ends
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Check out Moustache
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Use another version number
+        if: inputs.version != ''
+        env:
+          TEST_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:TEST_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "This is not a version" }
+          $file = "$pwd\pkg\core\version.blood"
+          [IO.File]::WriteAllText($file, ([IO.File]::ReadAllText($file) -replace '(VERSION: str = ")[\d.]+', "`${1}$env:TEST_VERSION"))
+          Select-String VERSION $file
+
+      - name: Find the Microsoft linker libraries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vs)) { throw "Visual Studio with the C++ tools is not here" }
+          $before = @($env:PATH -split ';')
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($p in ($env:PATH -split ';')) { if ($p -and $before -notcontains $p) { $p >> $env:GITHUB_PATH } }
+          foreach ($v in "INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir") {
+            $value = [Environment]::GetEnvironmentVariable($v)
+            if ($value) { "$v=$value" >> $env:GITHUB_ENV }
+          }
+
+      - name: Cache LLVM
+        id: llvm
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\llvm-${{ env.LLVM_VERSION }}
+          key: windows-llvm-${{ env.LLVM_VERSION }}-v1
+
+      - name: Install LLVM
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "C:\llvm-$env:LLVM_VERSION"
+          if (-not (Test-Path "$root\bin\clang.exe")) {
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            $name = "clang+llvm-$env:LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+            $archive = Join-Path $env:RUNNER_TEMP $name
+            curl.exe -fsSL --retry 3 -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$name"
+            if ($LASTEXITCODE -ne 0) { throw "The download of LLVM failed" }
+            tar.exe -xf $archive --strip-components=1 -C $root
+            if ($LASTEXITCODE -ne 0) { throw "The LLVM archive does not open" }
+            Remove-Item $archive
+          }
+          foreach ($file in "clang.exe", "lld-link.exe", "LLVM-C.dll") {
+            if (-not (Test-Path "$root\bin\$file")) { throw "LLVM has no $file" }
+          }
+          "$root\bin" >> $env:GITHUB_PATH
+          "CC=$root\bin\clang.exe" >> $env:GITHUB_ENV
+          "BLOOD_CC=$root\bin\clang.exe" >> $env:GITHUB_ENV
+          "BLOOD_LLVM_DLL=$root\bin\LLVM-C.dll" >> $env:GITHUB_ENV
+
+      - name: Get the finished compiler
+        id: toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: blood-windows
+          key: ${{ env.TOOLCHAIN_KEY }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: ${{ needs.compiler-ir.outputs.ready == 'true' }}
+
+      - name: Get the IR
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-windows-bootstrap
+          path: ${{ runner.temp }}/bootstrap
+
+      - name: Make the compiler
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        env:
+          BLOOD_STD_STORE: "0"
+          BLOOD_OBJ_CACHE: "0"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $boot = Join-Path $env:RUNNER_TEMP "bootstrap"
+          & "$boot\ir\bootstrap.ps1"
+          $seed = "$boot\ir\blood0.exe"
+          & $seed --version
+          if ($LASTEXITCODE -ne 0) { throw "The first compiler does not start" }
+          $out = Join-Path $env:GITHUB_WORKSPACE "blood-windows"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Set-Location "$boot\ws"
+          & $seed --db "$boot\store" build blood.drive.main -o "$out\blood.exe"
+          if ($LASTEXITCODE -ne 0) { throw "The compiler does not build itself" }
+          & "$out\blood.exe" build --std-store "$out\std-store"
+          if ($LASTEXITCODE -ne 0) { throw "The standard library does not build" }
+
+      - name: Keep the compiler
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: blood-windows
+          key: ${{ env.TOOLCHAIN_KEY }}
+          enableCrossOsArchive: true
+
+      - name: Use the compiler
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $home3 = Join-Path $env:GITHUB_WORKSPACE "blood-windows"
+          $version = (& "$home3\blood.exe" --version | Out-String).Trim()
+          if (-not $version.StartsWith("blood $env:BLOOD_VERSION ")) { throw "Wrong compiler: $version" }
+          Write-Host $version
+          $home3 >> $env:GITHUB_PATH
+          "BLOOD_STD_STORE=$home3\std-store" >> $env:GITHUB_ENV
+
+      # Blood 0.0.19 puts the executable flag of each file in the hash of a package, and Windows has no such flag
+      # (issue 633 of Blood). These are the hashes of the same commit with the flag removed from all files. They
+      # were made on Linux, where the same method with the flags gives the hashes of package.lock.
+      - name: Use the hashes for Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lock = [IO.File]::ReadAllText("$pwd\package.lock")
+          $pairs = @(
+            @("4f8d49e138781d56a61c6bc8e8cb867a8845fe0a57c2ec169cd82258ec859717", "cffe146d78083d6219719cc8c11d5d3c8d4c8c07ca3734d994e1ffbafe092e02"),
+            @("84fe0229f1c499e7d82c6bcb2eace217255bcaef76dc6e74a8d611dbf3e2dd1f", "998f1368c098a44df71c70d736f761e5c2a4e892b7e0b238aa36de04d325c992")
+          )
+          foreach ($pair in $pairs) {
+            if (-not $lock.Contains($pair[0])) { throw "package.lock has another hash. Make the hashes for Windows again." }
+            $lock = $lock.Replace($pair[0], $pair[1])
+          }
+          [IO.File]::WriteAllText("$pwd\package.lock", $lock)
+
+      - name: Get the packages of the lock file
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed" }
+
+      - name: Get the native libraries
+        run: |
+          python .github/scripts/native.py
+          if ($LASTEXITCODE -ne 0) { throw "The native libraries are not here" }
+          # `blood test` starts some tests without PATH. Windows always looks in its own folder.
+          Copy-Item "$env:RUNNER_TEMP\native\*.dll" $env:SystemRoot
+          Copy-Item "$env:RUNNER_TEMP\native\*.dll" $env:RUNNER_TEMP
+          if (Test-Path "$env:SystemRoot\System32\onnxruntime.dll") {
+            Write-Host "Windows has its own onnxruntime.dll: $((Get-Item "$env:SystemRoot\System32\onnxruntime.dll").VersionInfo.FileVersion)"
+          }
+
+      # Each step continues after an error in one part, so one run shows all errors.
+      - name: Check
+        run: |
+          $failed = @()
+          foreach ($p in "core", "text", "flow", "platform", "speech", "store", "ui", "app", "cli", "pictures") {
+            Write-Host "== $p"
+            blood check "pkg/$p"
+            if ($LASTEXITCODE -ne 0) { $failed += $p }
+          }
+          if ($failed) { throw "blood check failed: $failed" }
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: |
+          $failed = @()
+          foreach ($p in "text", "flow", "platform", "speech", "store", "ui", "app", "cli") {
+            Write-Host "== $p"
+            blood test "pkg/$p"
+            if ($LASTEXITCODE -ne 0) { $failed += $p }
+          }
+          if ($failed) { throw "blood test failed: $failed" }
+
+      - name: Build the probe, the app and the command line
+        if: ${{ !cancelled() }}
+        run: |
+          $failed = @()
+          foreach ($program in @("moustache.platform.probe.main", "probe"), @("moustache.app.main", "Moustache"), @("moustache.cli.main", "moustache-cli"), @("moustache.pictures.main", "pictures")) {
+            Write-Host "== $($program[0])"
+            # The speech libraries come with the models, so these programs must start without them.
+            $env:LINK = if ($program[1] -like "Moustache*") { "/DELAYLOAD:litert-lm.dll /DELAYLOAD:sherpa-onnx-c-api.dll delayimp.lib" } else { $null }
+            blood build $program[0] -o "$env:RUNNER_TEMP\$($program[1]).exe"
+            if ($LASTEXITCODE -ne 0) { $failed += $program[0] }
+          }
+          if ($failed) { throw "blood build failed: $failed" }
+
+      # The libraries of the tests go away, so each later step uses the libraries that come with the models.
+      - name: Remove the libraries of the tests
+        if: ${{ !cancelled() }}
+        run: |
+          $env:LINK = $null
+          foreach ($file in Get-ChildItem "$env:RUNNER_TEMP\native\*.dll") { Remove-Item "$env:SystemRoot\$($file.Name)", "$env:RUNNER_TEMP\$($file.Name)" -ErrorAction SilentlyContinue }
+          foreach ($name in "Moustache.exe", "moustache-cli.exe") {
+            $lines = dumpbin.exe /NOLOGO /DEPENDENTS "$env:RUNNER_TEMP\$name" | Out-String
+            $start = ($lines -split "delay load dependencies")[0]
+            if ($start -match "litert|sherpa|onnx") { throw "$name does not start without a speech library" }
+          }
+
+      - name: Make the installer
+        run: ./scripts/windows/installer.ps1 -Programs $env:RUNNER_TEMP -Files "$env:RUNNER_TEMP\program" -OutFolder "$env:RUNNER_TEMP\setup"
+
+      # These are downloads for a test. Only release.yml publishes them.
+      - name: Keep the installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: moustache-setup
+          path: ${{ runner.temp }}/setup/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Keep the files of the program
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: moustache-program
+          path: ${{ runner.temp }}/program/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Start the command line
+        if: ${{ !cancelled() }}
+        run: |
+          & "$env:RUNNER_TEMP\moustache-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "The command line does not start" }
+          & "$env:RUNNER_TEMP\moustache-cli.exe" --data-dir "$env:RUNNER_TEMP\data" status
+          if ($LASTEXITCODE -ne 0) { throw "The status command failed" }
+
+      # This uses the download, the SHA-256 check, sherpa-onnx and the recognizer of Moustache. The sound is the
+      # English example of the publisher of the model.
+      - name: Install Parakeet and write the words of a recording
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cli = "$env:RUNNER_TEMP\moustache-cli.exe"
+          $data = "$env:RUNNER_TEMP\data"
+          & $cli --data-dir $data models install parakeet
+          if ($LASTEXITCODE -ne 0) { throw "The installation of the model failed" }
+          curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP\en.wav" "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/test_wavs/en.wav"
+          if ($LASTEXITCODE -ne 0) { throw "The example is not here" }
+          $words = & $cli --data-dir $data transcribe "$env:RUNNER_TEMP\en.wav" --mode memo --model parakeet --format txt --no-save | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "The recognition failed" }
+          Write-Host "Words: $words"
+          if ($words.Trim().Length -lt 10) { throw "The recognition gave no words" }
+
+      # Windows itself reads these formats. The same words must come out of each file.
+      - name: Write the words of an MP3, an M4A and a video
+        if: ${{ !cancelled() }}
+        run: |
+          choco install ffmpeg -y --no-progress | Out-Null
+          $cli = "$env:RUNNER_TEMP\moustache-cli.exe"
+          $failed = @()
+          foreach ($kind in "mp3", "m4a", "mp4") {
+            $file = "$env:RUNNER_TEMP\en.$kind"
+            if ($kind -eq "mp4") { ffmpeg -v error -y -f lavfi -i color=c=black:s=320x240:r=10 -i "$env:RUNNER_TEMP\en.wav" -shortest -ac 2 -ar 48000 $file }
+            else { ffmpeg -v error -y -i "$env:RUNNER_TEMP\en.wav" -ac 2 -ar 44100 $file }
+            $words = & $cli --data-dir "$env:RUNNER_TEMP\data" transcribe $file --mode memo --model parakeet --format txt --no-save | Out-String
+            Write-Host "${kind}: $words"
+            if ($LASTEXITCODE -ne 0 -or $words.Trim().Length -lt 10) { $failed += $kind }
+          }
+          if ($failed) { throw "No words from: $failed" }
+
+      - name: Start the app and make pictures of the screen
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $pictures = "$env:RUNNER_TEMP\pictures"
+          New-Item -ItemType Directory -Force -Path $pictures | Out-Null
+          function Save-Screen($name) {
+            $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+            $draw = [System.Drawing.Graphics]::FromImage($image)
+            $draw.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+            $image.Save("$pictures\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          }
+          # The programs look for their letters and pictures in their own folder, as after an installation.
+          Copy-Item "pkg\app\look\*" $env:RUNNER_TEMP
+          $env:MOUSTACHE_LOOK = $env:RUNNER_TEMP.Replace("\", "/")
+          Save-Screen "0-before"
+          $app = Start-Process "$env:RUNNER_TEMP\Moustache.exe" -PassThru -RedirectStandardError "$pictures\errors.txt" -RedirectStandardOutput "$pictures\output.txt"
+          foreach ($second in 5, 20) {
+            Start-Sleep -Seconds $(if ($second -eq 5) { 5 } else { 15 })
+            Save-Screen "after-$second-seconds"
+          }
+          Get-Content "$pictures\errors.txt", "$pictures\output.txt"
+          if ($app.HasExited) { throw "The app stopped by itself with code $($app.ExitCode)" }
+          # Claude Code uses the same program, and it must work while Moustache is open.
+          & "$env:RUNNER_TEMP\moustache-cli.exe" meetings list
+          if ($LASTEXITCODE -ne 0) { throw "The command line cannot read the data while the app is open" }
+          $app.Refresh()
+          Write-Host "Window: '$($app.MainWindowTitle)', memory: $([math]::Round($app.WorkingSet64 / 1MB)) MB"
+          Stop-Process -Id $app.Id
+          # Each page with example data.
+          foreach ($page in "home", "insights", "lab", "lab-cut", "history", "notes", "dictionary", "style", "settings", "more", "help", "setup") {
+            $theme = if ($page -in "insights", "notes", "more") { "dark" } else { "light" }
+            $one = Start-Process "$env:RUNNER_TEMP\pictures.exe" -ArgumentList $page, $theme -PassThru -NoNewWindow
+            Start-Sleep -Seconds 4
+            Save-Screen "page-$page"
+            Stop-Process -Id $one.Id -ErrorAction SilentlyContinue
+          }
+
+      - name: Do what a user does
+        run: |
+          $setup = (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName
+          ./scripts/windows/user-flows.ps1 -Installer $setup -Pictures "$env:RUNNER_TEMP\pictures"
+          ./scripts/windows/verify-installer.ps1 -Installer $setup
+
+      - name: Update to the newest release with the button
+        if: inputs.version != ''
+        run: ./scripts/windows/verify-update.ps1 -Installer (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName -Pictures "$env:RUNNER_TEMP\pictures"
+
+      # The probe only reads settings and lists. This computer has no microphone and perhaps no sound service,
+      # so a failed line is information and not an error of the build.
+      - name: Run the probe
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          & "$env:RUNNER_TEMP\probe.exe"
+          Write-Host "Services that failed: $LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: Keep the pictures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-pictures
+          path: ${{ runner.temp }}/pictures
+          if-no-files-found: warn
+          retention-days: 7

@@ -1,0 +1,42 @@
+/// WAV text for the Gemma audio input: 16-bit mono at `moustache.SAMPLE_RATE`.
+namespace moustache.speech
+
+priv const HEADER_BYTES: u64 = 44
+
+/// The samples as the bytes of a WAV file. A sample outside [-1, 1] is limited to that range.
+pub fn wav_bytes(samples: [f32]) -> Vec<u8> {
+    let data = samples.len() * 2
+    let out: Vec<u8> = Vec.with_capacity(HEADER_BYTES + data)
+    push_text(mut out, "RIFF")
+    push_u32(mut out, 36 + data)
+    push_text(mut out, "WAVEfmt ")
+    push_u32(mut out, 16)
+    push_u16(mut out, 1) // PCM
+    push_u16(mut out, 1) // mono
+    push_u32(mut out, moustache.SAMPLE_RATE)
+    push_u32(mut out, moustache.SAMPLE_RATE * 2)
+    push_u16(mut out, 2)
+    push_u16(mut out, 16)
+    push_text(mut out, "data")
+    push_u32(mut out, data)
+    for s in samples { push_u16(mut out, pcm16(s)) }
+    out
+}
+
+/// Two's complement bits of one sample.
+priv fn pcm16(s: f32) -> u64 {
+    let scaled = (s.max(-1.0).min(1.0) * 32767.0).round().to_i64()
+    if scaled < 0 { (65_536 + scaled).to_u64() } else { scaled.to_u64() }
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) { out.append_move(std.bytes.of_str(text)) }
+
+priv fn push_u16(mut out: Vec<u8>, n: u64) {
+    out.push((n & 255).to_u8())
+    out.push((n >> 8 & 255).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, n: u64) {
+    push_u16(mut out, n & 65_535)
+    push_u16(mut out, n >> 16)
+}

@@ -1,0 +1,116 @@
+/// Divides one meeting channel into speech segments while it runs. A segment and its silent edges always
+/// fit in 30 seconds, the limit of Gemma 4.
+namespace moustache.flow
+
+/// Silence that stays before and after the speech, so the first and last word are complete.
+priv const EDGE_FRAMES: u64 = 10
+/// Silence that ends a segment: 700 ms.
+priv const PAUSE_END_FRAMES: u64 = 22
+/// Less speech than this is a cough or a click. "Yes" and "okay" are longer.
+priv const LEAST_SPEECH_FRAMES: u64 = 8
+/// After 15 seconds a segment ends at the first gap between words, so the live transcript continues to move.
+pub const SOFT_LIMIT_FRAMES: u64 = 469
+/// A segment never exceeds 28.8 seconds. The padding for the recognizer then still fits.
+pub const HARD_LIMIT_FRAMES: u64 = 900
+/// The last part of the segment in which a forced cut finds the quietest frame: 1.5 seconds.
+priv const CUT_SEARCH_FRAMES: u64 = 47
+/// Silence that a recognizer gets on each side of a segment: 250 ms.
+pub const RECOGNIZER_PADDING: u64 = 4_000
+
+@derive(Eq)
+pub struct SpeechSegment { pub start_ms: u64, pub end_ms: u64, pub samples: Vec<f32> }
+
+pub struct Segmenter {
+    /// Frames since the start of the stream.
+    priv clock: u64 = 0
+    /// The open segment. While `voices` holds no speech, this is only the silence before a segment.
+    priv samples: Vec<f32> = []
+    priv voices: Vec<Voice> = []
+    priv start: u64 = 0
+}
+
+pub fn Segmenter.new() -> Segmenter { Segmenter {} }
+
+/// Takes the next frame. Returns a segment when one ends.
+pub fn Segmenter.push(mut s: Segmenter, frame: [f32], voice: Voice) -> Option<SpeechSegment>
+requires frame.len() == FRAME {
+    for sample in frame { s.samples.push(sample) }
+    s.voices.push(voice)
+    s.clock += 1
+    let length = s.voices.len()
+    if !s.has_speech() {
+        if length > EDGE_FRAMES { s.drop_head(length - EDGE_FRAMES) }
+        return .None
+    }
+    let silence = s.silent_tail()
+    if silence >= PAUSE_END_FRAMES || (length >= SOFT_LIMIT_FRAMES && silence > 0) { return s.finish() }
+    if length >= HARD_LIMIT_FRAMES { return .Some(s.take_head(s.quietest_recent_frame() + 1)) }
+    .None
+}
+
+/// Ends the stream. Returns the open segment when it holds enough speech.
+pub fn Segmenter.finish(mut s: Segmenter) -> Option<SpeechSegment> {
+    let silence = s.silent_tail()
+    let speech = count_speech(s.voices)
+    let length = s.voices.len()
+    let extra = silence - std.num.min(silence, EDGE_FRAMES)
+    let segment = if speech >= LEAST_SPEECH_FRAMES { Option.Some(s.take_head(length - extra)) } else { .None }
+    s.drop_head(s.voices.len())
+    segment
+}
+
+/// Silence around a segment, because a recognizer can lose a word at the edge.
+pub fn pad_edges(samples: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(RECOGNIZER_PADDING, 0.0)
+    for sample in samples { out.push(sample) }
+    for _ in 0..RECOGNIZER_PADDING { out.push(0.0) }
+    out
+}
+
+priv fn Segmenter.take_head(mut s: Segmenter, frames: u64) -> SpeechSegment {
+    let segment = SpeechSegment {
+        start_ms: frames_to_ms(s.start),
+        end_ms: frames_to_ms(s.start + frames),
+        samples: s.samples.view_of()[..frames * FRAME].to_vec(),
+    }
+    s.drop_head(frames)
+    segment
+}
+
+priv fn Segmenter.drop_head(mut s: Segmenter, frames: u64) {
+    s.samples.drop_front(frames * FRAME)
+    s.voices.drop_front(frames)
+    s.start += frames
+}
+
+priv fn Segmenter.has_speech(s: Segmenter) -> bool { s.voices.contains(.Speech) }
+
+priv fn Segmenter.silent_tail(s: Segmenter) -> u64 {
+    let n: u64 = 0
+    while n < s.voices.len() && s.voices[s.voices.len() - 1 - n] is .Quiet { n += 1 }
+    n
+}
+
+priv fn Segmenter.quietest_recent_frame(s: Segmenter) -> u64 {
+    let length = s.voices.len()
+    let best = length - CUT_SEARCH_FRAMES
+    let lowest = std.f32.INFINITY
+    for i in length - CUT_SEARCH_FRAMES..length {
+        let level = rms(s.samples.view_of()[i * FRAME..(i + 1) * FRAME])
+        if level < lowest {
+            best = i
+            lowest = level
+        }
+    }
+    best
+}
+
+priv fn count_speech(voices: Vec<Voice>) -> u64 {
+    let n: u64 = 0
+    for voice in voices {
+        if voice is .Speech { n += 1 }
+    }
+    n
+}
+
+pub fn frames_to_ms(frames: u64) -> u64 { frames * FRAME * 1_000 / moustache.SAMPLE_RATE }

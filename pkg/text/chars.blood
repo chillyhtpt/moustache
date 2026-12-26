@@ -1,0 +1,80 @@
+/// Scalars and word edges. Every offset is a UTF-8 boundary.
+namespace moustache.text
+
+/// Bytes `[from, to)` of a text.
+@derive(Copy, Eq, Show)
+priv struct Span { from: u64, to: u64 }
+
+/// The runs between Unicode whitespace, in order.
+priv fn words(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let start: Option<u64> = .None
+    for (at, c) in text.char_indices() {
+        if std.text.is_whitespace(c) {
+            if start is .Some(from) { out.push(Span { from, to: at }) }
+            start = .None
+        } else if start is .None {
+            start = .Some(at)
+        }
+    }
+    if start is .Some(from) { out.push(Span { from, to: text.len() }) }
+    out
+}
+
+pub fn count_words(text: str) -> u64 { words(text).len() }
+
+/// `text[span]` without the punctuation around it. Empty at `span.to` when no letter or digit is left.
+priv fn core_of(text: str, span: Span) -> Span {
+    let found: Option<Span> = .None
+    let at = span.from
+    while at < span.to {
+        let d = text.decode_char(at)
+        if std.text.is_alphanumeric(d.c) {
+            let from = if found is .Some(core) { core.from } else { at }
+            found = .Some(Span { from, to: at + d.len })
+        }
+        at += d.len
+    }
+    found ?? Span { from: span.to, to: span.to }
+}
+
+/// `word` without the punctuation around it.
+priv fn bare(word: str) -> view str {
+    let core = core_of(word, Span { from: 0, to: word.len() })
+    word[core.from..core.to]
+}
+
+priv fn is_upper(c: std.text.Char) -> bool { std.text.lower_char(c) != c }
+
+/// `ß` has no one-scalar capital, but it is a small letter.
+priv fn is_lower(c: std.text.Char) -> bool { std.text.upper_char(c) != c || c == 0xdf }
+
+priv fn char_before(text: str, at: u64) -> Option<std.text.Char> {
+    if at == 0 { return .None }
+    .Some(text.decode_char(text.char_start_before(at)).c)
+}
+
+priv fn char_after(text: str, at: u64) -> Option<std.text.Char> {
+    if at >= text.len() { return .None }
+    .Some(text.decode_char(at).c)
+}
+
+/// `text` with a capital first letter. The Dutch "ij" is one letter: "ijs" gives "IJs".
+priv fn capitalized(text: str) -> str {
+    if text.starts_with("ij") { return "IJ${text[2..text.len()]}" }
+    if text.is_empty() { return "" }
+    let first = text.decode_char(0)
+    let out = std.text.from_scalar(std.text.upper_char(first.c))
+    out.push(text[first.len..text.len()])
+    out
+}
+
+priv fn is_word_char(c: Option<std.text.Char>) -> bool {
+    if c is .Some(letter) { std.text.is_alphanumeric(letter) } else { false }
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}

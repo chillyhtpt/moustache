@@ -1,0 +1,59 @@
+/// The parts of the speech engines that a command line needs and `moustache.Recognizer` does not have.
+namespace moustache.cli
+
+pub shareable service Engines {
+    /// Loads the model, so a time measurement does not contain the load.
+    fn prepare(engine: moustache.Engine) fails { moustache.SpeechError }
+    /// "gpu" or "cpu", or empty when the model is not in the memory.
+    fn processor(engine: moustache.Engine) -> str
+    /// Takes all models out of the memory. An MCP server can wait for days between two calls.
+    fn release()
+}
+
+pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech.Parakeet, moustache.speech.Speakers } {
+    fn prepare(engine: moustache.Engine) fails { moustache.SpeechError } {
+        match engine { .Gemma => moustache.speech.Gemma.prewarm()?, .Parakeet => moustache.speech.Parakeet.prewarm()? }
+    }
+    fn processor(engine: moustache.Engine) -> str {
+        match engine {
+            .Gemma => match moustache.speech.Gemma.unload_if_idle() {
+                .Loaded { backend: .Gpu } => "gpu",
+                .Loaded { backend: .Cpu } => "cpu",
+                .Unloaded => "",
+            },
+            .Parakeet => "cpu",
+        }
+    }
+    fn release() {
+        moustache.speech.Gemma.unload()
+        moustache.speech.Parakeet.unload()
+        moustache.speech.Speakers.unload()
+    }
+}
+
+/// The model that an engine needs.
+pub fn model_of(engine: moustache.Engine) -> moustache.speech.ModelId { match engine { .Gemma => .Gemma, .Parakeet => .Parakeet } }
+
+pub fn engine_name(engine: moustache.Engine) -> str { match engine { .Gemma => "gemma", .Parakeet => "parakeet" } }
+
+/// The engine for this work, and the engine that can continue when it fails. The user gets the engine that they
+/// name, and nothing else.
+@derive(Copy)
+pub struct EngineChoice.Plan { pub first: moustache.Engine, pub spare: Option<moustache.Engine> = .None }
+
+pub fn plan_engine(choice: EngineChoice, preferred: moustache.Engine, language: Option<str>) -> EngineChoice.Plan needs { Models } fails { Fault } {
+    let named: Option<moustache.Engine> = match choice { .Auto => .None, .Parakeet => .Some(.Parakeet), .Gemma => .Some(.Gemma) }
+    if named is .Some(engine) {
+        if !Models.installed(model_of(engine)) { fail .ModelMissing(model_of(engine)) }
+        return EngineChoice.Plan { first: engine }
+    }
+    let other: moustache.Engine = if preferred is .Gemma { .Parakeet } else { .Gemma }
+    let spare: Option<moustache.Engine> = if can_do(other, language) { .Some(other) } else { .None }
+    if can_do(preferred, language) { return EngineChoice.Plan { first: preferred, spare } }
+    let .Some(engine) = spare else { fail .ModelMissing(model_of(preferred)) }
+    EngineChoice.Plan { first: engine }
+}
+
+priv fn can_do(engine: moustache.Engine, language: Option<str>) -> bool needs { Models } {
+    Models.installed(model_of(engine)) && (engine is .Gemma || moustache.speech.parakeet_knows(language))
+}

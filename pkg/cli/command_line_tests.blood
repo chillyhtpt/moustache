@@ -1,0 +1,58 @@
+namespace moustache.cli
+
+priv fn transcribe_options(args: Vec<str>) -> TranscribeOptions fails { cli.Usage } {
+    match parse_line(args)?.command { .Transcribe { options } => options.clone(), _ => fail cli.refuse("not transcribe") }
+}
+
+test "a transcription is a saved meeting with notes in Markdown" {
+    let o = transcribe_options(["transcribe", "call.wav"])?
+    assert o.mode is .Meeting
+    assert o.model is .Auto
+    assert o.format is .Md
+    assert o.save
+    assert o.wants_notes()
+    assert language_of(o.lang) == .None
+}
+
+test "each option of a transcription is read" {
+    let o = transcribe_options([
+        "transcribe", "memo.flac", "--mode", "memo", "--model", "gemma", "--lang", "ZH", "--format", "srt", "--out", "x.srt", "--no-save",
+    ])?
+    assert o.mode is .Memo
+    assert o.model is .Gemma
+    assert language_of(o.lang) == .Some("zh")
+    assert o.format is .Srt
+    assert o.out == .Some("x.srt")
+    assert !o.save
+    assert !o.wants_notes()
+}
+
+test "the last flag wins" {
+    assert transcribe_options(["transcribe", "a.wav", "--no-summarize", "--summarize"])?.wants_notes()
+    assert !transcribe_options(["transcribe", "a.wav", "--summarize", "--no-summarize"])?.wants_notes()
+    assert transcribe_options(["transcribe", "a.wav", "--no-save", "--save"])?.save
+}
+
+test "the other commands are read" {
+    assert parse_line(["meetings", "list", "--limit", "5", "--json"])?.command is .Meetings { command: .List { limit: 5, json: true } }
+    assert parse_line(["meetings", "show", "12", "--format", "json"])?.command is .Meetings { command: .Show { id: 12, format: .Json } }
+    assert parse_line(["meetings", "search", "sorter"])?.command is .Meetings { command: .Search { query, .. } } && query == "sorter"
+    assert parse_line(["status", "--json"])?.command is .Status { json: true }
+    assert parse_line(["mcp"])?.command is .Mcp
+    assert parse_line(["inspect", "a.wav", "--json"])?.command is .Inspect { json: true, .. }
+    assert parse_line(["models"])?.command is .Models { command: .List { json: false } }
+    assert parse_line(["models", "install", "gemma"])?.command is .Models { command: .Install { model: .Gemma } }
+}
+
+test "the data folder and quiet work before and after the command" {
+    assert parse_line(["--data-dir", "/d", "-q", "status"])?.data_dir == .Some("/d")
+    let after = parse_line(["status", "--data-dir", "/d", "--quiet"])?
+    assert after.data_dir == .Some("/d")
+    assert after.quiet
+}
+
+test "a wrong value is a usage error with status 2" {
+    for wrong in ["--mode=nope", "--format=docx", "--model=whisper"] {
+        assert (try parse_line(["transcribe", "a.wav", wrong.clone()])) is .Err(u) && u.code == USAGE_STATUS
+    }
+}
