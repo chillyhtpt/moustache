@@ -81,7 +81,9 @@ def moustache(loud=0.0, tilt=0.0, stretch=1.0):
     left = (-c, n, n * s, c * s, 0, 0)
     # The bridge keeps the halves together when they turn.
     y, r = 1 + 7 * loud, (8 + 6 * loud) * stretch
-    bridge = f"M-9 {y - r * 0.6}Q0 {y - r * 0.25} 9 {y - r * 0.6}V{y + r * 0.8}Q0 {y + r * 0.95} -9 {y + r * 0.8}Z"
+    # Its lower corners are inside the halves, so that the lower edge is one smooth arch.
+    w, low = 9 + 9 * loud, y + r * (0.8 + 0.06 * loud)
+    bridge = f"M-9 {y - r * 0.6}Q0 {y - r * (0.25 + 0.6 * loud)} 9 {y - r * 0.6}L{w} {low}Q0 {y + r * (0.95 - 0.75 * loud)} {-w} {low}Z"
     both = joined(svg(HALF, right), svg(HALF, left), svg(bridge))
     t = math.radians(tilt)
     turned = pathops.Path()
@@ -316,7 +318,7 @@ def make_pictures():
     (V2 / "public/moustache-mark.svg").write_text(logo_svg())
     mark = path_of(moustache(0.1), (0.42, 0, 0, 0.42, 54, 45))
     (assets / "moustache-logo.svg").write_text(
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 430 100" role="img" aria-label="Moustache">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 446 100" role="img" aria-label="Moustache">'
         f'<path fill="{VIOLET}" d="{path_of(svg(BUBBLE), (0.43, 0, 0, 0.43, 54, 48))}"/><path fill="{LIME}" d="{mark}"/>'
         f'{words("Moustache", "Grandstander-Bold.ttf", 62, 118, 64, VIOLET)}</svg>\n')
     (assets / "banner.svg").write_text(banner(1280, 400))
