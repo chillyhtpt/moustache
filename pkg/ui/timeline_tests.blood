@@ -216,9 +216,9 @@ test "banners show one at a time" {
     let state = ready([])
     state.banners = [.SavedAudio, .Update { version: "3.0.1" }]
     let s = main_stage(move state)
-    assert !s.shows("This Moustache.0.1 is ready.")
+    assert !s.shows("Version 3.0.1 is ready.")
     assert s.press("Close")
-    assert s.shows("This Moustache.0.1 is ready.")
+    assert s.shows("Version 3.0.1 is ready.")
 }
 
 test "a row of the meetings has one name with its title, source and time" {
