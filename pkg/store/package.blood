@@ -2,7 +2,7 @@
 /// `tests` runs python3 to build old files and to check the new file with another SQLite.
 Package {
     name: "moustache.store"
-    version: "3.0.0"
+    version: "1.0.0"
     caps: [.Clock, .Fs, .Stdio]
     test_caps: [.Env, .Process, .Scheduler]
     deps: [

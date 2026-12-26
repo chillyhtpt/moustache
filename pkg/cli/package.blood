@@ -3,7 +3,7 @@
 /// an `ffi` part in a package that does that.
 Package {
     name: "moustache.cli"
-    version: "3.0.0"
+    version: "1.0.0"
     entry: "moustache.cli.main"
     caps: [.Fs, .Clock, .Stdio, .Env, .Process]
     test_caps: [.Scheduler]

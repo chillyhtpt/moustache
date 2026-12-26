@@ -3,7 +3,7 @@
 /// where the libraries come from. `memcpy` copies results out of memory that sherpa-onnx owns.
 Package {
     name: "moustache.speech"
-    version: "3.0.0"
+    version: "1.0.0"
     entry: "moustache.speech.check.main"
     caps: [.Fs, .Clock, .Stdio, .Env]
     test_caps: [.Scheduler]

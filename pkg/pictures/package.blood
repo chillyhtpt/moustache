@@ -3,7 +3,7 @@
 /// an `ffi` part in a package that connects the C interface of `ui`.
 Package {
     name: "moustache.pictures"
-    version: "3.0.0"
+    version: "1.0.0"
     entry: "moustache.pictures.main"
     caps: [.Clock, .Fs, .Stdio, .Env]
     deps: [

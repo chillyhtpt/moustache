@@ -225,7 +225,10 @@ priv fn App.take_tray(mut a: App, event: moustache.platform.TrayEvent, now: std.
         },
     }
     match choice {
-        .Open => out.push(.Tell(.OpenMain)),
+        .Open => {
+            out.push(.Tell(.OpenMain))
+            out.push(.Frame(.Show))
+        },
         .TakeNotes => a.answer(.StartMeeting(.OnlineCall), now, mut out),
         .StartWithWindows => out.push(.ToggleStart),
         .Quit => out.push(.Quit),

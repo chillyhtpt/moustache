@@ -11,6 +11,8 @@ pub enum FrameAction {
     Minimize
     /// Fills the screen, or goes back to the earlier size.
     Maximize
+    /// Brings the window back from the taskbar, before the other windows.
+    Show
 }
 
 /// `RECT`

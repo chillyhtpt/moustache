@@ -3,7 +3,7 @@
 /// The rules are pure functions and run in tests on each operating system.
 Package {
     name: "moustache.platform"
-    version: "3.0.0"
+    version: "1.0.0"
     entry: "moustache.platform.probe.main"
     caps: [.Fs, .Clock, .Stdio, .Env]
     deps: [Dep { name: "moustache" }]

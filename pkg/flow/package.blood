@@ -2,7 +2,7 @@
 /// meeting and its notes. Pure: no host capabilities and no C. `tests` holds its tests.
 Package {
     name: "moustache.flow"
-    version: "3.0.0"
+    version: "1.0.0"
     caps: []
     deps: [Dep { name: "moustache" }, Dep { name: "moustache.text" }]
     batches: [

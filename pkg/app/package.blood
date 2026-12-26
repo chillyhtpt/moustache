@@ -3,7 +3,7 @@
 /// Blood asks for an `ffi` part in a package that does that.
 Package {
     name: "moustache.app"
-    version: "3.0.0"
+    version: "1.0.0"
     entry: "moustache.app.main"
     caps: [.Fs, .Clock, .Stdio, .Env, .Process, .Scheduler]
     deps: [

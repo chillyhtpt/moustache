@@ -94,6 +94,14 @@ priv fn do_frame_action(title: str, action: FrameAction) needs { User32, Kernel3
     if !(std.os.target() is .Windows) { return }
     let window = own_window(title)
     if window == 0 { return }
-    let command: u64 = match action { .Minimize => 0xF020, .Maximize => if User32.is_maximized(window) != 0 { 0xF120 } else { 0xF030 } }
+    let command: u64 = match action {
+        .Minimize => 0xF020,
+        .Maximize => if User32.is_maximized(window) != 0 { 0xF120 } else { 0xF030 },
+        .Show => {
+            let _ = User32.set_foreground(window)
+            if User32.is_minimized(window) == 0 { return }
+            0xF120
+        },
+    }
     let _ = User32.post_message(window, COMMAND, command, 0)
 }
