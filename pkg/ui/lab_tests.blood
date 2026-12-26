@@ -1,0 +1,60 @@
+namespace moustache.ui
+
+priv fn text_of(locks: [Lock]) -> (str, str) {
+    let before: Vec<str> = [l.before.clone() for l in locks if !l.before.is_empty()]
+    let after: Vec<str> = [l.after.clone() for l in locks if !l.after.is_empty()]
+    (std.text.join(before, " "), std.text.join(after, " "))
+}
+
+test "the words on the table are the words as heard and the final words" {
+    for (heard, written) in [
+        ("Um, hey, can you uh check it?", "Hey, can you check it?"), ("", ""), ("a b c", ""), ("", "a b"), ("we use cooper netties", "We use Kubernetes."), ("a a b", "b a a"),
+    ] {
+        assert text_of(locks_of(heard, written)) == (heard.clone(), written.clone())
+    }
+}
+
+test "a word with another capital or mark stays" {
+    let locks = locks_of("um send it", "Send it.")
+    assert locks == [Lock { before: "um", after: "" }, Lock { before: "send", after: "Send" }, Lock { before: "it", after: "it." }]
+}
+
+test "the first example uses the rule for filler words" {
+    let s = State {}
+    assert s.lab_words().1 == "Hey, can you check the build before lunch?"
+}
+
+test "the scissors cut each word and then stop" {
+    for cut in Cut.values() {
+        let s = ready([dictated(1, "um hello", "Hello.")])
+        let _ = s.update(.Go(.Lab))
+        let _ = s.update(.ShowCut(cut))
+        let next = s.update(.StartCut)
+        let steps: u64 = 0
+        while next.len() == 1 && next[0] is .Wait { then: .NextCut(turn), .. } {
+            next = s.update(.NextCut(turn))
+            steps += 1
+            assert steps < 100
+        }
+        assert s.is_cut()
+        assert s.lab.done == s.locks().len()
+    }
+}
+
+test "another example stops the scissors of the one before" {
+    let s = ready([])
+    let first = s.update(.StartCut)
+    let _ = s.update(.ShowCut(.Names))
+    assert first[0] is .Wait { then: .NextCut(turn), .. } && s.update(.NextCut(turn)) == []
+    assert s.lab.done == 0
+}
+
+test "the chair of the user is empty before the first dictation" {
+    let s = ready([])
+    let _ = s.update(.Go(.Lab))
+    let _ = s.update(.ShowCut(.Mine))
+    let shown = stage(move s, .Main)
+    assert shown.shows("Your chair is empty.")
+    assert shown.has("Test field")
+    assert !shown.has("Trim it")
+}

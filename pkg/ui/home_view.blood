@@ -1,35 +1,86 @@
-/// The home page: how to start, the numbers, a place to try, and the dictations by day.
+/// The home page: how to start, the numbers and the newest dictations. History has all dictations by day.
 namespace moustache.ui
 
 fn draw_home(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let key = key_label(s.settings.keys.key)
-    page(mut v, p, "home", "Speak in any application", "Hold $key and talk. Press it two times to talk without the key.") { mut v =>
+    page(mut v, p, "home", "", "") { mut v =>
+        draw_hero(s, mut v)
         draw_stats(s, mut v, p)
-        v.row("start", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
-            panel(mut v, p, "try") { mut v =>
-                about(mut v, p, "Try it here", "Select the field, hold $key and talk.")
-                plain_field(mut v, p, "trial", "Test field", s.trial.typed, |move text| .EditTrial(move text))
-            }
-            panel(mut v, p, "files") { mut v =>
-                about(mut v, p, "Transcribe a file", "A recording or a video becomes a transcript with speakers and notes.")
-                button(mut v, p, "import", "Import a recording", .Quiet, .ImportRecording)
-            }
+        v.row("latest top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            line(mut v, "name", "Latest", p.text, display(21.0))
+            v.space()
+            if !s.latest().is_empty() { button(mut v, p, "all", "Show all", .Bare, .Go(.History)) }
         }
-        draw_dictations(s, mut v, p)
+        draw_latest(s, mut v, p)
     }
 }
 
+/// How to start, in the colors of the logo. The moustache moves with the voice of the user.
+fn draw_hero(s: State, mut v: ui.View<Msg>) {
+    let key = key_label(s.settings.keys.key)
+    let style = v.style(ui.Style { bg: paint(VIOLET), radius: 26.0 })
+    v.row("hero", ui.Box { w: .Fill, gap: 26.0, align: .Center, pad: ui.Insets.xy(30.0, 26.0), style }) { mut v =>
+        logo(mut v, "logo", 116.0, 0xffffff, VIOLET, LOUD[if s.bar is .Listening { .. } { loud_frame(s.loud) } else { 3 }])
+        v.col("words", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            para(mut v, "name", "Hold $key and talk", 0xffffff, display(31.0))
+            para(mut v, "help", "Your words appear where your cursor is. Press $key two times to talk without the key.", LILAC, plain(16.0))
+            v.spacer("above button", .Fill, .Fixed(4.0))
+            button(mut v, LIGHT, "lab", "Visit The Barber Shop", .Pop, .Go(.Lab))
+        }
+    }
+}
+
+/// The three numbers are one button: the page behind them has the details.
 fn draw_stats(s: State, mut v: ui.View<Msg>, p: Palette) {
     let all = [
         ("Words today", grouped(s.stats.words_today)), ("Words in total", grouped(s.stats.words_total)),
         ("Time saved", spent(s.stats.seconds_saved)),
     ]
-    v.row("stats", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
-        for one in all {
-            let style = v.style(card(p))
-            v.col(one.0, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(16.0, 12.0), style }) { mut v =>
-                line(mut v, "number", one.1, p.text, inter(24.0, ui.FACE_SEMIBOLD))
-                line(mut v, "about", one.0, p.muted, inter(12.0))
+    let says = "Your insights. ${all[0].0}: ${all[0].1}. ${all[1].0}: ${all[1].1}. ${all[2].0}: ${all[2].1}."
+    let style = v.style(named_only(ui.Style { bg: paint(p.surface), hover_bg: paint(p.soft), pressed_bg: paint(p.hover), border: paint(p.line), border_w: 1.5, radius: CARD_RADIUS }))
+    v.stack("stats", ui.Box { w: .Fill }) { mut v =>
+        v.button_box("action", says, .Fill, .Fill, style, .Go(.Insights))
+        v.row("looks", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(24.0, 18.0) }) { mut v =>
+            v.decorative()
+            for one in all {
+                v.col(one.0, ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    line(mut v, "number", one.1, p.accent, display(33.0))
+                    line(mut v, "about", one.0, p.muted, plain(15.0))
+                }
+            }
+            line(mut v, "more", "See more", p.accent, strong(14.5))
+            icon(mut v, "arrow", .Next, p.accent, 14.0)
+        }
+    }
+}
+
+/// The number of dictations on the home page.
+const LATEST: u64 = 5
+
+/// The newest dictations, also while History shows its trash or a search.
+fn State.latest(s: State) -> Vec<moustache.store.Entry> {
+    if !(s.home.shelf is .Timeline) || !s.home.search.trim_view().is_empty() { return [] }
+    [s.home.entries[i].clone() for i in 0..std.num.min(LATEST, s.home.entries.len())]
+}
+
+/// One line for each dictation. The row opens it in History.
+fn draw_latest(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let entries = s.latest()
+    if entries.is_empty() {
+        if !(s.home.shelf is .Timeline) || !s.home.search.trim_view().is_empty() { button(mut v, p, "all", "Show the history", .Quiet, .Go(.History)) }
+        else { let _ = draw_list_state(s, mut v, p, s.home) }
+        return
+    }
+    v.col("latest", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        for i in 0..entries.len() {
+            let .Dictation(d) = entries[i].content else { continue }
+            v.stack_at("entry", entries[i].id.raw.to_u64(), ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
+                v.button_box("open", s.entry_name(entries[i]), .Fill, .Fill, v.style(named_only(ui.Style { bg: clear(p.soft), hover_bg: paint(p.soft), pressed_bg: paint(p.hover), radius: RADIUS })), .ShowInHistory(entries[i].id))
+                v.row("looks", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.decorative()
+                    line(mut v, "time", s.clock.time(entries[i].at), p.muted, plain(14.5))
+                    para(mut v, "words", snippet(d.written, 72), p.text, plain(16.0))
+                    line(mut v, "from", source_text(entries[i]), p.muted, plain(14.5))
+                }
             }
         }
     }
@@ -50,23 +101,23 @@ pub fn spent(seconds: u64) -> str {
     if minutes < 60 { "$minutes min" } else { "${minutes / 60} h ${minutes % 60} min" }
 }
 
-fn draw_dictations(s: State, mut v: ui.View<Msg>, p: Palette) {
-    v.row("history top", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-        line(mut v, "name", "Your dictations", p.text, inter(16.0, ui.FACE_SEMIBOLD))
-        v.space()
-        v.row("find", ui.Box { w: .Fixed(260.0) }) { mut v =>
-            plain_field(mut v, p, "search", "Search in dictations", s.home.search, |move text| .Search { list: .Dictations, text: move text })
+fn draw_history(s: State, mut v: ui.View<Msg>, p: Palette) {
+    page(mut v, p, "history", "History", "Everything that you said. It stays on this computer.") { mut v =>
+        v.row("history top", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            v.row("find", ui.Box { w: .Fill }) { mut v =>
+                plain_field(mut v, p, "search", "Search in dictations", s.home.search, |move text| .Search { list: .Dictations, text: move text })
+            }
+            draw_shelves(mut v, p, s.home)
         }
-        draw_shelves(mut v, p, s.home)
-    }
-    if draw_list_state(s, mut v, p, s.home) { return }
-    let entries = s.home.entries.clone()
-    v.col("history", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-        for i in 0..entries.len() {
-            draw_day(s, mut v, p, entries, i)
-            draw_dictation(s, mut v, p, entries[i])
+        if draw_list_state(s, mut v, p, s.home) { return }
+        let entries = s.home.entries.clone()
+        v.col("entries", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            for i in 0..entries.len() {
+                draw_day(s, mut v, p, entries, i)
+                draw_dictation(s, mut v, p, entries[i])
+            }
+            draw_older(mut v, p, s.home)
         }
-        draw_older(mut v, p, s.home)
     }
 }
 
@@ -76,11 +127,11 @@ fn draw_dictation(s: State, mut v: ui.View<Msg>, p: Palette, e: moustache.store.
     let is_open = s.open_row == .Some(e.id)
     let name = s.entry_name(e)
     let style = v.style(card(p))
-    v.col_at("entry", e.id.raw.to_u64(), ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(14.0, 8.0), style }) { mut v =>
+    v.col_at("entry", e.id.raw.to_u64(), ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(18.0, 10.0), style }) { mut v =>
         v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            line(mut v, "time", s.clock.time(e.at), p.muted, inter(12.0, ui.FACE_TABULAR_MONO))
-            line(mut v, "from", source_text(e), p.muted, inter(12.0))
-            if outcome(d) is .Some(text) { line(mut v, "outcome", text, p.warn, inter(12.0)) }
+            line(mut v, "time", s.clock.time(e.at), p.muted, plain(13.5))
+            line(mut v, "from", source_text(e), p.muted, plain(13.5))
+            if outcome(d) is .Some(text) { line(mut v, "outcome", text, p.warn, plain(13.5)) }
             v.space()
             if e.trashed_at is .Some(_) {
                 small(mut v, p, "restore", "Restore", name, .Untrash(e.id))
@@ -92,7 +143,7 @@ fn draw_dictation(s: State, mut v: ui.View<Msg>, p: Palette, e: moustache.store.
             small(mut v, p, "details", if is_open { "Less" } else { "Details" }, name, .ToggleRow(e.id))
             v.describe(if is_open { ui.EXPANDED } else { 0 }, name)
         }
-        para(mut v, "words", if is_open { d.written.clone() } else { snippet(d.written, 320) }, p.text, inter(14.0))
+        para(mut v, "words", if is_open { d.written.clone() } else { snippet(d.written, 320) }, p.text, plain(16.0))
         if is_open { draw_as_heard(mut v, p, e, d) }
     }
 }
@@ -104,9 +155,9 @@ fn small(mut v: ui.View<Msg>, p: Palette, key: str, label: str, row: str, move m
 }
 
 fn draw_as_heard(mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry, d: moustache.store.Dictation) {
-    v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: paint(p.line) }) })
+    rule(mut v, p, "rule")
     heading(mut v, p, "heard title", "As heard")
-    para(mut v, "heard", if d.heard == d.written { "The final words are the words as heard." } else { d.heard.clone() }, p.muted, inter(14.0))
+    para(mut v, "heard", if d.heard == d.written { "The final words are the words as heard." } else { d.heard.clone() }, p.muted, plain(15.0))
     v.row("heard actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
         if e.trashed_at is .None {
             button(mut v, p, "paste", "Paste again", .Quiet, .PasteAgain(e.id))
@@ -114,7 +165,7 @@ fn draw_as_heard(mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry, d: m
         }
         if d.heard != d.written { button(mut v, p, "copy heard", "Copy as heard", .Bare, .Copy(d.heard.clone())) }
         v.space()
-        line(mut v, "took", "Spoken in ${length(d.audio_ms)}, ready in ${tenths(d.recognize_ms + d.polish_ms + d.paste_ms)} s", p.muted, inter(12.0))
+        line(mut v, "took", "Spoken in ${length(d.audio_ms)}, ready in ${tenths(d.recognize_ms + d.polish_ms + d.paste_ms)} s", p.muted, plain(13.5))
     }
 }
 
@@ -138,7 +189,7 @@ fn draw_day(s: State, mut v: ui.View<Msg>, p: Palette, entries: [moustache.store
 
 fn draw_older(mut v: ui.View<Msg>, p: Palette, t: Timeline) {
     if t.has_more { button(mut v, p, "older", "Show older", .Quiet, .ShowOlder(t.only)) }
-    else if t.entries.len() + PAGE_SIZE > MOST_SHOWN { para(mut v, "limit", "Use the search to find older ones.", p.muted, inter(12.0)) }
+    else if t.entries.len() + PAGE_SIZE > MOST_SHOWN { para(mut v, "limit", "Use the search to find older ones.", p.muted, plain(13.5)) }
 }
 
 /// What the list shows without entries. `false` when it has entries.

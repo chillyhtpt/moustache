@@ -104,6 +104,11 @@ priv fn answer(move request: moustache.ui.Request, now: std.time.Timestamp, mut 
             .Ok(entries) => .TimelineLoaded { list, turn, entries },
             .Err(error) => .TimelineFailed { list, turn, error },
         })),
+        // The other pages do not need these numbers, so an error stays on their page.
+        .LoadInsights { day_start } => {
+            let found = try moustache.store.Store.insights(day_start)
+            out.push(.Tell(match move found { .Ok(facts) => .InsightsAre(facts), .Err(error) => .InsightsFailed(error) }))
+        },
         .LoadStats { day_start } => out.push(.Tell(.StatsAre(moustache.store.Store.stats(day_start)?))),
         .LoadEntry(id) => out.push(load_entry(id)),
         .Trash(id) => moustache.store.Store.move_to_trash(id, now)?,

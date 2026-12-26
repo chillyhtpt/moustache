@@ -4,15 +4,19 @@ namespace moustache.ui
 fn draw_setup(s: State, mut v: ui.View<Msg>, p: Palette) {
     let step = s.settings.setup
     let number: u64 = match step { .Microphone => 1, .Key => 2, .FirstDictation | .Finished => 3 }
-    let style = v.style(ui.Style { pad: ui.Insets.xy(28.0, 24.0), ..card(p) })
-    v.col("setup", ui.Box { w: .Fixed(520.0), gap: 14.0, style }) { mut v =>
-        line(mut v, "step", "Step $number of 3", p.muted, inter(12.0))
+    let style = v.style(ui.Style { pad: ui.Insets.xy(32.0, 26.0), radius: 26.0, ..card(p) })
+    // The moustache listens from the first moment.
+    let frame = if step is .Microphone { loud_frame(s.trial.level) } else if s.trial.key_seen || s.trial.words.is_some() { 12 } else { 3 }
+    logo(mut v, "logo", 104.0, VIOLET, LIME, LOUD[frame])
+    v.spacer("under logo", .Fixed(1.0), .Fixed(14.0))
+    v.col("setup", ui.Box { w: .Fixed(560.0), gap: 14.0, style }) { mut v =>
+        line(mut v, "step", "Step $number of 3", p.muted, plain(13.5))
         match step {
             .Microphone => draw_microphone_step(s, mut v, p)
             .Key => draw_key_step(s, mut v, p)
             .FirstDictation | .Finished => draw_first_step(s, mut v, p)
         }
-        draw_download(s, mut v, p, 460.0)
+        draw_download(s, mut v, p, 496.0)
         v.row("go", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
             if number > 1 { button(mut v, p, "back", "Back", .Quiet, .SetupBack) }
             button(mut v, p, "next", s.next_label(), .Primary, .SetupNext)
@@ -33,17 +37,17 @@ fn State.next_label(s: State) -> str {
 }
 
 fn title(mut v: ui.View<Msg>, p: Palette, text: str, help: str) {
-    para(mut v, "title", text, p.text, inter(22.0, ui.FACE_SEMIBOLD))
-    para(mut v, "help", help, p.muted, inter(14.0))
+    para(mut v, "title", text, p.text, display(27.0))
+    para(mut v, "help", help, p.muted, plain(15.0))
 }
 
 fn draw_microphone_step(s: State, mut v: ui.View<Msg>, p: Palette) {
     title(mut v, p, "Can Moustache hear you?", "Say a few words. Your voice stays on this computer.")
-    meter(mut v, "level", "Microphone level", s.trial.level, 460.0, p.line, p.live)
+    meter(mut v, "level", "Microphone level", s.trial.level, 496.0, p.line, p.live)
     if s.trial.loudest >= HEARD_LEVEL {
-        para(mut v, "result", "Moustache hears you.", p.good, inter(14.0, ui.FACE_MEDIUM))
+        para(mut v, "result", "Moustache hears you.", p.good, strong(15.0))
     } else {
-        para(mut v, "result", "No sound yet. Select another microphone if the line does not move.", p.muted, inter(14.0))
+        para(mut v, "result", "No sound yet. Select another microphone if the line does not move.", p.muted, plain(15.0))
     }
     draw_microphones(s, mut v, p)
 }
@@ -53,9 +57,9 @@ fn draw_key_step(s: State, mut v: ui.View<Msg>, p: Palette) {
     title(mut v, p, "Hold one key and talk", "Hold $key while you talk. Press it two times to talk without the key. Esc cancels.")
     draw_keys(s, mut v, p)
     if s.trial.key_seen {
-        para(mut v, "result", "The key works.", p.good, inter(14.0, ui.FACE_MEDIUM))
+        para(mut v, "result", "The key works.", p.good, strong(15.0))
     } else {
-        para(mut v, "result", "Press $key now to test it.", p.muted, inter(14.0))
+        para(mut v, "result", "Press $key now to test it.", p.muted, plain(15.0))
     }
 }
 
@@ -64,9 +68,9 @@ fn draw_first_step(s: State, mut v: ui.View<Msg>, p: Palette) {
     title(mut v, p, "Say your first sentence", "Select the field. Hold $key, talk, and release the key.")
     plain_field(mut v, p, "trial", "Test field", s.trial.typed, |move text| .EditTrial(move text))
     if s.trial.words.is_some() {
-        para(mut v, "result", "It works. Do the same in any application.", p.good, inter(14.0, ui.FACE_MEDIUM))
+        para(mut v, "result", "It works. Do the same in any application.", p.good, strong(15.0))
     } else if !(s.download is .Ready) {
-        para(mut v, "result", "The models are not ready yet. You can finish setup now and dictate when the download ends.", p.muted, inter(14.0))
+        para(mut v, "result", "The models are not ready yet. You can finish setup now and dictate when the download ends.", p.muted, plain(15.0))
     }
 }
 

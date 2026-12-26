@@ -8,7 +8,7 @@ fn draw_meeting(s: State, mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
     }
     let summary = m.record.summary.clone()
     let long = if summary.duration_ms is .Some(ms) { ", ${length(ms)}" } else { "" }
-    line(mut v, "when", "${s.clock.day(m.record.at)}, ${s.clock.time(m.record.at)}$long", p.muted, inter(12.0))
+    line(mut v, "when", "${s.clock.day(m.record.at)}, ${s.clock.time(m.record.at)}$long", p.muted, plain(13.5))
     v.row("parts", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
         option(mut v, p, "notes", "Notes", m.part is .Notes, .Part(.Notes))
         option(mut v, p, "transcript", "Transcript", m.part is .Transcript, .Part(.Transcript))
@@ -32,7 +32,7 @@ fn draw_notes(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
     v.col("notes", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         for i in m.notes_reel.first..std.num.min(m.notes_reel.first + SHOWN_ROWS, rows.len()) {
             match rows[i] {
-                .MyHeading => line(mut v, "mine", "My notes", p.text, inter(14.0, ui.FACE_SEMIBOLD))
+                .MyHeading => line(mut v, "mine", "My notes", p.text, strong(15.0))
                 .Line(at) => {
                     v.col_at("line", at, ui.Box { w: .Fill }) { mut v =>
                         plain_field(mut v, p, "note line", "Note ${at + 1}", m.lines[at], |move text| .EditLine { at, text: move text })
@@ -42,7 +42,7 @@ fn draw_notes(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
                 .Draft => {
                     plain_field(mut v, p, "note draft", "Add a note", m.draft, |move text| .EditDraft(move text))
                     v.on_key(.Enter, ui.Mods {}, .NextLine { at: m.lines.len() })
-                    if m.lines.is_empty() { para(mut v, "draft help", "Type a note and press Enter. Only you change these notes.", p.muted, inter(12.0)) }
+                    if m.lines.is_empty() { para(mut v, "draft help", "Type a note and press Enter. Only you change these notes.", p.muted, plain(13.5)) }
                 }
                 .AiHeading => draw_ai_heading(mut v, p, m)
                 .AiState => draw_ai_state(mut v, p, m)
@@ -54,7 +54,7 @@ fn draw_notes(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
 
 fn draw_ai_heading(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
     v.row("ai", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-        line(mut v, "text", "Written by AI", p.assistant, inter(14.0, ui.FACE_SEMIBOLD))
+        line(mut v, "text", "Written by AI", p.assistant, strong(15.0))
         v.space()
         if !(m.writing is .Running) && !m.record.segments.is_empty() {
             button(mut v, p, "write", if m.record.ai_notes.is_empty() { "Write notes" } else { "Write again" }, .Quiet, .WriteNotes)
@@ -68,16 +68,16 @@ fn draw_ai_state(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting) {
         .Failed => ("The AI could not write the notes. Your notes and the transcript are safe. Try again.", p.warn)
         .Idle => (if m.record.segments.is_empty() { "The transcript is empty, so there is nothing to write." } else { "There are no AI notes yet." }, p.muted)
     }
-    para(mut v, "ai state", text, ink, inter(13.0))
+    para(mut v, "ai state", text, ink, plain(14.5))
 }
 
 /// AI text has its own color and a line at its left, and each note opens its place in the transcript.
 fn draw_ai_note(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting, at: u64) {
     let note = m.record.ai_notes[at].clone()
     let mark = v.style(ui.Style { bg: paint(p.assistant) })
-    v.row_at("ai note", at, ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-        v.rect("mark", ui.Box { w: .Fixed(2.0), h: .Fixed(18.0), style: mark })
-        let font = match note.kind { .Heading => inter(14.0, ui.FACE_SEMIBOLD), .Point | .Paragraph => inter(14.0) }
+    v.row_at("ai note", at, ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(20.0), style: mark })
+        let font = match note.kind { .Heading => strong(15.0), .Point | .Paragraph => plain(15.0) }
         para(mut v, "text", if note.kind is .Point { "- ${note.text}" } else { note.text.clone() }, p.assistant, font)
         for i in 0..std.num.min(note.sources.len(), 3) {
             if segment_at(m.record, note.sources[i]) is .Some(place) {
@@ -115,10 +115,10 @@ fn draw_segment(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting, at: u64, first:
         if at == first || m.record.segments[at - 1].speaker != segment.speaker {
             v.row("who", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                 draw_speaker(mut v, p, m, segment)
-                line(mut v, "time", length(segment.start_ms), p.muted, inter(12.0, ui.FACE_TABULAR_MONO))
+                line(mut v, "time", length(segment.start_ms), p.muted, plain(13.5))
             }
         }
-        para(mut v, "text", segment.text, p.text, inter(14.0))
+        para(mut v, "text", segment.text, p.text, plain(15.0))
         for c in m.record.corrections {
             if c.segment != segment.id { continue }
             draw_correction(mut v, p, c)
@@ -134,14 +134,14 @@ fn draw_speaker(mut v: ui.View<Msg>, p: Palette, m: OpenMeeting, segment: mousta
         v.describe(0, "Change the name")
         return
     }
-    line(mut v, "speaker", "Unknown speaker", p.muted, inter(13.0, ui.FACE_SEMIBOLD))
+    line(mut v, "speaker", "Unknown speaker", p.muted, strong(14.5))
 }
 
 fn draw_correction(mut v: ui.View<Msg>, p: Palette, c: moustache.store.Correction) {
     let is_on = c.state is .Applied
     v.row_at("correction", c.id.raw.to_u64(), ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
         let text = if is_on { "Changed \"${c.change.heard}\" to \"${c.change.written}\"" } else { "Kept \"${c.change.heard}\"" }
-        para(mut v, "text", text, p.assistant, inter(12.0))
+        para(mut v, "text", text, p.assistant, plain(13.5))
         let label = if is_on { "Undo" } else { "Change again" }
         button(mut v, p, "undo", label, .Bare, .SetCorrection { id: c.id, state: if is_on { .Undone } else { .Applied } })
         v.describe(0, text)

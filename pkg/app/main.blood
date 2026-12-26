@@ -90,6 +90,8 @@ priv struct Owner {
     desk: moustache.ui.Desk
     runner: ui.app.Runner<moustache.ui.Window, moustache.ui.Msg>
     icon: Vec<u8>
+    /// The larger picture for the windows. Empty after each window has it.
+    window_icon: Vec<u8>
     ends: bool = false
     clock_at: Option<std.time.Instant> = .None
 }
@@ -106,11 +108,13 @@ priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Opti
     state.settings_page.command_line = command_line_path()
     let owner = Owner {
         app: App.new(settings, folders.clone()), desk: moustache.ui.Desk { state, requests: [] },
-        runner: ui.app.Runner.open<moustache.ui.Window, moustache.ui.Msg>(), icon: tray_icon(),
+        runner: ui.app.Runner.open<moustache.ui.Window, moustache.ui.Msg>(), icon: picture_of("tray.png"), window_icon: picture_of("window.png"),
     }
     defer owner.runner.close()
     owner.runner.set_quit_policy(.Explicit)
     owner.runner.set_idle_wait_ms(16)
+    // The installer puts the letters and the marks next to the program.
+    if program_folder() is .Some(folder) { for one in moustache.ui.FONT_FILES { owner.runner.font(one.face, "$folder${one.file}") } }
     with_workers(lines, Places.of(folders)) {
         owner.show_tray()
         owner.desk.requests = owner.desk.state.start()
@@ -123,10 +127,16 @@ priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Opti
     }
 }
 
-/// The installer puts the picture next to the program. Without it Windows shows its standard icon.
-priv fn tray_icon() -> Vec<u8> needs { std.sys.Process, std.sys.Fs } {
-    let .Ok(program) = (try std.sys.Process.self_path()) else { return [] }
-    std.sys.Fs.read("${folder_of(program)}tray.png") ?? []
+/// The installer puts the pictures next to the program. Without them Windows shows its standard icon.
+priv fn picture_of(name: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } {
+    let .Some(folder) = program_folder() else { return [] }
+    std.sys.Fs.read("$folder$name") ?? []
+}
+
+/// The folder of this program, with its last separator.
+priv fn program_folder() -> Option<str> needs { std.sys.Process } {
+    let .Ok(program) = (try std.sys.Process.self_path()) else { return .None }
+    .Some(folder_of(program))
 }
 
 /// One turn. `false` when Moustache must end.
@@ -139,6 +149,8 @@ priv fn Owner.turn(mut o: Owner, lines: Lines) -> bool needs { OwnerTools } {
     if !o.desk.next(mut o.runner) { return false }
     // Before the first turn there is no window that can tell the screen, and without a screen the bar does not show.
     if o.desk.state.screen is .None { o.look_at_screen() }
+    // Windows makes the main window when it opens for the first time.
+    if !o.window_icon.is_empty() && o.desk.state.main_open && moustache.platform.Appearance.give_icon("Moustache", o.window_icon) { o.window_icon = [] }
     for request in move std.mem.take(mut o.desk.requests) { o.hear(lines, .Ask(move request)) }
     while moustache.platform.Keyboard.next(std.time.millis(0)) is .Some(event) { o.hear(lines, .Key(event)) }
     while moustache.platform.NotificationArea.next(std.time.millis(0)) is .Some(event) { o.hear(lines, .Tray(event)) }

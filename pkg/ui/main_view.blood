@@ -10,12 +10,15 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
     }
     v.row("main", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
         draw_menu(s, mut v, p)
-        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(22.0, 16.0) }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(26.0, 18.0) }) { mut v =>
             draw_recording(s, mut v, p)
             draw_banners(s, mut v, p)
             draw_import(s, mut v, p)
             match s.page {
                 .Home => draw_home(s, mut v, p)
+                .Insights => draw_insights(s, mut v, p)
+                .Lab => draw_lab(s, mut v, p)
+                .History => draw_history(s, mut v, p)
                 .Meetings => draw_meetings(s, mut v, p)
                 .Dictionary => draw_dictionary(s, mut v, p)
                 .Snippets => draw_snippets(s, mut v, p)
@@ -25,10 +28,8 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
             draw_note(s, mut v, p)
         }
         v.key(.Char { ch: '1' }, CTRL, .Go(.Home))
-        v.key(.Char { ch: '2' }, CTRL, .Go(.Meetings))
-        v.key(.Char { ch: '3' }, CTRL, .Go(.Dictionary))
-        v.key(.Char { ch: '4' }, CTRL, .Go(.Snippets))
-        v.key(.Char { ch: '5' }, CTRL, .Go(.Style))
+        v.key(.Char { ch: '2' }, CTRL, .Go(.History))
+        v.key(.Char { ch: '3' }, CTRL, .Go(.Meetings))
         v.key(.Char { ch: ',' }, CTRL, .Go(.Settings))
         if s.page is .Meetings && s.detail is .Meeting(_) {
             v.key(.PageDown, ui.Mods {}, .ScrollDetail(.Rows(8)))
@@ -46,35 +47,41 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
 const CTRL: ui.Mods = ui.Mods { cmd: true }
 
 /// The pages at the top of the menu.
-const PLACES: [Page; 5] = [.Home, .Meetings, .Dictionary, .Snippets, .Style]
+const PLACES: [Page; 3] = [.Home, .History, .Meetings]
 
-const MENU_WIDTH: f32 = 208.0
+const MENU_WIDTH: f32 = 220.0
 
 pub fn Page.label(page: Page) -> str {
     match page {
-        .Home => "Home", .Meetings => "Meetings", .Dictionary => "Dictionary", .Snippets => "Snippets", .Style => "Style", .Settings => "Settings"
+        .Home => "Home", .History => "History", .Meetings => "Meetings", .Settings => "Settings", .Insights => "Insights", .Lab => "The Barber Shop"
+        .Dictionary => "Dictionary", .Snippets => "Snippets", .Style => "Style"
     }
 }
 
-fn Page.icon(page: Page) -> str {
+fn Page.icon(page: Page) -> Icon {
     match page {
-        .Home => "house", .Meetings => "person", .Dictionary => "doc.text", .Snippets => "bolt", .Style => "pencil", .Settings => "gearshape"
+        .Home => .Home, .History => .History, .Meetings => .Meetings, .Settings => .Settings, .Insights => .Insights, .Lab => .Barber
+        .Dictionary => .Dictionary, .Snippets => .Snippets, .Style => .Style
     }
 }
 
+/// The pages are at the top. The bottom has what the user needs less: a new version, the settings and the way out.
 fn draw_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let side = v.style(ui.Style { bg: paint(p.surface) })
-    v.col("menu", ui.Box { w: .Fixed(MENU_WIDTH), h: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 16.0), style: side }) { mut v =>
-        v.col("top", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-            line(mut v, "name", "Moustache", p.accent, inter(18.0, ui.FACE_SEMIBOLD))
-            draw_status(s, mut v, p)
+    let side = v.style(ui.Style { bg: paint(p.soft) })
+    let here = s.page.parent()
+    v.col("menu", ui.Box { w: .Fixed(MENU_WIDTH), h: .Fill, gap: 4.0, pad: ui.Insets.xy(14.0, 18.0), style: side }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            logo(mut v, "logo", 36.0, VIOLET, LIME, LOUD[if s.bar is .Listening { .. } { loud_frame(s.loud) } else { 2 }])
+            line(mut v, "name", "Moustache", p.text, display(22.0))
         }
+        draw_status(s, mut v, p)
         v.spacer("under name", .Fill, .Fixed(12.0))
-        for page in PLACES { draw_place(mut v, p, page, s.page == page) }
+        for page in PLACES { draw_place(mut v, p, page.label(), page.icon(), here == page, .Go(page)) }
         v.space()
-        draw_download(s, mut v, p, MENU_WIDTH - 24.0)
-        if s.settings_page.update is .Ready { version } { button(mut v, p, "update", "Update to $version", .Primary, .InstallUpdate) }
-        draw_place(mut v, p, .Settings, s.page is .Settings)
+        draw_download(s, mut v, p, MENU_WIDTH - 28.0)
+        if s.settings_page.update is .Ready { version } { button(mut v, p, "update", "Update to $version", .Pop, .InstallUpdate) }
+        draw_place(mut v, p, Page.Settings.label(), Page.Settings.icon(), here is .Settings, .Go(.Settings))
+        draw_place(mut v, p, "Quit Moustache", .Quit, false, .Quit)
     }
 }
 
@@ -93,23 +100,23 @@ pub enum StatusKind { Good, Busy, Waiting, Problem }
 
 fn draw_status(s: State, mut v: ui.View<Msg>, p: Palette) {
     let (text, kind) = s.status()
-    v.row("status", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+    v.row("status", ui.Box { w: .Fill, gap: 7.0, align: .Center, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
         draw_dot(mut v, match kind { .Good => p.good, .Busy => p.live, .Waiting => p.accent, .Problem => p.warn })
-        line(mut v, "text", text, p.muted, inter(12.0))
+        line(mut v, "text", text, p.muted, plain(13.5))
     }
 }
 
 /// The complete row is the control. Its picture and text are only the look.
-fn draw_place(mut v: ui.View<Msg>, p: Palette, page: Page, is_here: bool) {
-    let ink = if is_here { p.accent } else { p.text }
-    let style = v.style(named_only(ui.Style { radius: RADIUS, bg: paint(if is_here { p.hover } else { p.surface }), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken) }))
-    v.stack(page.label(), ui.Box { w: .Fill, h: .Fixed(36.0) }) { mut v =>
-        v.button_box("action", page.label(), .Fill, .Fill, style, .Go(page))
-        v.describe(if is_here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-        v.row("looks", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+fn draw_place(mut v: ui.View<Msg>, p: Palette, label: str, i: Icon, is_here: bool, move msg: Msg) {
+    let ink = if is_here { p.on_fill } else { p.text }
+    let style = v.style(named_only(ui.Style { radius: RADIUS, bg: paint(if is_here { p.fill } else { p.soft }), hover_bg: paint(if is_here { p.fill } else { p.hover }), pressed_bg: paint(if is_here { p.fill } else { p.hover }) }))
+    v.stack(label, ui.Box { w: .Fill, h: .Fixed(42.0) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, style, move msg)
+        v.describe(if is_here { ui.SELECTABLE | ui.SELECTED } else { 0 }, "")
+        v.row("looks", ui.Box { w: .Fill, h: .Fill, gap: 11.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             v.decorative()
-            icon(mut v, "icon", page.icon(), ink)
-            line(mut v, "label", page.label(), ink, inter(14.0, if is_here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
+            icon(mut v, "icon", i, ink, 21.0)
+            line(mut v, "label", label, ink, strong(15.5))
         }
     }
 }
@@ -117,15 +124,15 @@ fn draw_place(mut v: ui.View<Msg>, p: Palette, page: Page, is_here: bool) {
 /// The transcript of a file that the user chose. It continues on each page.
 fn draw_import(s: State, mut v: ui.View<Msg>, p: Palette) {
     if s.import is .Idle { return }
-    v.row("import", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), ..card(p) }) }) { mut v =>
+    v.row("import", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(18.0, 10.0), ..card(p) }) }) { mut v =>
         match s.import {
             .Running { file, percent } => {
-                para(mut v, "text", "Moustache writes the transcript of ${snippet(file, 60)}. $percent%", p.text, inter(13.0))
+                para(mut v, "text", "Moustache writes the transcript of ${snippet(file, 60)}. $percent%", p.text, plain(14.5))
                 meter(mut v, "done", "Transcript, $percent percent", percent.to_f32() / 100.0, 140.0, p.line, p.accent)
                 button(mut v, p, "cancel", "Cancel the import", .Bare, .CancelImport)
             }
             .Failed { file, reason } => {
-                para(mut v, "text", "${snippet(file, 60)}: $reason", p.warn, inter(13.0))
+                para(mut v, "text", "${snippet(file, 60)}: $reason", p.warn, plain(14.5))
                 button(mut v, p, "again", "Choose a file", .Quiet, .ImportRecording)
                 button(mut v, p, "close", "Close", .Bare, .CloseImport)
             }
@@ -137,14 +144,14 @@ fn draw_import(s: State, mut v: ui.View<Msg>, p: Palette) {
 /// Every page shows that a meeting records.
 fn draw_recording(s: State, mut v: ui.View<Msg>, p: Palette) {
     let .Some(id) = s.recording else { return }
-    let style = v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0), ..card(p) })
+    let style = v.style(ui.Style { pad: ui.Insets.xy(18.0, 8.0), ..card(p) })
     let time = if s.bar is .Meeting { elapsed_ms, .. } { length(elapsed_ms) } else { "" }
     let silent = s.bar is .Meeting { silent: true, .. }
     v.row("recording", ui.Box { w: .Fill, gap: 10.0, align: .Center, style }) { mut v =>
         draw_dot(mut v, p.live)
-        line(mut v, "text", if s.is_muted { "Recording, you are muted" } else { "Recording in progress" }, p.text, inter(13.0, ui.FACE_MEDIUM))
-        line(mut v, "time", time, p.muted, inter(13.0, ui.FACE_TABULAR_MONO))
-        if silent { line(mut v, "silent", "No sound arrives. Check the microphone.", p.warn, inter(13.0)) }
+        line(mut v, "text", if s.is_muted { "Recording, you are muted" } else { "Recording in progress" }, p.text, strong(14.5))
+        line(mut v, "time", time, p.muted, plain(14.5))
+        if silent { line(mut v, "silent", "No sound arrives. Check the microphone.", p.warn, plain(14.5)) }
         v.space()
         if s.detail.id() != .Some(id) || !(s.page is .Meetings) { button(mut v, p, "open", "Open notes", .Bare, .BarMeeting) }
         if s.is_muted { button(mut v, p, "unmute", "Unmute", .Quiet, .UnmuteMeeting) } else { button(mut v, p, "mute", "Mute", .Quiet, .MuteMeeting) }
@@ -155,19 +162,19 @@ fn draw_recording(s: State, mut v: ui.View<Msg>, p: Palette) {
 /// One question at a time. The next banner shows when the user closes this one.
 fn draw_banners(s: State, mut v: ui.View<Msg>, p: Palette) {
     let .Some(banner) = s.banners.get_view(0) else { return }
-    v.col("banner", ui.Box { w: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), ..card(p) }) }) { mut v =>
+    v.col("banner", ui.Box { w: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(18.0, 10.0), ..card(p) }) }) { mut v =>
         v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            para(mut v, "text", banner.text(), p.text, inter(13.0))
+            para(mut v, "text", banner.text(), p.text, plain(14.5))
             if banner is .Crash { open, .. } {
                 button(mut v, p, "details", if open { "Hide details" } else { "Show details" }, .Bare, .ToggleBanner)
                 v.describe(if open { ui.EXPANDED } else { 0 }, "")
             }
-            button(mut v, p, "accept", banner.action(), .Quiet, .AcceptBanner)
+            button(mut v, p, "accept", banner.action(), .Primary, .AcceptBanner)
             button(mut v, p, "close", "Close", .Bare, .CloseBanner)
         }
         if banner is .Crash { summary, details, open } {
-            para(mut v, "summary", summary, p.muted, inter(12.0))
-            if open { para(mut v, "details", details, p.muted, inter(12.0, ui.FACE_MONO)) }
+            para(mut v, "summary", summary, p.muted, plain(13.5))
+            if open { para(mut v, "details", details, p.muted, ui.Font.sized(12.0, ui.FACE_MONO)) }
         }
     }
 }
@@ -192,8 +199,8 @@ pub fn Banner.action(b: Banner) -> str {
 
 fn draw_note(s: State, mut v: ui.View<Msg>, p: Palette) {
     let .Some(note) = s.note else { return }
-    v.row("note", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0), ..card(p) }) }) { mut v =>
-        para(mut v, "text", note.text, p.text, inter(13.0))
+    v.row("note", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(18.0, 8.0), ..card(p) }) }) { mut v =>
+        para(mut v, "text", note.text, p.text, plain(14.5))
         if note.undo is .Some(_) { button(mut v, p, "undo", "Undo", .Quiet, .UndoNote) }
         button(mut v, p, "close", "Close", .Bare, .CloseNote)
     }
@@ -205,11 +212,11 @@ fn draw_download(s: State, mut v: ui.View<Msg>, p: Palette, w: f32) {
         .Waiting | .Ready => ()
         .Running { done, total } => {
             let share = if total == 0 { 0.0 } else { done.to_f32() / total.to_f32() }
-            para(mut v, "download text", "Download: ${size_text(done)} of ${size_text(total)}", p.muted, inter(12.0))
+            para(mut v, "download text", "Download: ${size_text(done)} of ${size_text(total)}", p.muted, plain(13.5))
             meter(mut v, "download", "Download, ${(share * 100.0).to_u64()} percent", share, w, p.line, p.accent)
         }
         .Failed(error) => {
-            para(mut v, "download text", error.text(), p.warn, inter(12.0))
+            para(mut v, "download text", error.text(), p.warn, plain(13.5))
             button(mut v, p, "download again", "Download again", .Quiet, .Download)
         }
     }

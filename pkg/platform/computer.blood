@@ -16,7 +16,12 @@ pub enum StartWithWindows { Off, On }
 pub enum AppColors { Light, Dark }
 
 /// The choice of the user for the colors of all applications.
-pub shareable service Appearance { fn colors() -> AppColors fails { SystemError } }
+pub shareable service Appearance {
+    fn colors() -> AppColors fails { SystemError }
+    /// Gives the window with this title of this program its icon, for the title bar and the taskbar. `false` when there
+    /// is no such window yet. An empty picture changes nothing.
+    fn give_icon(title: str, png: [u8]) -> bool
+}
 
 pub shareable service Startup {
     fn setting() -> StartWithWindows fails { SystemError }

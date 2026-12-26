@@ -32,6 +32,7 @@ Copy-Item $runtime.FullName $files
 # Blood makes console programs. Without this change Windows opens a console window next to Moustache.
 editbin.exe /NOLOGO /SUBSYSTEM:WINDOWS "$files\Moustache.exe"
 if ($LASTEXITCODE -ne 0) { throw "editbin failed" }
+& "$PSScriptRoot/v3-program-icon.ps1" -Program "$files\Moustache.exe" -Icon "$root\apps\desktop\src-tauri\icons\icon.ico"
 
 Write-Host "Libraries that the files need:"
 $have = (Get-ChildItem $files).Name

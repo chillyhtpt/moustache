@@ -4,7 +4,9 @@ namespace moustache.ui
 fn draw_style(s: State, mut v: ui.View<Msg>, p: Palette) {
     let w = s.words.clone()
     let polish = s.settings.polish
-    page(mut v, p, "style", "Style", "How Moustache writes in each kind of application.") { mut v =>
+    page(mut v, p, "style", "", "") { mut v =>
+        back_to(mut v, p, .Settings)
+        name_of_page(mut v, p, "Style", "How Moustache writes in each kind of application.")
         panel(mut v, p, "polish") { mut v =>
             switch(mut v, p, "switch", "Polish the text with AI", if polish.enabled {
                 "Corrects punctuation and small errors on this computer. Moustache always keeps the words as heard."
@@ -12,7 +14,7 @@ fn draw_style(s: State, mut v: ui.View<Msg>, p: Palette) {
                 .Settings(moustache.store.Settings { polish: moustache.store.PolishSettings { enabled: !polish.enabled, ..polish }, ..s.settings.clone() }))
         }
         for activity in ACTIVITIES { draw_activity(s, mut v, p, activity) }
-        line(mut v, "rules title", "Your own rules", p.text, inter(16.0, ui.FACE_SEMIBOLD))
+        line(mut v, "rules title", "Your own rules", p.text, display(19.0))
         if draw_words_state(s, mut v, p) { return }
         panel(mut v, p, "add rule") { mut v =>
             entry(mut v, p, "pattern", "Web site or program, for example mail.example.com or notepad.exe", w.pattern, |move text| .EditPattern(move text))
@@ -100,8 +102,8 @@ fn draw_activity(s: State, mut v: ui.View<Msg>, p: Palette, activity: moustache.
         }
         if sample_of(activity) is .Some(sample) {
             let after = match chosen { .Natural => sample.natural, .Formal => sample.formal, .Casual => sample.casual, .Concise => sample.concise }
-            para(mut v, "heard", "You say: ${sample.heard}", p.muted, inter(12.0))
-            para(mut v, "typed", after, p.text, inter(13.0))
+            para(mut v, "heard", "You say: ${sample.heard}", p.muted, plain(13.5))
+            para(mut v, "typed", after, p.text, plain(14.5))
         }
     }
 }

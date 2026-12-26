@@ -23,5 +23,5 @@ test "the contrast check of the pages finds a weak color" {
 
 priv fn draw_weak(_h: Host, mut v: ui.View<Msg>) {
     let back = v.style(ui.Style { bg: paint(LIGHT.surface) })
-    v.col("main", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v => line(mut v, "weak", "Weak text", LIGHT.line, inter(14.0)) }
+    v.col("main", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v => line(mut v, "weak", "Weak text", LIGHT.line, plain(15.0)) }
 }

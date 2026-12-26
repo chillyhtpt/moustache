@@ -1,0 +1,151 @@
+/// The page behind the numbers of the home page: when, where, how fast and with which words the user talks.
+namespace moustache.ui
+
+fn draw_insights(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let f = s.insights.facts.clone()
+    page(mut v, p, "insights", "", "") { mut v =>
+        back_to(mut v, p, .Home)
+        name_of_page(mut v, p, "Insights", "Only this computer knows these numbers.")
+        if s.insights.loading is .Failed(error) {
+            state_text(mut v, p, "failed", "Moustache cannot read your data", advice(error))
+            button(mut v, p, "again", "Try again", .Quiet, .Reload)
+            return
+        }
+        if s.insights.loading is .Waiting { state_text(mut v, p, "loading", "Loading", "One moment."); return }
+        if f.words_total == 0 {
+            state_text(mut v, p, "empty", "No numbers yet", "Hold ${key_label(s.settings.keys.key)} and talk. Your first dictation starts the count.")
+            return
+        }
+        v.row("facts", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            fact(mut v, p, "Words a minute", grouped(f.words_per_minute), speed_text(f.words_per_minute))
+            fact(mut v, p, "Time saved", spent(f.seconds_saved), "compared with typing")
+            fact(mut v, p, "Days in a row", "${f.streak}", "longest: ${days_text(f.longest_streak)}")
+            fact(mut v, p, "Fillers removed", grouped(f.fillers_removed), "every \"um\" and \"uh\"")
+        }
+        v.row("time", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            panel(mut v, p, "weeks") { mut v => draw_days(s, mut v, p, f.days) }
+            panel(mut v, p, "calendar") { mut v => draw_calendar(mut v, p, f.days) }
+        }
+        v.row("places", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            panel(mut v, p, "apps") { mut v =>
+                name_of_card(mut v, p, "Where you talk")
+                let apps: Vec<moustache.store.Tally> = [moustache.store.Tally { name: app_label(t.name), n: t.n } for t in f.apps]
+                draw_tallies(mut v, p, apps)
+            }
+            panel(mut v, p, "languages") { mut v =>
+                name_of_card(mut v, p, "Languages")
+                if f.languages.is_empty() { para(mut v, "none", "Moustache did not note a language yet.", p.muted, plain(15.0)) }
+                let languages: Vec<moustache.store.Tally> = [moustache.store.Tally { name: language_label(.Some(t.name.clone())), n: t.n } for t in f.languages]
+                draw_tallies(mut v, p, languages)
+            }
+        }
+        if !f.said.is_empty() { panel(mut v, p, "said") { mut v => draw_said(mut v, p, f.said) } }
+    }
+}
+
+fn name_of_card(mut v: ui.View<Msg>, p: Palette, text: str) { line(mut v, "card name", text, p.text, display(19.0)) }
+
+fn fact(mut v: ui.View<Msg>, p: Palette, name: str, number: str, about: str) {
+    let style = v.style(card(p))
+    v.col(name, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(18.0, 14.0), style }) { mut v =>
+        line(mut v, "name", name, p.muted, strong(14.5))
+        line(mut v, "number", number, p.accent, display(30.0))
+        para(mut v, "about", about, p.muted, plain(13.5))
+    }
+}
+
+/// Typing is 40 words in a minute, as for the time saved.
+pub fn speed_text(words_per_minute: u64) -> str {
+    let tenths = words_per_minute * 10 / 40
+    if tenths <= 10 { "typing is about 40" } else { "${tenths / 10}.${tenths % 10} times as fast as typing" }
+}
+
+pub fn days_text(n: u64) -> str { if n == 1 { "1 day" } else { "$n days" } }
+
+const CHART_DAYS: u64 = 14
+const CHART_HEIGHT: f32 = 118.0
+
+/// The last two weeks, one column for each day.
+fn draw_days(s: State, mut v: ui.View<Msg>, p: Palette, days: [u64]) {
+    let first = days.len().saturating_sub(CHART_DAYS)
+    let most: u64 = 1
+    let sum: u64 = 0
+    for i in first..days.len() { most = std.num.max(most, days[i]); sum += days[i] }
+    v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        name_of_card(mut v, p, "Two weeks")
+        v.space()
+        line(mut v, "sum", "${grouped(sum)} words", p.muted, plain(14.5))
+    }
+    v.row("columns", ui.Box { w: .Fill, h: .Fixed(CHART_HEIGHT + 22.0), gap: 5.0, align: .End }) { mut v =>
+        for i in first..days.len() {
+            let is_today = i + 1 == days.len()
+            let h = std.num.max(6.0, CHART_HEIGHT * days[i].to_f32() / most.to_f32())
+            let ink = if days[i] == 0 { p.line } else if is_today { p.fill } else { p.tint }
+            v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                v.rect("words", ui.Box { w: .Fill, h: .Fixed(h), style: v.style(ui.Style { bg: paint(ink), radius: 6.0 }) })
+                line(mut v, "day", s.clock.letter(days.len() - 1 - i), if is_today { p.accent } else { p.muted }, strong(13.5))
+            }
+            v.describe(0, "${s.clock.days_back(days.len() - 1 - i)}: ${grouped(days[i])} words")
+        }
+    }
+}
+
+/// Twelve weeks, one square for each day. The size of the mark also shows the number, for users who do not see the colors.
+fn draw_calendar(mut v: ui.View<Msg>, p: Palette, days: [u64]) {
+    let most: u64 = 1
+    let active: u64 = 0
+    for n in days { most = std.num.max(most, n); if n > 0 { active += 1 } }
+    v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        name_of_card(mut v, p, "Twelve weeks")
+        v.space()
+        line(mut v, "sum", if active == 1 { "1 day with words" } else { "$active days with words" }, p.muted, plain(14.5))
+    }
+    v.row("weeks", ui.Box { w: .Fill, h: .Fixed(CHART_HEIGHT + 22.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+        for week in 0..days.len() / 7 {
+            v.col_ix(week, ui.Box { w: .Fixed(17.0), gap: 3.0, align: .Center }) { mut v =>
+                for day in 0u64..7 {
+                    let n = days[week * 7 + day]
+                    let part = n.to_f32() / most.to_f32()
+                    let (size, ink): (f32, u32) = if n == 0 { (5.0, p.line) } else if part < 0.25 { (9.0, p.tint) } else if part < 0.6 { (13.0, p.fill) } else { (17.0, p.fill) }
+                    v.row_ix(day, ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), align: .Center, justify: .Center }) { mut v =>
+                        v.rect("mark", ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { bg: paint(ink), radius: size * 0.36 }) })
+                    }
+                }
+            }
+        }
+    }
+    v.describe(0, "$active of the last ${days.len()} days have words")
+}
+
+fn draw_tallies(mut v: ui.View<Msg>, p: Palette, all: [moustache.store.Tally]) {
+    let most: u64 = 1
+    for t in all { most = std.num.max(most, t.n) }
+    for i in 0..all.len() {
+        v.col_at("tally", i, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                para(mut v, "name", all[i].name, p.text, strong(15.0))
+                line(mut v, "n", "${grouped(all[i].n)} words", p.muted, plain(14.5))
+            }
+            meter(mut v, "part", "${all[i].name}, ${grouped(all[i].n)} words", all[i].n.to_f32() / most.to_f32(), 340.0, p.line, p.fill)
+        }
+    }
+}
+
+/// The words with a meaning of their own. The most-said word is the largest.
+fn draw_said(mut v: ui.View<Msg>, p: Palette, said: [moustache.store.Tally]) {
+    name_of_card(mut v, p, "Your favourite words")
+    let across: u64 = 4
+    let at: u64 = 0
+    while at < said.len() {
+        let end = std.num.min(at + across, said.len())
+        v.row_ix(at, ui.Box { w: .Fill, gap: 22.0, align: .Center }) { mut v =>
+            for i in at..end {
+                v.row_at("word", i, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    line(mut v, "text", snippet(said[i].name, 18), if i < across { p.accent } else { p.text }, display(if i == 0 { 28.0 } else if i < across { 23.0 } else { 18.0 }))
+                    line(mut v, "n", "${said[i].n}", p.muted, plain(13.5))
+                }
+            }
+        }
+        at = end
+    }
+}

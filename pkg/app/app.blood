@@ -272,6 +272,7 @@ priv fn App.answer(mut a: App, move request: moustache.ui.Request, now: std.time
         .Help(action) => a.help(action, mut out),
         .PrepareReport { .. } => out.push(.Tell(.ReportReady(a.diagnostics()))),
         .SendReport { .. } => out.push(.SaveReport { path: "${a.folders.data}/moustache-report.txt", text: a.diagnostics() }),
+        .Quit => out.push(.Quit),
         .LookForUpdate => out.push(.LookForUpdate),
         .InstallUpdate => a.install_update(mut out),
         .MuteMeeting => out.push(.Listen(.Microphone(.Muted))),

@@ -1,9 +1,14 @@
 /// Everything the two windows show, as one plain value.
 namespace moustache.ui
 
-/// The places in the main window. `Settings` is at the bottom of the menu.
+/// The places in the main window. The menu has Home, History, Meetings and Settings. Another page opens from one of these.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Page { Home, Meetings, Dictionary, Snippets, Style, Settings }
+pub enum Page { Home, History, Meetings, Settings, Insights, Lab, Dictionary, Snippets, Style }
+
+/// The place in the menu that this page belongs to.
+pub fn Page.parent(page: Page) -> Page {
+    match page { .Insights | .Lab => .Home, .Dictionary | .Snippets | .Style => .Settings, other => other }
+}
 
 /// Work that the app does for a page.
 @derive(Copy, Eq, Show)
@@ -20,7 +25,7 @@ pub struct Reel {
 @derive(Copy, Eq)
 pub enum Travel { Wheel(f32), Rows(i64), Start, End }
 
-/// One list of entries: the dictations on the home page, or the meetings.
+/// One list of entries: the dictations, or the meetings.
 @derive(Eq)
 pub struct Timeline {
     pub only: moustache.store.Kind
@@ -121,9 +126,9 @@ pub struct WordsPage {
     pub suggested: Vec<str> = []
 }
 
-/// The parts of the settings page, in the menu beside it.
+/// The settings that most users need are on one short page. The other two parts open from there.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Section { General, Dictation, Meetings, Voices, Models, Integrations, Help }
+pub enum Section { Short, More, Help }
 
 /// The models that the user can delete and get again.
 @derive(Copy, Eq, Show, std.Variants)
@@ -161,7 +166,7 @@ pub enum Report {
 
 @derive(Eq)
 pub struct SettingsPage {
-    pub section: Section = .General
+    pub section: Section = .Short
     /// The setting with an open list of choices.
     pub menu: Option<Setting> = .None
     pub microphones: Vec<str> = []
@@ -206,6 +211,25 @@ pub struct Trial {
     pub typed: str = ""
 }
 
+/// The numbers behind the home page.
+@derive(Eq)
+pub struct InsightsPage { pub facts: moustache.store.Insights = moustache.store.Insights {}, pub loading: Loading = .Waiting }
+
+/// The examples of The Barber Shop.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Cut { Fillers, Names, Snippet, Mine }
+
+/// The Barber Shop: the words as heard, and the moustache that cuts them.
+@derive(Eq)
+pub struct Lab {
+    pub cut: Cut = .Fillers
+    /// The number of words that are done. The words after it are as the user said them.
+    pub done: u64 = 0
+    pub is_cutting: bool = false
+    /// Only the last start of the scissors counts.
+    priv turn: u64 = 0
+}
+
 /// A short message in the main window. `undo` is the one action that takes the change back.
 @derive(Eq)
 pub struct Note { pub text: str, pub undo: Option<Undo> = .None }
@@ -246,6 +270,11 @@ pub struct State {
     pub page: Page = .Home
     pub settings: moustache.store.Settings = moustache.store.Settings {}
     pub bar: moustache.Bar = .Resting
+    /// The sound that the moustache of the bar shows. It falls slower than the sound itself.
+    pub loud: f32 = 0.0
+    /// The number of pictures since Moustache started to write, and the start that they belong to.
+    pub sway: u64 = 0
+    priv sway_turn: u64 = 0
     /// Set while the call-end notice is visible: the seconds before the recording stops.
     pub call_end: Option<u64> = .None
     /// How far the user dragged the bar from its place.
@@ -254,6 +283,8 @@ pub struct State {
     /// The dictation that shows its words as heard.
     pub open_row: Option<moustache.store.EntryId> = .None
     pub stats: moustache.store.Stats = moustache.store.Stats { words_today: 0, words_total: 0, dictations_total: 0, seconds_saved: 0 }
+    pub insights: InsightsPage = InsightsPage {}
+    pub lab: Lab = Lab {}
     pub meetings: Timeline = Timeline { only: .Meetings }
     pub import: Import = .Idle
     pub detail: Detail = .Nothing

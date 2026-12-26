@@ -1,0 +1,55 @@
+namespace moustache.store
+
+priv fn dictated_in(app: str, words: str) -> NewDictation {
+    NewDictation {
+        app: app.clone(), started_by: .Hold, engine: .Parakeet, language: .Some("nl"), heard: words.clone(),
+        written: moustache.text.clean_fillers(words), audio_ms: 2_000,
+    }
+}
+
+test "insights are empty without a dictation" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let i = Store.insights(at(0))?
+        assert i.days.len() == INSIGHT_DAYS
+        assert i.days.all { n => n == 0 }
+        assert i.streak == 0 && i.longest_streak == 0 && i.words_per_minute == 0
+        assert i.apps.is_empty() && i.languages.is_empty() && i.said.is_empty()
+    }
+}
+
+test "insights count the days, the speed, the places and the words" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let today = 100 * DAY_S
+        let _ = Store.add_dictation(dictated_in("outlook.exe", "um the planning for Eindhoven"), at(today + 60))?
+        let _ = Store.add_dictation(dictated_in("outlook.exe", "Planning is ready"), at(today - 60))?
+        let _ = Store.add_dictation(dictated_in("teams.exe", "uh hello"), at(today - DAY_S - 60))?
+        // Three days without a dictation, and then a longer row.
+        for n in 5u64..9 { let _ = Store.add_dictation(dictated_in("teams.exe", "hello"), at(today - n.to_i64() * DAY_S - 60))? }
+        let i = Store.insights(at(today))?
+        assert i.days[INSIGHT_DAYS - 1] == 4
+        assert i.days[INSIGHT_DAYS - 2] == 3
+        assert i.days[INSIGHT_DAYS - 3] == 1
+        assert i.days[INSIGHT_DAYS - 4] == 0
+        assert i.streak == 3
+        assert i.longest_streak == 4
+        assert i.fillers_removed == 2
+        assert i.words_total == 12
+        // 12 words in 14 seconds.
+        assert i.words_per_minute == 51
+        assert i.apps == [Tally { name: "outlook.exe", n: 7 }, Tally { name: "teams.exe", n: 5 }]
+        assert i.languages == [Tally { name: "nl", n: 12 }]
+        assert i.said.any { t => t.name.eq_fold("planning") && t.n == 2 }
+        assert !i.said.any { t => t.name == "Eindhoven" }
+    }
+}
+
+test "a day without a dictation does not break the row before it ends" {
+    provide { std.sys.SystemFs, Store.Live(.Memory) } {
+        let today = 100 * DAY_S
+        let id = Store.add_dictation(dictated_in("a.exe", "hello"), at(today - 60))?
+        assert Store.insights(at(today))?.streak == 1
+        assert Store.insights(at(today + DAY_S))?.streak == 0
+        Store.move_to_trash(id, at(today))?
+        assert Store.insights(at(today))?.words_total == 0
+    }
+}

@@ -5,7 +5,7 @@ const LIST_WIDTH: f32 = 272.0
 
 fn draw_meetings(s: State, mut v: ui.View<Msg>, p: Palette) {
     v.row("meetings top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-        para(mut v, "name", "Meetings", p.text, inter(24.0, ui.FACE_SEMIBOLD))
+        para(mut v, "name", "Meetings", p.text, display(31.0))
         if s.recording is .None {
             button(mut v, p, "import", "Import a recording", .Bare, .ImportRecording)
             button(mut v, p, "in the room", "Notes in a room", .Quiet, .StartMeeting(.InPerson))
@@ -19,7 +19,7 @@ fn draw_meetings(s: State, mut v: ui.View<Msg>, p: Palette) {
             draw_meeting_list(s, mut v, p)
         }
         let style = v.style(ui.Style { clip_children: true, ..card(p) })
-        v.col("detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(18.0, 14.0), gap: 10.0, style }) { mut v =>
+        v.col("detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(20.0, 16.0), gap: 10.0, style }) { mut v =>
             match s.detail {
                 .Nothing => state_text(mut v, p, "nothing", "Your meeting notes show here", "Moustache writes who said what, and makes notes when the meeting ends. Nothing leaves this computer.")
                 .Opening(_) => state_text(mut v, p, "opening", "Loading", "One moment.")
@@ -51,16 +51,16 @@ fn draw_entry(s: State, mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entr
     let is_open = s.detail.id() == .Some(e.id)
     let style = v.style(named_only(ui.Style {
         bg: paint(if is_open { p.hover } else { p.surface }), hover_bg: paint(p.hover), pressed_bg: paint(p.hover)
-        border: paint(if is_open { p.accent } else { p.line }), border_w: 1.0, radius: RADIUS
+        border: paint(if is_open { p.accent } else { p.line }), border_w: 1.5, radius: RADIUS
     }))
     v.stack_at("entry", e.id.raw.to_u64(), ui.Box { w: .Fill }) { mut v =>
         v.button_box("open", s.entry_name(e), .Fill, .Fill, style, .Open(e.id))
         v.describe(if is_open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-        v.col("looks", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets.xy(10.0, 7.0) }) { mut v =>
+        v.col("looks", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets.xy(14.0, 9.0) }) { mut v =>
             v.decorative()
             v.row("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                line(mut v, "time", s.clock.time(e.at), p.muted, inter(12.0, ui.FACE_TABULAR_MONO))
-                line(mut v, "from", source_text(e), p.muted, inter(12.0))
+                line(mut v, "time", s.clock.time(e.at), p.muted, plain(13.5))
+                line(mut v, "from", source_text(e), p.muted, plain(13.5))
             }
             draw_entry_words(mut v, p, e)
         }
@@ -77,9 +77,9 @@ fn State.entry_name(s: State, e: moustache.store.Entry) -> str {
 
 fn draw_entry_words(mut v: ui.View<Msg>, p: Palette, e: moustache.store.Entry) {
     let .Meeting(m) = e.content else { return }
-    para(mut v, "text", meeting_title(m), p.text, inter(13.0, ui.FACE_SEMIBOLD))
-    if !m.excerpt.is_empty() { para(mut v, "excerpt", snippet(m.excerpt, 80), p.muted, inter(12.0)) }
-    if stage_text(m.stage) is .Some(text) { line(mut v, "stage", text, if m.stage is .Failed { p.warn } else { p.live }, inter(12.0)) }
+    para(mut v, "text", meeting_title(m), p.text, strong(14.5))
+    if !m.excerpt.is_empty() { para(mut v, "excerpt", snippet(m.excerpt, 80), p.muted, plain(13.5)) }
+    if stage_text(m.stage) is .Some(text) { line(mut v, "stage", text, if m.stage is .Failed { p.warn } else { p.live }, plain(13.5)) }
 }
 
 fn source_text(e: moustache.store.Entry) -> str {

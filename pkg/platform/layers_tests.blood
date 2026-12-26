@@ -103,7 +103,10 @@ test "the settings of the computer need Windows" {
 
 @target(os: "linux", os: "macos")
 test "the colors of applications need Windows" {
-    provide { std.Unsafe } { provide { Native, Appearance.Live } { assert (try Appearance.colors()) is .Err(.Unsupported) } }
+    provide { std.Unsafe } { provide { Native, Appearance.Live } {
+        assert (try Appearance.colors()) is .Err(.Unsupported)
+        assert !Appearance.give_icon("Moustache", [])
+    } }
 }
 
 @target(os: "linux", os: "macos")

@@ -1,0 +1,188 @@
+/// The Barber Shop: how the words of the user become text. The examples use the same rules as a dictation.
+namespace moustache.ui
+
+/// The time of one word.
+const CUT_MS: u64 = 130
+
+/// One word on the table. `after` is empty for a word that goes, and `before` is empty for a word that comes.
+@derive(Eq)
+pub struct Lock { pub before: str, pub after: str }
+
+/// The first word that is not done yet changes. Words that stay the same need no time of their own.
+fn State.next_cut(mut s: State, turn: u64, mut out: Vec<Request>) {
+    if turn != s.lab.turn || !s.lab.is_cutting { return }
+    let all = s.locks()
+    let at = s.lab.done
+    while at < all.len() && all[at].before == all[at].after { at += 1 }
+    s.lab.done = std.num.min(at + 1, all.len())
+    if s.lab.done >= all.len() { s.lab.is_cutting = false; return }
+    out.push(.Wait { ms: CUT_MS, then: .NextCut(turn) })
+}
+
+fn State.is_cut(s: State) -> bool { s.lab.done > 0 && !s.lab.is_cutting }
+
+/// The words as heard and the final words of the chosen example.
+pub fn State.lab_words(s: State) -> (str, str) {
+    match s.lab.cut {
+        .Fillers => {
+            let heard = "Um, hey, can you uh check the build before uhm lunch?"
+            (heard, moustache.text.clean_fillers(heard))
+        }
+        .Names => ("We run cooper netties at skip hole.", "We run Kubernetes at Schiphol.")
+        .Snippet => ("Please send it to my address", "Please send it to Main Street 1, Hoofddorp")
+        .Mine => {
+            for e in s.home.entries { if e.content is .Dictation(d) { return (d.heard.clone(), d.written.clone()) } }
+            ("", "")
+        }
+    }
+}
+
+pub fn State.locks(s: State) -> Vec<Lock> {
+    let (heard, written) = s.lab_words()
+    locks_of(heard, written)
+}
+
+/// A long dictation shows its start. The table has no place for more words.
+const MOST_LOCKS: u64 = 48
+
+/// The words that stay stand together, and the others go or come at their place.
+pub fn locks_of(heard: str, written: str) -> Vec<Lock> {
+    let from: Vec<str> = [w.to_owned() for w in std.text.words_views(heard)]
+    let to: Vec<str> = [w.to_owned() for w in std.text.words_views(written)]
+    from.truncate(std.num.min(from.len(), MOST_LOCKS))
+    to.truncate(std.num.min(to.len(), MOST_LOCKS))
+    // `same[i][j]` is the most words that can stay in the rest of both texts.
+    let wide = to.len() + 1
+    let same: Vec<u64> = [0u64 for _ in 0..(from.len() + 1) * wide]
+    for back_i in 0..from.len() {
+        let i = from.len() - 1 - back_i
+        for back_j in 0..to.len() {
+            let j = to.len() - 1 - back_j
+            same[i * wide + j] = if is_same_word(from[i], to[j]) { same[(i + 1) * wide + j + 1] + 1 }
+                else { std.num.max(same[(i + 1) * wide + j], same[i * wide + j + 1]) }
+        }
+    }
+    let out: Vec<Lock> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < from.len() || j < to.len() {
+        if i < from.len() && j < to.len() && is_same_word(from[i], to[j]) {
+            out.push(Lock { before: from[i].clone(), after: to[j].clone() })
+            i += 1
+            j += 1
+        } else if j >= to.len() || (i < from.len() && same[(i + 1) * wide + j] >= same[i * wide + j + 1]) {
+            out.push(Lock { before: from[i].clone(), after: "" })
+            i += 1
+        } else {
+            out.push(Lock { before: "", after: to[j].clone() })
+            j += 1
+        }
+    }
+    out
+}
+
+/// "lunch" and "Lunch?" are one word with another look.
+fn is_same_word(a: str, b: str) -> bool {
+    let x = letters_of(a)
+    !x.is_empty() && x == letters_of(b)
+}
+
+fn letters_of(word: str) -> str {
+    let out = ""
+    for (_, c) in word.char_indices() { if std.text.is_alphanumeric(c) { out.push_char(std.text.lower_char(c)) } }
+    out
+}
+
+pub fn Cut.label(c: Cut) -> str {
+    match c { .Fillers => "Filler words", .Names => "Names", .Snippet => "Snippets", .Mine => "My own words" }
+}
+
+fn Cut.lesson(c: Cut) -> str {
+    match c {
+        .Fillers => "Moustache removes \"um\" and \"uh\", and repairs the punctuation. You do not need to talk like a book."
+        .Names => "Your dictionary tells Moustache how to write names. Add the names that you use each day."
+        .Snippet => "You say a few words, and Moustache types the complete text."
+        .Mine => "This is your last dictation. Moustache always keeps the words as heard, and History shows them."
+    }
+}
+
+fn draw_lab(s: State, mut v: ui.View<Msg>, p: Palette) {
+    page(mut v, p, "lab", "", "") { mut v =>
+        back_to(mut v, p, .Home)
+        v.row("sign", ui.Box { w: .Fill, gap: 16.0, align: .Center }) { mut v =>
+            icon(mut v, "pole", .Barber, p.accent, 44.0)
+            v.col("page title", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                para(mut v, "name", "The Barber Shop", p.text, display(31.0))
+                para(mut v, "help", "See how Moustache trims your words.", p.muted, plain(16.0))
+            }
+        }
+        v.row("cuts", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            for cut in Cut.values() { option(mut v, p, "$cut", cut.label(), s.lab.cut == cut, .ShowCut(cut)) }
+        }
+        draw_table(s, mut v, p)
+        panel(mut v, p, "lesson") { mut v =>
+            para(mut v, "text", s.lab.cut.lesson(), p.text, plain(15.0))
+            match s.lab.cut {
+                .Fillers => ()
+                .Names => v.row("go", ui.Box { w: .Fill }) { mut v => button(mut v, p, "dictionary", "Open the dictionary", .Quiet, .Go(.Dictionary)) }
+                .Snippet => v.row("go", ui.Box { w: .Fill }) { mut v => button(mut v, p, "snippets", "Open the snippets", .Quiet, .Go(.Snippets)) }
+                .Mine => {
+                    about(mut v, p, "Try it here", "Select the field, hold ${key_label(s.settings.keys.key)} and talk. Your words come to the chair.")
+                    plain_field(mut v, p, "trial", "Test field", s.trial.typed, |move text| .EditTrial(move text))
+                }
+            }
+        }
+    }
+}
+
+/// The letters of one row. A word that does not fit starts the next row.
+const TABLE_LETTERS: u64 = 54
+
+fn draw_table(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let all = s.locks()
+    let style = v.style(ui.Style { bg: paint(VIOLET), radius: 26.0 })
+    v.col("table", ui.Box { w: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(28.0, 24.0), style }) { mut v =>
+        // The scissors of this shop are a moustache.
+        let frame = if s.lab.is_cutting { TILT[s.lab.done * 2 % TILT.len()].clone() } else { LOUD[if s.is_cut() { 12 } else { 2 }].clone() }
+        moustache(mut v, "scissors", frame, LIME, 72.0)
+        line(mut v, "state", if s.is_cut() { "Moustache writes" } else { "You say" }, LILAC, strong(14.5))
+        if all.is_empty() {
+            line(mut v, "none", "Your chair is empty. Talk in the field below.", LILAC, display(21.0))
+            return
+        }
+        draw_locks(s, mut v, all)
+        if s.lab.is_cutting { v.spacer("button place", .Fill, .Fixed(34.0)) }
+        else { button(mut v, p, "cut", if s.is_cut() { "Again" } else { "Trim it" }, .Pop, .StartCut) }
+    }
+}
+
+fn draw_locks(s: State, mut v: ui.View<Msg>, all: [Lock]) {
+    v.col("words", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        let at: u64 = 0
+        let row: u64 = 0
+        while at < all.len() {
+            let end = at
+            let letters: u64 = 0
+            while end < all.len() {
+                let size = std.num.max(all[end].before.len(), all[end].after.len()) + 1
+                if end > at && letters + size > TABLE_LETTERS { break }
+                letters += size
+                end += 1
+            }
+            v.row_ix(row, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 7.0, align: .Center }) { mut v =>
+                for i in at..end { draw_lock(s, mut v, all[i], i) }
+            }
+            row += 1
+            at = end
+        }
+    }
+}
+
+/// A word that goes falls out of the row. A word that Moustache changed or wrote is lime.
+fn draw_lock(s: State, mut v: ui.View<Msg>, lock: Lock, at: u64) {
+    let is_done = at < s.lab.done || s.is_cut()
+    let word = if is_done { lock.after.clone() } else { lock.before.clone() }
+    if word.is_empty() { return }
+    let ink = if is_done && !is_same_word(lock.before, lock.after) { LIME } else { 0xffffff }
+    v.text("word $at", word, v.style(ui.Style { color: paint(ink), font: display(21.0), animate: true, fade_exit: true }))
+}

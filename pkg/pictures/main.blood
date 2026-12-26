@@ -5,9 +5,11 @@ pub fn main() -> u8 needs { std.sys.Env } {
     let wanted = std.sys.Env.arg(0) ?? "home"
     let theme: ui.tokens.Theme = if std.sys.Env.arg(1) == .Some("dark") { .Dark } else { .Light }
     let is_small = std.sys.Env.arg(2) == .Some("small")
+    // The folder with the fonts of the app.
+    let fonts = std.sys.Env.var("MOUSTACHE_LOOK") ?? "pkg/app/look"
     let state = example(theme)
     turn_to(mut state, wanted)
-    provide { ui.WindowHost } { show(state, theme, if is_small { 960.0 } else { 1_120.0 }, if is_small { 600.0 } else { 760.0 }) }
+    provide { ui.WindowHost } { show(state, theme, fonts, if is_small { 960.0 } else { 1_120.0 }, if is_small { 600.0 } else { 760.0 }) }
 }
 
 priv struct Host { state: moustache.ui.State }
@@ -18,9 +20,10 @@ priv fn draw(h: Host, mut v: ui.View<moustache.ui.Msg>) { moustache.ui.draw_main
 priv fn on(mut _h: Host, move _msg: moustache.ui.Msg, move cmds: ui.Cmds<moustache.ui.Msg>) -> ui.Cmds<moustache.ui.Msg> { cmds }
 
 /// 0 after the last frame, and 2 without a window.
-priv fn show(move state: moustache.ui.State, theme: ui.tokens.Theme, w: f32, h: f32) -> u8 needs { ui.WindowHost } {
+priv fn show(move state: moustache.ui.State, theme: ui.tokens.Theme, fonts: str, w: f32, h: f32) -> u8 needs { ui.WindowHost } {
     let window = ui.Window.open(w, h, "Moustache", theme, ui.SurfaceMode.Standard {})
     if !window.is_open() { return 2 }
+    for one in moustache.ui.FONT_FILES { let _ = window.font(one.face, "$fonts/${one.file}", 0) }
     let scene = ui.Scene.open<moustache.ui.Msg>(4_096, w, h)
     let host = Host { state }
     window.run_with(mut scene, mut host, 16, draw, on)
@@ -79,6 +82,23 @@ priv fn record() -> moustache.store.Meeting {
     }
 }
 
+priv fn tally(name: str, n: u64) -> moustache.store.Tally { moustache.store.Tally { name: name.clone(), n } }
+
+priv fn insights() -> moustache.store.Insights {
+    // A working week has more words than a weekend.
+    let days: Vec<u64> = [if i % 7 > 4 { if i % 3 == 0 { 120u64 } else { 0 } } else { 380 + i * 271 % 900 } for i in 0u64..moustache.store.INSIGHT_DAYS]
+    days[moustache.store.INSIGHT_DAYS - 1] = 1_284
+    moustache.store.Insights {
+        days, streak: 6, longest_streak: 23, words_per_minute: 142, seconds_saved: 45_300, words_total: 48_310, fillers_removed: 1_312
+        apps: [tally("olk.exe", 18_240), tally("ms-teams.exe", 12_100), tally("Code.exe", 8_420), tally("WINWORD.EXE", 6_010), tally("chrome.exe", 3_540)]
+        languages: [tally("nl", 31_050), tally("en", 16_120), tally("de", 1_140)]
+        said: [
+            tally("planning", 212), tally("Schiphol", 164), tally("installer", 131), tally("sensor", 97), tally("conveyor", 81), tally("Thursday", 74)
+            tally("release", 66), tally("supplier", 52), tally("drawing", 47), tally("customer", 41), tally("budget", 33), tally("manual", 29),
+        ]
+    }
+}
+
 priv fn example(theme: ui.tokens.Theme) -> moustache.ui.State {
     let s = moustache.ui.State.new(moustache.store.Settings { setup: .Finished }, moustache.VERSION)
     let _ = s.update(.Tick(moustache.ui.Clock { now: ago(0), zone_s: 3_600 }))
@@ -99,6 +119,7 @@ priv fn example(theme: ui.tokens.Theme) -> moustache.ui.State {
         let _ = s.update(.TimelineLoaded { list: .Meetings, turn, entries: meetings.clone() })
     }
     let _ = s.update(.StatsAre(moustache.store.Stats { words_today: 1_284, words_total: 48_310, dictations_total: 2_104, seconds_saved: 45_300 }))
+    let _ = s.update(.InsightsAre(insights()))
     let _ = s.update(.WordsLoaded {
         terms: [
             moustache.text.Term { id: 1, text: "Hoofddorp", misheard: .Some("hoof dorp"), pinned: true, uses: 41 }, moustache.text.Term { id: 2, text: "Moustache", uses: 18 },
@@ -119,13 +140,18 @@ priv fn example(theme: ui.tokens.Theme) -> moustache.ui.State {
     s
 }
 
-/// `home`, `details`, `meetings`, `notes`, `transcript`, `naming`, `dictionary`, `snippets`, `style`, `setup`, or `set-general` for a part of the settings.
+/// `home`, `insights`, `lab`, `lab-cut`, `history`, `details`, `meetings`, `notes`, `transcript`, `naming`, `dictionary`, `snippets`, `style`,
+/// `settings`, `language`, `more`, `help`, `setup` or `busy`.
 priv fn turn_to(mut s: moustache.ui.State, wanted: str) {
-    for section in moustache.ui.Section.values() {
-        if "set-${section.label().lower()}".starts_with(wanted) && wanted.starts_with("set-") { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(section)); return }
-    }
     match wanted {
-        "details" => { let _ = s.update(.ToggleRow(moustache.store.EntryId { raw: 1 })) }
+        "settings" => { let _ = s.update(.Go(.Settings)) }
+        "more" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(.More)) }
+        "help" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(.Help)) }
+        "history" => { let _ = s.update(.Go(.History)) }
+        "insights" => { let _ = s.update(.Go(.Insights)) }
+        "lab" => { let _ = s.update(.Go(.Lab)) }
+        "lab-cut" => { let _ = s.update(.Go(.Lab)); s.lab.done = s.locks().len() }
+        "details" => { let _ = s.update(.ShowInHistory(moustache.store.EntryId { raw: 1 })) }
         "busy" => {
             let _ = s.update(.ImportIs(.Running { file: "interview.mp3", percent: 42 }))
             let _ = s.update(.Banner(.CallOffer { app: "Teams" }))
@@ -144,7 +170,7 @@ priv fn turn_to(mut s: moustache.ui.State, wanted: str) {
         "dictionary" => { let _ = s.update(.Go(.Dictionary)); let _ = s.update(.Suggested(["Schiphol", "Parakeet", "Sam de Vries"])) }
         "snippets" => { let _ = s.update(.Go(.Snippets)); let _ = s.update(.ChangeSnippet(1)) }
         "style" => { let _ = s.update(.Go(.Style)) }
-        "language" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(.Dictation)); let _ = s.update(.ToggleMenu(.Language)) }
+        "language" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.ToggleMenu(.Language)) }
         "setup" => { let _ = s.update(.RunSetup) }
         _ => ()
     }

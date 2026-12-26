@@ -2,47 +2,39 @@
 namespace moustache.ui
 
 @derive(Copy, Eq, Show)
-enum Look { Primary, Quiet, Bare }
+enum Look { Primary, Quiet, Bare, Pop }
 
-const RADIUS: f32 = 8.0
-
-fn inter(pt: f32, face: u8 = ui.FACE_REGULAR) -> ui.Font { ui.Font.sized(pt, face) }
+const RADIUS: f32 = 14.0
+const CARD_RADIUS: f32 = 20.0
 
 fn button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, look: Look, move msg: Msg) {
-    let base = ui.Style { pad: ui.Insets.xy(12.0, 6.0), radius: RADIUS, border_w: 1.0, font: inter(13.0, ui.FACE_MEDIUM) }
+    let base = ui.Style { pad: ui.Insets.xy(14.0, 7.0), radius: RADIUS, font: strong(14.5) }
     v.button_styled(key, label, v.style(match look {
-        .Primary => ui.Style {
-            bg: paint(p.accent), hover_bg: paint(p.accent), pressed_bg: paint(p.accent), border: paint(p.accent)
-            color: paint(p.on_accent), hover_color: paint(p.on_accent), pressed_color: paint(p.on_accent), ..base
-        }
-        .Quiet => ui.Style {
-            bg: paint(p.surface), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken), border: paint(p.edge)
-            color: paint(p.text), hover_color: paint(p.text), pressed_color: paint(p.text), ..base
-        }
-        .Bare => ui.Style {
-            bg: paint(p.surface), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken), border: paint(p.surface)
-            color: paint(p.accent), hover_color: paint(p.accent), pressed_color: paint(p.accent), ..base
-        }
+        .Primary => inked(base, p.on_fill, .Some(p.fill), p.fill)
+        .Pop => inked(base, INK, .Some(LIME), LIME)
+        .Quiet => inked(base, p.accent, .Some(p.soft), p.hover)
+        .Bare => inked(ui.Style { pad: ui.Insets.xy(8.0, 7.0), ..base }, p.accent, .None, p.hover)
     }), move msg)
+}
+
+/// One color for the label in each state, so that the pointer changes only the back.
+fn inked(base: ui.Style, ink: u32, back: Option<u32>, hover: u32) -> ui.Style {
+    let bg = if back is .Some(rgb) { paint(rgb) } else { clear(hover) }
+    ui.Style { bg, hover_bg: paint(hover), pressed_bg: paint(hover), color: paint(ink), hover_color: paint(ink), pressed_color: paint(ink), ..base }
 }
 
 /// One of a few choices. The selected one has the accent, and says so to a screen reader.
 fn option(mut v: ui.View<Msg>, p: Palette, key: str, label: str, selected: bool, move msg: Msg) {
-    let back = if selected { p.accent } else { p.surface }
-    let ink = if selected { p.on_accent } else { p.text }
-    v.button_styled(key, label, v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 5.0), radius: RADIUS, border_w: 1.0, font: inter(13.0)
-        bg: paint(back), hover_bg: paint(if selected { p.accent } else { p.hover }), pressed_bg: paint(back)
-        border: paint(if selected { p.accent } else { p.edge }), color: paint(ink), hover_color: paint(ink), pressed_color: paint(ink)
-    }), move msg)
+    let base = ui.Style { pad: ui.Insets.xy(13.0, 7.0), radius: RADIUS, font: strong(14.5) }
+    v.button_styled(key, label, v.style(if selected { inked(base, p.on_fill, .Some(p.fill), p.fill) } else { inked(base, p.text, .Some(p.soft), p.hover) }), move msg)
     v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
 
 /// The complete row is the switch, so its label is its name and the pointer has a large target.
-/// The words "On" and "Off" show the state, so that color is not the only sign.
+/// The knob is at the right for on, so that color is not the only sign.
 fn switch(mut v: ui.View<Msg>, p: Palette, key: str, label: str, help: str, on: bool, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fill }) { mut v =>
-        v.button_box("action", label, .Fill, .Fill, v.style(named_only(ui.Style { bg: paint(p.surface), hover_bg: paint(p.surface), pressed_bg: paint(p.hover), radius: RADIUS })), move msg)
+        v.button_box("action", label, .Fill, .Fill, v.style(named_only(ui.Style { bg: clear(p.soft), hover_bg: paint(p.soft), pressed_bg: paint(p.hover), radius: RADIUS })), move msg)
         v.describe_switch(on)
         v.row("looks", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
             v.decorative()
@@ -56,22 +48,17 @@ fn switch(mut v: ui.View<Msg>, p: Palette, key: str, label: str, help: str, on: 
 fn named_only(s: ui.Style) -> ui.Style { ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), ..s } }
 
 fn draw_pill(mut v: ui.View<Msg>, p: Palette, on: bool) {
-    let ink = if on { p.on_accent } else { p.text }
-    let pill = v.style(ui.Style {
-        radius: 14.0, border_w: 1.0, border: paint(if on { p.accent } else { p.edge }), bg: paint(if on { p.accent } else { p.sunken })
-    })
-    v.row("pill", ui.Box { w: .Fixed(58.0), h: .Fixed(26.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 3.0), style: pill }) { mut v =>
-        let knob = v.style(ui.Style { corners: .Circle, bg: paint(ink) })
-        if !on { v.rect("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob }) }
-        line(mut v, "state", if on { "On" } else { "Off" }, ink, inter(12.0, ui.FACE_MEDIUM))
-        if on { v.rect("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob }) }
+    let pill = v.style(ui.Style { corners: .Capsule, bg: paint(if on { p.fill } else { p.edge }) })
+    let knob = v.style(ui.Style { corners: .Circle, bg: paint(if on { LIME } else { p.sunken }), animate: true })
+    v.row("pill", ui.Box { w: .Fixed(50.0), h: .Fixed(28.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(4.0, 4.0), style: pill }) { mut v =>
+        v.rect("knob", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: knob })
     }
 }
 
 /// The name of a setting and one sentence of help.
 fn about(mut v: ui.View<Msg>, p: Palette, label: str, help: str) {
-    para(mut v, "label", label, p.text, inter(14.0, ui.FACE_MEDIUM))
-    if !help.is_empty() { para(mut v, "help", help, p.muted, inter(12.0)) }
+    para(mut v, "label", label, p.text, strong(15.0))
+    if !help.is_empty() { para(mut v, "help", help, p.muted, plain(13.5)) }
 }
 
 /// Text on one line.
@@ -86,7 +73,7 @@ fn para(mut v: ui.View<Msg>, key: str, text: str, ink: u32, font: ui.Font) {
 
 /// A text field with its label above it.
 fn entry(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str, send: |move str| -> Msg) {
-    line(mut v, "$key label", label, p.muted, inter(12.0))
+    line(mut v, "$key label", label, p.muted, plain(13.5))
     plain_field(mut v, p, key, label, value, |move text| send(move text))
 }
 
@@ -94,11 +81,11 @@ fn entry(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str, send
 fn plain_field(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str, send: |move str| -> Msg) {
     // An empty field draws its label, which must not look like text of the user.
     let style = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 6.0), radius: RADIUS, border_w: 1.0, border: paint(p.edge)
+        pad: ui.Insets.xy(14.0, 8.0), radius: RADIUS, border_w: 1.5, border: paint(p.edge)
         bg: paint(p.sunken), hover_bg: paint(p.sunken), pressed_bg: paint(p.sunken), color: paint(if value.is_empty() { p.muted } else { p.text }), caret_ink: paint(p.accent)
-        font: inter(14.0)
+        font: plain(15.0)
     })
-    v.field(key, label, value, ui.FieldSpec { style, h: .Fixed(34.0) }, |move text| send(move text))
+    v.field(key, label, value, ui.FieldSpec { style, h: .Fixed(42.0) }, |move text| send(move text))
 }
 
 /// How much is done, from 0 to 1.
@@ -106,44 +93,51 @@ fn meter(mut v: ui.View<Msg>, key: str, label: str, share: f32, w: f32, back: u3
     let done = if std.f32.is_finite(share) { std.num.max(0.0, std.num.min(share, 1.0)) } else { 0.0 }
     let track = v.style(ui.Style { corners: .Capsule, bg: paint(back) })
     let fill = v.style(ui.Style { corners: .Capsule, bg: paint(ink) })
-    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(6.0), style: track }) { mut v =>
-        if done > 0.0 { v.rect("done", ui.Box { w: .Fixed(std.num.max(done * w, 6.0)), h: .Fixed(6.0), style: fill }) }
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(8.0), style: track }) { mut v =>
+        if done > 0.0 { v.rect("done", ui.Box { w: .Fixed(std.num.max(done * w, 8.0)), h: .Fixed(8.0), style: fill }) }
     }
     v.describe(0, label)
 }
 
-/// A picture next to a label that says the same.
-fn icon(mut v: ui.View<Msg>, key: str, name: str, ink: u32, size: f32 = 16.0) {
-    v.system_symbol(key, name, size + 4.0, size, 1u8, .Color { color: ui.Color.from_rgb(ink, 1.0) })
-}
-
 /// The widest text column. Longer lines are hard to read.
-const PAGE_WIDTH: f32 = 860.0
+const PAGE_WIDTH: f32 = 880.0
 
 /// A page that scrolls, with its title. `page_box` gives the id of its contents.
 @inline
 fn page(mut v: ui.View<Msg>, p: Palette, key: str, name: str, help: str, contents: |mut ui.View<Msg>| -> ()) {
     v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("contents", ui.Box { w: .Fill, max_w: PAGE_WIDTH, gap: 14.0, pad: ui.Insets { left: 4.0, top: 4.0, right: 14.0, bottom: 24.0, specified: true } }) { mut v =>
-            v.col("page title", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                para(mut v, "name", name, p.text, inter(24.0, ui.FACE_SEMIBOLD))
-                if !help.is_empty() { para(mut v, "help", help, p.muted, inter(14.0)) }
-            }
+        v.col("contents", ui.Box { w: .Fill, max_w: PAGE_WIDTH, gap: 16.0, pad: ui.Insets { left: 4.0, top: 4.0, right: 16.0, bottom: 28.0, specified: true } }) { mut v =>
+            if !name.is_empty() { name_of_page(mut v, p, name, help) }
             contents(mut v)
         }
+    }
+}
+
+fn name_of_page(mut v: ui.View<Msg>, p: Palette, name: str, help: str) {
+    v.col("page title", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        para(mut v, "name", name, p.text, display(31.0))
+        para(mut v, "help", help, p.muted, plain(16.0))
+    }
+}
+
+/// The way back from a page that is not in the menu.
+fn back_to(mut v: ui.View<Msg>, p: Palette, page: Page) {
+    v.row("way back", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+        icon(mut v, "arrow", .Back, p.accent, 16.0)
+        button(mut v, p, "back", "Back to ${page.label()}", .Bare, .Go(page))
     }
 }
 
 fn page_box(key: str) -> ui.Id { body().child(key).child("contents") }
 
 /// A small heading above a group of cards.
-fn heading(mut v: ui.View<Msg>, p: Palette, key: str, text: str) { line(mut v, key, text, p.muted, inter(12.0, ui.FACE_SEMIBOLD)) }
+fn heading(mut v: ui.View<Msg>, p: Palette, key: str, text: str) { line(mut v, key, text, p.muted, strong(14.5)) }
 
 /// A card with a column of contents.
 @inline
 fn panel(mut v: ui.View<Msg>, p: Palette, key: str, contents: |mut ui.View<Msg>| -> ()) {
     let style = v.style(card(p))
-    v.col(key, ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 12.0), style }) { mut v => contents(mut v) }
+    v.col(key, ui.Box { w: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 16.0), style }) { mut v => contents(mut v) }
 }
 
 /// The name of a setting at the left, and its control at the right.
@@ -175,13 +169,31 @@ fn choices(mut v: ui.View<Msg>, p: Palette, key: str, move all: Vec<Choice>, acr
 /// An empty, loading or error state: what is true, and what the user can do.
 fn state_text(mut v: ui.View<Msg>, p: Palette, key: str, title: str, help: str) {
     v.col(key, ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(20.0, 24.0) }) { mut v =>
-        para(mut v, "title", title, p.text, inter(15.0, ui.FACE_SEMIBOLD))
-        para(mut v, "help", help, p.muted, inter(13.0))
+        logo(mut v, "logo", 64.0, p.soft, p.accent, LOUD[2])
+        v.spacer("under logo", .Fill, .Fixed(4.0))
+        para(mut v, "title", title, p.text, display(19.0))
+        para(mut v, "help", help, p.muted, plain(15.0))
+    }
+}
+
+/// A thin line between two rows of a card.
+fn rule(mut v: ui.View<Msg>, p: Palette, key: str) { v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: paint(p.line) }) }) }
+
+/// A complete card that is one button, with an icon and an arrow.
+fn door(mut v: ui.View<Msg>, p: Palette, key: str, i: Icon, label: str, help: str, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fill }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, v.style(named_only(ui.Style { bg: paint(p.surface), hover_bg: paint(p.soft), pressed_bg: paint(p.hover), border: paint(p.line), border_w: 1.5, radius: CARD_RADIUS })), move msg)
+        v.row("looks", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+            v.decorative()
+            icon(mut v, "icon", i, p.accent, 24.0)
+            v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v => about(mut v, p, label, help) }
+            icon(mut v, "arrow", .Next, p.muted, 14.0)
+        }
     }
 }
 
 fn card(v: Palette) -> ui.Style {
-    ui.Style { bg: paint(v.surface), border: paint(v.line), border_w: 1.0, radius: 10.0 }
+    ui.Style { bg: paint(v.surface), border: paint(v.line), border_w: 1.5, radius: CARD_RADIUS }
 }
 
 /// The wheel scrolls the page through the state, so that a new row never moves the text on the screen.

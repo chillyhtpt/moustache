@@ -28,6 +28,7 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .Go(page) => { s.go(page, mut out); s.main_open = true },
         .CloseMain => { let here = s.page; s.go(here, mut out); s.main_open = false },
         .OpenMain => { s.main_open = true },
+        .Quit => { s.save_notes(mut out); out.push(.Quit) },
         .Theme(theme) => { s.theme = theme },
         .Motion(motion) => { s.motion = motion },
         .Tick(clock) => {
@@ -45,7 +46,8 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .BarSettings => {
             s.go(.Settings, mut out)
             s.main_open = true
-            s.settings_page.section = .Dictation
+            // The problem is about sound or about the key, and both are on the short page.
+            s.settings_page.section = .Short
             out.push(.BarCancel)
         },
         .BarMeeting => {
@@ -60,7 +62,17 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .BarDrop => s.drop_bar(mut out),
         .BarDragCancelled => { s.drag = .None },
         .KeepRecording => { s.call_end = .None; out.push(.KeepRecording) },
-        .BarIs(bar) => { s.bar = move bar },
+        .BarIs(bar) => s.take_bar(move bar, mut out),
+        .Sway(turn) => if turn == s.sway_turn && s.bar is .Working { .. } {
+            s.sway += 1
+            out.push(.Wait { ms: SWAY_MS, then: .Sway(turn) })
+        },
+        .ShowCut(cut) => { s.lab = Lab { cut, turn: s.lab.turn + 1 } },
+        .StartCut => {
+            s.lab = Lab { cut: s.lab.cut, is_cutting: true, turn: s.lab.turn + 1 }
+            out.push(.Wait { ms: CUT_MS, then: .NextCut(s.lab.turn) })
+        },
+        .NextCut(turn) => s.next_cut(turn, mut out),
         .CallEnds(seconds) => { s.call_end = seconds },
 
         .Search { list, text } => {
@@ -82,11 +94,13 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         },
         .ShowOlder(list) => s.with_list(list) { mut t => if t.load_more() is .Some(request) { out.push(request) } },
         .ToggleRow(id) => { s.open_row = if s.open_row == .Some(id) { .None } else { .Some(id) } },
+        .ShowInHistory(id) => { s.go(.History, mut out); s.open_row = .Some(id) },
         .Open(id) => { s.save_notes(mut out); s.open(id, mut out) },
         .CloseDetail => { s.save_notes(mut out); s.detail = .Nothing },
         .Reload => {
             match s.page {
-                .Home | .Meetings => s.load_lists(mut out),
+                .Home | .History | .Meetings | .Lab => s.load_lists(mut out),
+                .Insights => s.load_insights(mut out),
                 .Dictionary | .Snippets | .Style => { s.words.loading = .Waiting; out.push(.LoadWords) },
                 .Settings => { out.push(.LoadMicrophones); out.push(.LoadVoices) },
             }
@@ -120,6 +134,8 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .TimelineChanged => s.load_lists(mut out),
         .TimelineFailed { list, turn, error } => s.with_list(list) { mut t => if turn == t.turn { t.loading = .Failed(error) } },
         .StatsAre(stats) => { s.stats = stats },
+        .InsightsAre(facts) => { s.insights = InsightsPage { facts: move facts, loading: .Ready } },
+        .InsightsFailed(error) => { s.insights.loading = .Failed(error) },
         .EntryFailed { id, error } => if s.awaits(id) { s.detail = .Failed { id, error } },
         .SaveFailed(error) => s.say("Moustache could not save the change. ${advice(error)}", .None, mut out),
 
@@ -246,6 +262,8 @@ fn Request.Later.message(l: Request.Later) -> Msg {
         .Search { list, turn } => .SearchPause { list, turn },
         .SaveNotes(turn) => .NotesPause(turn),
         .CloseNote(turn) => .NoteTimeout(turn),
+        .Sway(turn) => .Sway(turn),
+        .NextCut(turn) => .NextCut(turn),
     }
 }
 
@@ -275,7 +293,27 @@ fn State.go(mut s: State, page: Page, mut out: Vec<Request>) {
     s.save_notes(mut out)
     s.stop_test(mut out)
     s.settings_page.menu = .None
+    // The menu always opens the short page.
+    s.settings_page.section = .Short
     s.page = page
+    if page is .Insights { s.load_insights(mut out) }
+    if page is .Lab { s.lab = Lab { turn: s.lab.turn + 1 } }
+}
+
+/// The time of one picture while the moustache moves from side to side.
+const SWAY_MS: u64 = 90
+/// The part of the last sound that stays for one picture.
+const LOUD_STAYS: f32 = 0.72
+
+fn State.take_bar(mut s: State, move bar: moustache.Bar, mut out: Vec<Request>) {
+    let was_working = s.bar is .Working { .. }
+    s.loud = if bar is .Listening { level, .. } && std.f32.is_finite(level) { std.num.max(level, s.loud * LOUD_STAYS) } else { 0.0 }
+    s.bar = move bar
+    if s.bar is .Working { .. } && !was_working {
+        s.sway = 0
+        s.sway_turn += 1
+        if s.motion is .Full { out.push(.Wait { ms: SWAY_MS, then: .Sway(s.sway_turn) }) }
+    }
 }
 
 /// The microphone stays open only while the user looks at its level.
@@ -291,6 +329,12 @@ fn State.load_lists(mut s: State, mut out: Vec<Request>) {
     out.push(s.home.reload())
     out.push(s.meetings.reload())
     out.push(s.stats_request())
+}
+
+/// The numbers on the screen stay until the new ones come.
+fn State.load_insights(mut s: State, mut out: Vec<Request>) {
+    if !(s.insights.loading is .Ready) { s.insights.loading = .Waiting }
+    out.push(.LoadInsights { day_start: s.clock.day_start() })
 }
 
 fn State.stats_request(s: State) -> Request { .LoadStats { day_start: s.clock.day_start() } }
@@ -427,11 +471,11 @@ pub fn advice(e: moustache.store.Error) -> str {
         .Busy => "Another copy of Moustache uses the data. Close it and try again."
         .DiskFull => "The disk is full. Free some space and try again."
         .Disk => "Windows cannot read or write the data file. Try again."
-        .Damaged => "The data file is damaged. Copy the diagnostics in Settings, Help."
+        .Damaged => "The data file is damaged. Copy the diagnostics in Settings, Help and data."
         .NewerVersion => "A newer version of Moustache wrote the data. Install that version."
         .OlderVersion => "Start Moustache 2.4.9 one time to update the data."
         .NotFound => "This entry is not there any more."
         .Empty => "Type a text first."
-        .Rejected => "Moustache has a defect. Copy the diagnostics in Settings, Help."
+        .Rejected => "Moustache has a defect. Copy the diagnostics in Settings, Help and data."
     }
 }

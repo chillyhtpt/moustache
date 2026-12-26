@@ -56,6 +56,9 @@ test "setup goes back one step" {
     assert s.settings.setup is .Key
 }
 
+/// A window that shows each page without a scroll, because a control outside the window has no place.
+priv fn tall_stage(move state: State) -> Stage { sized_stage(move state, .Main, Extent { w: 1_120.0, h: 3_200.0 }) }
+
 priv fn in_section(section: Section) -> State {
     let s = ready([])
     s.page = .Settings
@@ -63,13 +66,32 @@ priv fn in_section(section: Section) -> State {
     s
 }
 
-test "the settings have a menu, and one part shows" {
-    let shown = stage(in_section(.Dictation), .Main)
+test "the short settings have the way to the other parts and back" {
+    let shown = tall_stage(in_section(.Short))
     assert shown.shows("Dictation key")
+    assert !shown.shows("Time before a hold counts")
+    assert shown.press("More settings")
     assert shown.shows("Time before a hold counts")
-    assert shown.press("Meetings settings")
     assert !shown.shows("Dictation key")
-    assert shown.shows("Offer notes when a call starts")
+    assert shown.press("Back to Settings")
+    assert shown.press("Help and data")
+    assert shown.shows("Report a problem")
+    assert shown.press("Settings")
+    assert shown.shows("Dictation key")
+}
+
+test "the short settings stay short" {
+    let count: u64 = 0
+    for group in Section.Short.groups() { count += group.settings.len() }
+    assert count <= 10
+}
+
+test "the menu has three pages, the settings and the way out" {
+    let shown = stage(ready([]), .Main)
+    for page in PLACES { assert shown.has(page.label()) }
+    assert !shown.has("Dictionary")
+    assert shown.press("Quit Moustache")
+    assert shown.host.sent == [.Quit]
 }
 
 test "each setting has its place on the page one time" {
@@ -80,14 +102,14 @@ test "each setting has its place on the page one time" {
 }
 
 test "a switch saves the complete settings" {
-    let shown = stage(in_section(.Dictation), .Main)
+    let shown = tall_stage(in_section(.More))
     assert shown.press("Remove filler words")
     assert !shown.host.state.settings.speech.remove_fillers
     assert shown.host.sent == [.SaveSettings(shown.host.state.settings.clone())]
 }
 
 test "a list of choices opens, saves the choice, and closes with Escape" {
-    let shown = stage(in_section(.Dictation), .Main)
+    let shown = tall_stage(in_section(.Short))
     assert !shown.has("Dutch")
     assert shown.press("Automatic")
     assert shown.press("Dutch")
@@ -97,7 +119,7 @@ test "a list of choices opens, saves the choice, and closes with Escape" {
 }
 
 test "a key that Windows does not give has its next step" {
-    let state = in_section(.Dictation)
+    let state = in_section(.Short)
     let _ = state.update(.KeyIs(.Failed))
     let shown = stage(move state, .Main)
     assert shown.shows("Windows does not give the key to Moustache.")
@@ -106,14 +128,14 @@ test "a key that Windows does not give has its next step" {
 }
 
 test "the microphone test ends when the user leaves" {
-    let s = in_section(.Dictation)
+    let s = in_section(.Short)
     assert s.update(.TestMicrophone) == [.TestMicrophone]
     assert s.update(.Go(.Home)) == [.StopMicrophoneTest]
     assert s.update(.Go(.Settings)) == []
 }
 
 test "a voice gets another name" {
-    let s = in_section(.Voices)
+    let s = in_section(.Short)
     let id = moustache.store.VoiceId { raw: 3 }
     s.settings_page.voices = [moustache.store.Voice { id, name: "Speaker", owner: .Other, samples: 1, changed_at: moment(0) }]
     let _ = s.update(.EditVoice(id))
@@ -123,9 +145,9 @@ test "a voice gets another name" {
 }
 
 test "only installed models can be deleted, and missing ones have a download" {
-    let state = in_section(.Models)
+    let state = in_section(.More)
     let _ = state.update(.InstalledAre(Installed { gemma: true }))
-    let shown = stage(move state, .Main)
+    let shown = tall_stage(move state)
     assert shown.press("Delete")
     assert shown.press("Download the missing models")
     assert shown.host.sent == [.DeleteModel(.Gemma), .Download]
@@ -139,7 +161,7 @@ test "a time stops at its limits" {
 }
 
 test "a report is saved only after the user sees it and selects Save" {
-    let shown = stage(in_section(.Help), .Main)
+    let shown = tall_stage(in_section(.Help))
     assert shown.press("Prepare a report")
     let _ = shown.host.state.update(.ReportReady("PREVIEW_TEXT_MARKER"))
     shown.scene.invalidate()
@@ -224,11 +246,13 @@ test "a snippet can have more lines and the date" {
     assert s.words.snippet == SnippetDraft {}
 }
 
-test "each words page shows its entries" {
+test "each words page shows its entries, and goes back to the settings" {
     let s = stage(words_with_all(), .Main)
     assert s.shows("Daisugi")
+    assert s.press("Back to Settings")
     assert s.press("Snippets")
     assert s.shows("Main Street 1")
+    assert s.press("Back to Settings")
     assert s.press("Style")
     assert s.shows("Everything else")
     assert s.shows("mail.example.com")
@@ -253,6 +277,36 @@ test "the style of one activity changes only that activity, and the example foll
     assert !shown.shows("hey, can you check the build before lunch?")
 }
 
+priv fn with_insights() -> State {
+    let s = ready([])
+    let _ = s.update(.Go(.Insights))
+    let days: Vec<u64> = [i * 37 % 900 for i in 0u64..moustache.store.INSIGHT_DAYS]
+    let _ = s.update(.InsightsAre(moustache.store.Insights {
+        days, streak: 6, longest_streak: 14, words_per_minute: 142, seconds_saved: 45_300, words_total: 48_310, fillers_removed: 1_312
+        apps: [moustache.store.Tally { name: "olk.exe", n: 2_000 }, moustache.store.Tally { name: "a program with a long name.exe", n: 3 }]
+        languages: [moustache.store.Tally { name: "nl", n: 1_500 }]
+        said: [moustache.store.Tally { name: "Planning", n: 41 }, moustache.store.Tally { name: "Schiphol", n: 12 }]
+    }))
+    s
+}
+
+test "the numbers of the home page open the insights" {
+    let s = stage(ready([]), .Main)
+    let .Some(id) = s.find("Your insights. Words today: 0. Words in total: 0. Time saved: 0 s.") else { assert false; return }
+    s.input(.Activate { id })
+    assert s.host.state.page is .Insights
+    assert s.host.sent.any { r => r is .LoadInsights { .. } }
+}
+
+test "the insights show the numbers, and say when there are none" {
+    let s = stage(with_insights(), .Main)
+    for text in ["142", "3.5 times as fast as typing", "longest: 14 days", "1,312", "Outlook", "Dutch", "Planning"] { assert s.shows(text) }
+    let empty = ready([])
+    let _ = empty.update(.Go(.Insights))
+    let _ = empty.update(.InsightsAre(moustache.store.Insights {}))
+    assert stage(move empty, .Main).shows("No numbers yet")
+}
+
 /// Every page and state of the main window.
 priv fn all_states() -> Vec<State> {
     let out: Vec<State> = [at_step(.Microphone), at_step(.Key), at_step(.FirstDictation)]
@@ -265,9 +319,23 @@ priv fn all_states() -> Vec<State> {
     list.open_row = .Some(id_of(1))
     list.stats = moustache.store.Stats { words_today: 1_200, words_total: 1_234_567, dictations_total: 9, seconds_saved: 400_000 }
     list.import = .Running { file: "a recording with a long name of the weekly plan.mp3", percent: 40 }
+    let history = list.clone()
+    history.page = .History
     out.push(move list)
+    out.push(move history)
+    out.push(with_insights())
+    for cut in Cut.values() {
+        for is_done in [false, true] {
+            let lab = ready([dictated(1, "um hello to all of you", "Hello to all of you.")])
+            lab.page = .Lab
+            lab.lab.cut = cut
+            if is_done { lab.lab.done = lab.locks().len() }
+            out.push(move lab)
+        }
+    }
     let deleted_row = ready([moustache.store.Entry { trashed_at: .Some(moment(0)), ..dictated(1, "um hello", "Hello.") }])
     deleted_row.home.shelf = .Trash
+    deleted_row.page = .History
     deleted_row.import = .Failed { file: "a.mp3", reason: "The file is damaged." }
     out.push(move deleted_row)
     for error in [moustache.store.Error.Damaged, moustache.store.Error.NotFound] {
@@ -275,6 +343,7 @@ priv fn all_states() -> Vec<State> {
         failed.home.loading = .Failed(error)
         failed.meetings.loading = .Failed(error)
         failed.words.loading = .Failed(error)
+        failed.insights.loading = .Failed(error)
         failed.detail = .Failed { id: id_of(1), error }
         for page in Page.values() {
             failed.page = page
@@ -312,8 +381,8 @@ priv fn all_states() -> Vec<State> {
         settings.settings_page.voices = [moustache.store.Voice { id: moustache.store.VoiceId { raw: 3 }, name: "Anna", owner: .Other, samples: 1, changed_at: moment(0) }]
         out.push(move settings)
     }
-    for menu in [Setting.Key, Setting.Microphone, Setting.Language] {
-        let open = in_section(.Dictation)
+    for menu in [Setting.Key, Setting.Microphone, Setting.Language, Setting.MeetingLanguage] {
+        let open = in_section(if menu is .MeetingLanguage { .More } else { .Short })
         open.settings_page.menu = .Some(menu)
         out.push(move open)
     }
@@ -321,23 +390,23 @@ priv fn all_states() -> Vec<State> {
 }
 
 test "each control of the main window has a name" {
-    for state in move all_states() { assert stage(move state, .Main).unnamed() == [] }
+    for state in move all_states() { assert tall_stage(move state).unnamed() == [] }
 }
 
 test "each page has the contrast of WCAG AA in light" {
-    for state in move all_states() { assert stage(move state, .Main).weak_contrast() == [] }
+    for state in move all_states() { assert tall_stage(move state).weak_contrast() == [] }
 }
 
 test "each page has the contrast of WCAG AA in dark" {
     for state in move all_states() {
         let dark = move state
         dark.theme = .Dark
-        assert stage(move dark, .Main).weak_contrast() == []
+        assert tall_stage(move dark).weak_contrast() == []
     }
 }
 
 test "no control is hidden, too small or under another one" {
-    for state in move all_states() { assert stage(move state, .Main).broken_layout() == [] }
+    for state in move all_states() { assert tall_stage(move state).broken_layout() == [] }
 }
 
 /// The controls that the user can see only in part, and how many controls there are.
@@ -348,6 +417,7 @@ priv fn cut_controls(s: Stage, width: f32) -> (Vec<str>, u64) {
         if s.scene.control(id) is .None { continue }
         count += 1
         let r = s.scene.rect_of(id) ?? ui.Rect.zero()
+        if r.y + r.h > 3_200.0 { cut.push("below the window: ${s.scene.a11y.speak(id)}") }
         if r.x < 0.0 || r.x + r.w > width { cut.push(s.scene.a11y.speak(id)) }
     }
     (cut, count)
@@ -355,7 +425,7 @@ priv fn cut_controls(s: Stage, width: f32) -> (Vec<str>, u64) {
 
 test "all controls fit in the smallest window" {
     for state in move all_states() {
-        let (cut, count) = cut_controls(sized_stage(move state, .Main, LEAST_WINDOW), LEAST_WINDOW.w)
+        let (cut, count) = cut_controls(sized_stage(move state, .Main, Extent { w: LEAST_WINDOW.w, h: 3_200.0 }), LEAST_WINDOW.w)
         assert cut == []
         assert count > 0
     }

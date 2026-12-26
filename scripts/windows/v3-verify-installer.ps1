@@ -18,7 +18,8 @@ function Wait-Until($seconds, $what, [scriptblock]$test) {
 
 $p = Start-Process $Installer -ArgumentList "/S" -Wait -PassThru
 if ($p.ExitCode -ne 0) { throw "The installer stopped with code $($p.ExitCode)" }
-foreach ($name in "Moustache.exe", "moustache-cli.exe", "onnxruntime.dll", "vcruntime140.dll", "tray.png", "uninstall.exe") {
+foreach ($name in "Moustache.exe", "moustache-cli.exe", "onnxruntime.dll", "vcruntime140.dll", "tray.png", "window.png", "NunitoSans-Regular.ttf", "NunitoSans-SemiBold.ttf",
+  "Grandstander-Bold.ttf", "MoustacheMarks.ttf", "FONTS-LICENSE.txt", "uninstall.exe") {
   if (-not (Test-Path "$dir\$name")) { throw "$name is not installed" }
 }
 if (Get-App) { throw "A normal installation without questions must not start Moustache" }

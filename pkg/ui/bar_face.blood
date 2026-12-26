@@ -50,8 +50,10 @@ pub enum BarFace {
     Hidden
     /// A small mark that starts a dictation.
     Mark
-    /// `clock` is empty when time has no meaning here. `level` is the sound now.
-    Says { mood: Mood, text: str, clock: str, level: Option<f32>, actions: Vec<BarAction> }
+    /// Only the moustache, which moves. `says` is the same for a screen reader.
+    Moves { says: str }
+    /// `clock` is empty when time has no meaning here.
+    Says { mood: Mood, text: str, clock: str, actions: Vec<BarAction> }
 }
 
 pub fn State.bar_face(s: State) -> BarFace {
@@ -62,13 +64,13 @@ pub fn State.bar_face(s: State) -> BarFace {
         .Hidden => .Hidden
         .Resting => if s.settings.bar.stays || s.drag is .Some(_) { .Mark } else { .Hidden }
         .Opening => says(.Busy, "Starting the microphone", [])
-        .Listening { trigger, level, elapsed_ms } => .Says {
-            mood: .Live, text: "Listening", clock: length(elapsed_ms), level: .Some(level)
-            // While the user holds the key, a release stops the recording.
-            actions: match trigger { .Hold => [], .HandsFree => [.Stop, .Cancel] }
-        }
-        .Working { waiting } => says(.Busy, if waiting == 0 { "Writing" } else { "Writing, $waiting more in the queue" }, [.Cancel])
-        .Done(.Pasted) => says(.Good, "Pasted", [])
+        // While the user holds the key, a release stops the recording. There is nothing to read or to press.
+        .Listening { trigger: .Hold, .. } => .Moves { says: "Listening" }
+        .Listening { trigger: .HandsFree, elapsed_ms, .. } => .Says { mood: .Live, text: "Listening", clock: length(elapsed_ms), actions: [.Stop, .Cancel] }
+        // Esc always cancels. The words usually come before anyone can press a button, so the button waits.
+        .Working { waiting } => if waiting > 0 { says(.Busy, "Writing, $waiting more in the queue", [.Cancel]) }
+            else if s.sway < LONG_WAIT && s.motion is .Full { .Moves { says: "Writing" } } else { says(.Busy, "Writing", [.Cancel]) }
+        .Done(.Pasted) => .Moves { says: "Pasted" }
         .Done(.CopiedOnly) => says(.Good, "Copied. Press Ctrl+V to paste.", [.Copy, .Close])
         .Cancelled => says(.Calm, "Cancelled", [.Undo, .Close])
         .Learned { word } => says(.Good, "Learned \"${snippet(word, 32)}\"", [.Undo, .Close])
@@ -76,14 +78,14 @@ pub fn State.bar_face(s: State) -> BarFace {
         .Meeting { elapsed_ms, muted, silent } => .Says {
             mood: if silent { .Trouble } else { .Live }
             text: if silent { "No sound arrives" } else if muted || s.is_muted { "Recording, you are muted" } else { "Recording" }
-            clock: length(elapsed_ms), level: .None
+            clock: length(elapsed_ms)
             actions: if silent { [.OpenMeeting, .OpenSettings, .StopMeeting] } else { [if s.is_muted { .Unmute } else { .Mute }, .OpenMeeting, .StopMeeting] }
         }
     }
 }
 
 fn says(mood: Mood, move text: str, move actions: Vec<BarAction>) -> BarFace {
-    .Says { mood, text, clock: "", level: .None, actions }
+    .Says { mood, text, clock: "", actions }
 }
 
 fn actions_for(n: moustache.NextStep) -> Vec<BarAction> {
@@ -96,26 +98,31 @@ fn actions_for(n: moustache.NextStep) -> Vec<BarAction> {
     }
 }
 
-pub const BAR_HEIGHT: f32 = 40.0
+/// The pictures of the moving moustache before a wait is long: 1.5 seconds.
+const LONG_WAIT: u64 = 17
+
+pub const BAR_HEIGHT: f32 = 44.0
 /// The mark has a small shape and a larger area for the pointer.
-pub const MARK: Extent = Extent { w: 56.0, h: 20.0 }
-const LETTER: f32 = 7.4
+pub const MARK: Extent = Extent { w: 56.0, h: 22.0 }
+/// The bar with only the moustache.
+const MOVES: Extent = Extent { w: 112.0, h: 40.0 }
+const LETTER: f32 = 7.8
 const TEXT_LINE: u64 = 46
 
 /// The size of the bar window. It follows the text, so that the window covers no more than it shows.
 pub fn State.bar_extent(s: State) -> Extent {
     match s.bar_face() {
         .Hidden | .Mark => MARK
-        .Says { text, clock, level, actions, .. } => {
+        .Moves { .. } => MOVES
+        .Says { text, clock, actions, .. } => {
             let letters = std.num.min(text.len(), TEXT_LINE)
-            let w = 44.0 + letters.to_f32() * LETTER
+            let w = 86.0 + letters.to_f32() * LETTER
             if !clock.is_empty() { w += 60.0 }
-            if level.is_some() { w += 40.0 }
-            for a in actions { w += a.width() + 6.0 }
+            for a in actions { w += a.width() + 8.0 }
             let lines = (text.len() + TEXT_LINE - 1) / TEXT_LINE
             Extent { w, h: BAR_HEIGHT + std.num.max(lines, 1).to_f32() * 18.0 - 18.0 }
         }
     }
 }
 
-pub fn BarAction.width(a: BarAction) -> f32 { a.label().len().to_f32() * LETTER + 20.0 }
+pub fn BarAction.width(a: BarAction) -> f32 { a.label().len().to_f32() * LETTER + 28.0 }

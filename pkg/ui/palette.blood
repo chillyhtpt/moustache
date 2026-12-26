@@ -1,4 +1,4 @@
-/// The colors of Moustache: paper and ink with one walnut accent, and a cool ink for AI text.
+/// The colors of Moustache: violet and ink with one bright lime, and a blue ink for AI text.
 namespace moustache.ui
 
 /// sRGB colors as `0xRRGGBB`.
@@ -17,8 +17,15 @@ pub struct Palette {
     pub edge: u32
     pub text: u32
     pub muted: u32
+    /// Links and marks, always on one of the backs above.
     pub accent: u32
-    pub on_accent: u32
+    /// The back of the main control and of the selected choice.
+    pub fill: u32
+    pub on_fill: u32
+    /// The menu, and controls that wait for a choice.
+    pub soft: u32
+    /// The parts of a chart that are less important than `fill`.
+    pub tint: u32
     /// Text from the AI step. Never used for text from the user.
     pub assistant: u32
     /// The microphone is on.
@@ -28,16 +35,27 @@ pub struct Palette {
 }
 
 pub const LIGHT: Palette = Palette {
-    ground: 0xf6f3ee, surface: 0xfffdfa, sunken: 0xece7df, hover: 0xf0ebe3, line: 0xddd6ca, edge: 0x857b6d
-    text: 0x25211c, muted: 0x5c554b, accent: 0x7d4420, on_accent: 0xffffff, assistant: 0x24566e, live: 0xa92a20
-    good: 0x2a6340, warn: 0x714b00
+    ground: 0xffffff, surface: 0xf8f5ff, sunken: 0xffffff, hover: 0xe6dbff, line: 0xddd2f7, edge: 0x7b6ba3
+    text: 0x23123f, muted: 0x5a4d73, accent: 0x5427cf, fill: 0x5b2bd9, on_fill: 0xffffff, soft: 0xefe8ff, tint: 0x9277e0
+    assistant: 0x14506f, live: 0xa8143e, good: 0x17603a, warn: 0x6f4300
 }
 
 pub const DARK: Palette = Palette {
-    ground: 0x191714, surface: 0x23201c, sunken: 0x13110f, hover: 0x2d2924, line: 0x3a352f, edge: 0x8b8275
-    text: 0xf0ece5, muted: 0xb5ada1, accent: 0xe3a77d, on_accent: 0x26140a, assistant: 0x93c5da, live: 0xff9084
-    good: 0x8ad1a4, warn: 0xe9bd70
+    ground: 0x180d2b, surface: 0x24153f, sunken: 0x140a25, hover: 0x3a2766, line: 0x43306f, edge: 0x9a87cc
+    text: 0xf6f1ff, muted: 0xc3b7da, accent: 0xcdb9ff, fill: 0x6d40e6, on_fill: 0xffffff, soft: 0x2e1c52, tint: 0x8f74de
+    assistant: 0x93d0ea, live: 0xff9db1, good: 0x8fe0b0, warn: 0xf2c46d
 }
+
+/// The two colors of the logo. They are the same in each theme.
+pub const VIOLET: u32 = 0x5b2bd9
+pub const LIME: u32 = 0xc9f24b
+/// Text on lime, and the back of the floating bar.
+pub const INK: u32 = 0x23123f
+/// Text on violet that is less important than white.
+pub const LILAC: u32 = 0xefe8ff
+
+/// The floating bar is dark in each theme, so that it looks the same above each application.
+pub const BAR: Palette = Palette { ground: INK, surface: INK, sunken: 0x1a0c31, soft: 0x3a2766, ..DARK }
 
 pub fn Palette.of(theme: ui.tokens.Theme) -> Palette { match theme { .Dark => DARK, .Light => LIGHT } }
 
@@ -52,13 +70,20 @@ pub fn Palette.touches(p: Palette) -> Vec<Touch> {
         ("good", p.good), ("warn", p.warn),
     ]
     for ink in inks {
-        for back in [p.ground, p.surface, p.sunken, p.hover] {
+        for back in [p.ground, p.surface, p.sunken, p.hover, p.soft] {
             out.push(Touch { name: ink.0.clone(), front: ink.1, back, least: 4.5 })
         }
     }
-    out.push(Touch { name: "text on the accent", front: p.on_accent, back: p.accent, least: 4.5 })
+    out.push(Touch { name: "chart", front: p.tint, back: p.surface, least: 3.0 })
+    out.push(Touch { name: "text on the main control", front: p.on_fill, back: p.fill, least: 4.5 })
+    out.push(Touch { name: "text on lime", front: INK, back: LIME, least: 4.5 })
+    out.push(Touch { name: "quiet text on violet", front: LILAC, back: VIOLET, least: 4.5 })
+    out.push(Touch { name: "the moustache on violet", front: LIME, back: VIOLET, least: 3.0 })
     for back in [p.ground, p.surface, p.sunken, p.hover] { out.push(Touch { name: "edge", front: p.edge, back, least: 3.0 }) }
     out
 }
+
+/// The same color without any paint. A control without a back of its own gets the back of the toolkit.
+fn clear(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 0.0)) }
 
 pub fn paint(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }

@@ -343,6 +343,9 @@ jobs:
             $draw.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
             $image.Save("$pictures\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
           }
+          # The programs look for their letters and pictures in their own folder, as after an installation.
+          Copy-Item "pkg\app\look\*", "apps\desktop\src-tauri\icons\tray.png" $env:RUNNER_TEMP
+          $env:MOUSTACHE_LOOK = $env:RUNNER_TEMP.Replace("\", "/")
           Save-Screen "0-before"
           $app = Start-Process "$env:RUNNER_TEMP\Moustache.exe" -PassThru -RedirectStandardError "$pictures\errors.txt" -RedirectStandardOutput "$pictures\output.txt"
           foreach ($second in 5, 20) {
@@ -357,9 +360,9 @@ jobs:
           $app.Refresh()
           Write-Host "Window: '$($app.MainWindowTitle)', memory: $([math]::Round($app.WorkingSet64 / 1MB)) MB"
           Stop-Process -Id $app.Id
-          # Each page with example data. Only Windows has the font with the icons.
-          foreach ($page in "home", "meetings", "notes", "dictionary", "style", "set-general", "set-models", "set-help") {
-            $theme = if ($page -in "meetings", "set-models") { "dark" } else { "light" }
+          # Each page with example data.
+          foreach ($page in "home", "insights", "lab", "lab-cut", "history", "notes", "dictionary", "style", "settings", "more", "help", "setup") {
+            $theme = if ($page -in "insights", "notes", "more") { "dark" } else { "light" }
             $one = Start-Process "$env:RUNNER_TEMP\pictures.exe" -ArgumentList $page, $theme -PassThru -NoNewWindow
             Start-Sleep -Seconds 4
             Save-Screen "page-$page"

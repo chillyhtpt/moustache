@@ -22,6 +22,7 @@ pub shareable service Store {
     fn finish_delivery(id: EntryId, delivery: moustache.Delivery, took_ms: u64) fails { Error }
     /// `day_start` is midnight at the place of the user.
     fn stats(day_start: std.time.Timestamp) -> Stats fails { Error }
+    fn insights(day_start: std.time.Timestamp) -> Insights fails { Error }
 
     fn start_meeting(title: str, mode: MeetingMode, app: Option<str>, now: std.time.Timestamp) -> EntryId fails { Error }
     /// Stores the complete transcript of an audio file, or nothing.
@@ -123,6 +124,7 @@ pub layer Store.Live(place: Place): Store needs { std.sys.Fs } fails { Error } {
     fn set_written(id: EntryId, written: str) fails { Error } { conn.with_try { mut c => set_written(mut c, id, written)? } }
     fn finish_delivery(id: EntryId, delivery: moustache.Delivery, took_ms: u64) fails { Error } { conn.with_try { mut c => finish_delivery(mut c, id, delivery, took_ms)? } }
     fn stats(day_start: std.time.Timestamp) -> Stats fails { Error } { conn.with_try { mut c => load_stats(mut c, day_start)? } }
+    fn insights(day_start: std.time.Timestamp) -> Insights fails { Error } { conn.with_try { mut c => load_insights(mut c, day_start)? } }
     fn start_meeting(title: str, mode: MeetingMode, app: Option<str>, now: std.time.Timestamp) -> EntryId fails { Error } { conn.with_try { mut c => start_meeting(mut c, title, mode, app, now)? } }
     fn save_recording(r: ImportedRecording, now: std.time.Timestamp) -> EntryId fails { Error } { conn.with_try { mut c => save_recording(mut c, r, now)? } }
     fn meeting(id: EntryId) -> Meeting fails { Error } { conn.with_try { mut c => load_meeting(mut c, id)? } }

@@ -1,0 +1,111 @@
+/// The drawn parts of Moustache: the letters of the headings, the logo and the icons. They come from the fonts in
+/// `pkg/app/look`, so they are sharp at each size and can have each color. `scripts/brand/make_brand.py` makes the marks.
+namespace moustache.ui
+
+pub const FACE_TEXT: u8 = ui.FACE_USER
+pub const FACE_STRONG: u8 = ui.FACE_USER + 1
+pub const FACE_DISPLAY: u8 = ui.FACE_USER + 2
+pub const FACE_MARKS: u8 = ui.FACE_USER + 3
+
+/// A font file next to the program, and the face that it has in the windows.
+pub struct FontFile { pub face: u8, pub file: str }
+
+pub const FONT_FILES: [FontFile; 4] = [
+    FontFile { face: FACE_TEXT, file: "NunitoSans-Regular.ttf" }, FontFile { face: FACE_STRONG, file: "NunitoSans-SemiBold.ttf" },
+    FontFile { face: FACE_DISPLAY, file: "Grandstander-Bold.ttf" }, FontFile { face: FACE_MARKS, file: "MoustacheMarks.ttf" },
+]
+
+/// Text to read.
+fn plain(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_TEXT) }
+/// Names of controls and settings.
+fn strong(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_STRONG) }
+/// Headings and large numbers.
+fn display(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_DISPLAY) }
+
+const TAIL: str = "\u{e000}"
+
+/// A picture of the moustache. It has two glyphs, because the toolkit draws a glyph of at most 256 pixels.
+@derive(Eq)
+struct Frame { left: str, right: str }
+
+/// The moustache from still to loud.
+const LOUD: [Frame; 16] = [
+    Frame { left: "\u{e010}", right: "\u{e020}" },
+    Frame { left: "\u{e011}", right: "\u{e021}" },
+    Frame { left: "\u{e012}", right: "\u{e022}" },
+    Frame { left: "\u{e013}", right: "\u{e023}" },
+    Frame { left: "\u{e014}", right: "\u{e024}" },
+    Frame { left: "\u{e015}", right: "\u{e025}" },
+    Frame { left: "\u{e016}", right: "\u{e026}" },
+    Frame { left: "\u{e017}", right: "\u{e027}" },
+    Frame { left: "\u{e018}", right: "\u{e028}" },
+    Frame { left: "\u{e019}", right: "\u{e029}" },
+    Frame { left: "\u{e01a}", right: "\u{e02a}" },
+    Frame { left: "\u{e01b}", right: "\u{e02b}" },
+    Frame { left: "\u{e01c}", right: "\u{e02c}" },
+    Frame { left: "\u{e01d}", right: "\u{e02d}" },
+    Frame { left: "\u{e01e}", right: "\u{e02e}" },
+    Frame { left: "\u{e01f}", right: "\u{e02f}" },
+]
+/// The moustache from side to side.
+const TILT: [Frame; 8] = [
+    Frame { left: "\u{e030}", right: "\u{e038}" },
+    Frame { left: "\u{e031}", right: "\u{e039}" },
+    Frame { left: "\u{e032}", right: "\u{e03a}" },
+    Frame { left: "\u{e033}", right: "\u{e03b}" },
+    Frame { left: "\u{e034}", right: "\u{e03c}" },
+    Frame { left: "\u{e035}", right: "\u{e03d}" },
+    Frame { left: "\u{e036}", right: "\u{e03e}" },
+    Frame { left: "\u{e037}", right: "\u{e03f}" },
+]
+
+@derive(Copy, Eq, Show)
+enum Icon {
+    Home, History, Meetings, Settings, Quit, Update, Dictionary, Snippets, Style, Insights, Search, Check, Next, Back, Down, Up, File, Barber, Play, Alert
+}
+
+fn Icon.glyph(i: Icon) -> str {
+    match i {
+        .Home => "\u{e040}", .History => "\u{e041}", .Meetings => "\u{e042}", .Settings => "\u{e043}", .Quit => "\u{e044}", .Update => "\u{e045}"
+        .Dictionary => "\u{e046}", .Snippets => "\u{e047}", .Style => "\u{e048}", .Insights => "\u{e049}", .Search => "\u{e04a}", .Check => "\u{e04b}"
+        .Next => "\u{e04c}", .Back => "\u{e04d}", .Down => "\u{e04e}", .Up => "\u{e04f}", .File => "\u{e050}", .Barber => "\u{e051}"
+        .Play => "\u{e052}", .Alert => "\u{e053}"
+    }
+}
+
+/// A picture next to a label that says the same.
+fn icon(mut v: ui.View<Msg>, key: str, i: Icon, ink: u32, size: f32 = 20.0) { glyph(mut v, key, i.glyph(), ink, size, 1.0) }
+
+/// The moustache alone. `size` is the height of its box, and its shape is about half of that.
+fn moustache(mut v: ui.View<Msg>, key: str, frame: Frame, ink: u32, size: f32) {
+    v.row(key, ui.Box { w: .Fixed(size * 2.1), h: .Fixed(size) }) { mut v =>
+        glyph(mut v, "left", frame.left, ink, size, 1.05)
+        glyph(mut v, "right", frame.right, ink, size, 1.05)
+    }
+    v.decorative()
+}
+
+/// One shape of the font with the marks. A screen reader does not read it.
+fn glyph(mut v: ui.View<Msg>, key: str, shape: str, ink: u32, size: f32, wide: f32) {
+    v.text_box(key, shape, .Fixed(size * wide), .Fixed(size), v.style(ui.Style { color: paint(ink), font: ui.Font.sized(size, FACE_MARKS), skip_text_measure: true }))
+    v.decorative()
+}
+
+/// The logo: the moustache in its speech bubble. The bubble is 228 by 186 units, and its tail has the last 38.
+fn logo(mut v: ui.View<Msg>, key: str, size: f32, bubble: u32, ink: u32, frame: Frame) {
+    let unit = size / 186.0
+    v.stack(key, ui.Box { w: .Fixed(228.0 * unit), h: .Fixed(size) }) { mut v =>
+        glyph(mut v, "tail", TAIL, bubble, size, 1.0)
+        v.col("body", ui.Box {
+            w: .Fixed(228.0 * unit), h: .Fixed(148.0 * unit), align: .Center, justify: .Center
+            style: v.style(ui.Style { bg: paint(bubble), radius: 48.0 * unit, squircle: true })
+        }) { mut v => moustache(mut v, "moustache", frame, ink, 98.0 * unit) }
+    }
+    v.decorative()
+}
+
+/// The picture for this sound. Speech is quiet on a linear scale, so the low levels get more room.
+fn loud_frame(level: f32) -> u64 {
+    let heard = if std.f32.is_finite(level) { std.num.max(0.0, std.num.min(level, 1.0)) } else { 0.0 }
+    std.num.min((std.f32.sqrt(heard) * 16.0).to_u64(), LOUD.len() - 1)
+}

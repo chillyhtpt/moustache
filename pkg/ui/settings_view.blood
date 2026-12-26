@@ -1,17 +1,7 @@
 /// The settings: the parts in a menu at the left, and one card for each setting. A change counts at once.
 namespace moustache.ui
 
-pub fn Section.label(s: Section) -> str {
-    match s {
-        .General => "General"
-        .Dictation => "Dictation"
-        .Meetings => "Meetings"
-        .Voices => "Voices"
-        .Models => "Models"
-        .Integrations => "Integrations"
-        .Help => "Help and updates"
-    }
-}
+pub fn Section.label(s: Section) -> str { match s { .Short => "Settings", .More => "More settings", .Help => "Help and data" } }
 
 /// The languages of the menus. The recognizer finds the language itself when none is set.
 pub const LANGUAGES: [(str, str); 8] = [
@@ -20,33 +10,45 @@ pub const LANGUAGES: [(str, str); 8] = [
 ]
 
 fn draw_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
-    v.row("settings", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
-        v.col("sections", ui.Box { w: .Fixed(152.0), h: .Fill, gap: 2.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
-            para(mut v, "name", "Settings", p.text, inter(24.0, ui.FACE_SEMIBOLD))
-            v.spacer("under name", .Fill, .Fixed(8.0))
-            for section in Section.values() { draw_section(mut v, p, section, s.settings_page.section == section) }
+    let section = s.settings_page.section
+    // Each part has its own scroll place.
+    page(mut v, p, "part $section", "", "") { mut v =>
+        if !(section is .Short) {
+            v.row("way back", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                icon(mut v, "arrow", .Back, p.accent, 16.0)
+                button(mut v, p, "back", "Back to Settings", .Bare, .OpenSection(.Short))
+            }
         }
-        // Each part has its own scroll place.
-        page(mut v, p, "part ${s.settings_page.section}", s.settings_page.section.label(), "") { mut v =>
-            for group in s.settings_page.section.groups() {
-                if group.title != s.settings_page.section.label() { heading(mut v, p, "title ${group.title}", group.title) }
-                for one in group.settings { panel(mut v, p, "$one") { mut v => draw_setting(s, mut v, p, one) } }
+        para(mut v, "name", section.label(), p.text, display(31.0))
+        let groups = section.groups()
+        for at in 0..groups.len() {
+            // The words of the user come directly after how the user talks.
+            if section is .Short && at == 1 { draw_writing(mut v, p) }
+            line(mut v, "title ${groups[at].title}", groups[at].title, p.text, display(19.0))
+            panel(mut v, p, "group ${groups[at].title}") { mut v =>
+                for i in 0..groups[at].settings.len() {
+                    let one = groups[at].settings[i]
+                    if i > 0 { rule(mut v, p, "above $one") }
+                    v.col("$one", ui.Box { w: .Fill, gap: 10.0 }) { mut v => draw_setting(s, mut v, p, one) }
+                }
+            }
+        }
+        if section is .Short {
+            v.row("doors", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                door(mut v, p, "more", .Settings, "More settings", "Times, paste, models and the command line.", .OpenSection(.More))
+                door(mut v, p, "help", .Alert, "Help and data", "Report a problem, or open your data folder.", .OpenSection(.Help))
             }
         }
     }
 }
 
-fn draw_section(mut v: ui.View<Msg>, p: Palette, section: Section, is_here: bool) {
-    // The menu also has "Meetings". The name for a screen reader tells which one this is.
-    let ink = if is_here { p.accent } else { p.text }
-    let style = v.style(named_only(ui.Style { radius: RADIUS, bg: paint(if is_here { p.hover } else { p.ground }), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken) }))
-    v.stack("section $section", ui.Box { w: .Fill, h: .Fixed(32.0) }) { mut v =>
-        v.button_box("action", "${section.label()} settings", .Fill, .Fill, style, .OpenSection(section))
-        v.describe(if is_here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-        v.row("looks", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-            v.decorative()
-            line(mut v, "label", section.label(), ink, inter(13.0, if is_here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
-        }
+/// The three pages about the words that Moustache types.
+fn draw_writing(mut v: ui.View<Msg>, p: Palette) {
+    line(mut v, "title words", "Write", p.text, display(19.0))
+    v.row("words", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+        door(mut v, p, "dictionary", .Dictionary, "Dictionary", "Names, your way.", .Go(.Dictionary))
+        door(mut v, p, "snippets", .Snippets, "Snippets", "Say little, type a lot.", .Go(.Snippets))
+        door(mut v, p, "style", .Style, "Style", "Formal or casual.", .Go(.Style))
     }
 }
 
@@ -60,7 +62,7 @@ fn menu_row(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting, label: str,
     setting(mut v, p, label, help) { mut v =>
         button(mut v, p, "value", snippet(value, 40), .Quiet, .ToggleMenu(one))
         v.describe(if is_open { ui.EXPANDED } else { 0 }, label)
-        icon(mut v, "arrow", if is_open { "chevron.up" } else { "chevron.down" }, p.muted, 10.0)
+        icon(mut v, "arrow", if is_open { .Up } else { .Down }, p.muted, 14.0)
     }
     if is_open { choices(mut v, p, "choices", move all, across) }
 }
@@ -76,7 +78,7 @@ fn steps_row(mut v: ui.View<Msg>, p: Palette, label: str, help: str, r: Range, w
             button(mut v, p, "less", r.less, .Quiet, .Settings(with(next)))
             v.describe(0, "$label, $value")
         }
-        line(mut v, "value", value, p.text, inter(13.0, ui.FACE_TABULAR_MONO))
+        line(mut v, "value", value, p.text, plain(14.5))
         if stepped(r.value, r.step, r.least, r.most) is .Some(next) {
             button(mut v, p, "more", r.more, .Quiet, .Settings(with(next)))
             v.describe(0, "$label, $value")
@@ -143,7 +145,7 @@ fn draw_key_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
             menu_row(s, mut v, p, one, "Dictation key", "Hold it to talk. Press it two times to talk without the key. Esc cancels.", key_label(keys.key), all, 4)
             if s.settings_page.key is .Failed {
                 v.row("problem", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    para(mut v, "text", "Windows does not give the key to Moustache.", p.warn, inter(13.0))
+                    para(mut v, "text", "Windows does not give the key to Moustache.", p.warn, plain(14.5))
                     button(mut v, p, "retry", "Try again", .Quiet, .RetryKey)
                 }
             }
@@ -190,7 +192,7 @@ fn draw_speech_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) 
                 button(mut v, p, "test", if s.settings_page.is_testing { "Stop the test" } else { "Test the microphone" }, .Quiet, .TestMicrophone)
                 if s.settings_page.is_testing {
                     meter(mut v, "level", "Microphone level", s.trial.level, 200.0, p.line, p.live)
-                    line(mut v, "result", if s.trial.loudest >= HEARD_LEVEL { "Moustache hears you." } else { "Say a few words." }, p.muted, inter(13.0))
+                    line(mut v, "result", if s.trial.loudest >= HEARD_LEVEL { "Moustache hears you." } else { "Say a few words." }, p.muted, plain(14.5))
                 }
             }
         }
@@ -250,8 +252,8 @@ fn draw_voices(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
         setting(mut v, p, "Your voice", "Record it one time, and Moustache knows which words are yours in a room.") { mut v => button(mut v, p, "enroll", "Record my voice", .Quiet, .EnrollVoice) }
         return
     }
-    about(mut v, p, "Voices that Moustache knows", "Moustache uses them to name the speakers of a meeting. They stay on this computer.")
-    if s.settings_page.voices.is_empty() { para(mut v, "none", "There are no voices yet. Name a speaker in a transcript, and select \"Remember this voice\".", p.muted, inter(13.0)) }
+    v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v => about(mut v, p, "Voices that Moustache knows", "Moustache uses them to name the speakers of a meeting. They stay on this computer.") }
+    if s.settings_page.voices.is_empty() { para(mut v, "none", "There are no voices yet. Name a speaker in a transcript, and select \"Remember this voice\".", p.muted, plain(14.5)) }
     for voice in s.settings_page.voices {
         v.row_at("voice", voice.id.raw.to_u64(), ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
             if s.settings_page.renaming is .Some(draft) && draft.id == voice.id {
@@ -260,7 +262,7 @@ fn draw_voices(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
                 button(mut v, p, "save", "Save", .Primary, .SaveVoiceName)
                 button(mut v, p, "cancel", "Cancel", .Bare, .CancelVoiceName)
             } else {
-                para(mut v, "name", if voice.owner is .Me { "${voice.name} (you)" } else { voice.name.clone() }, p.text, inter(13.0))
+                para(mut v, "name", if voice.owner is .Me { "${voice.name} (you)" } else { voice.name.clone() }, p.text, plain(14.5))
                 small(mut v, p, "rename", "Rename", voice.name, .EditVoice(voice.id))
                 small(mut v, p, "delete", "Delete", voice.name, .DeleteVoice(voice.id))
             }
@@ -279,7 +281,7 @@ fn draw_models(s: State, mut v: ui.View<Msg>, p: Palette) {
         let help = match part { .Gemma => "Recognizes speech, polishes the text and writes the notes.", .Parakeet => "Recognizes speech fast.", .Speakers => "Find who speaks in a meeting." }
         v.col("$part", ui.Box { w: .Fill }) { mut v =>
             setting(mut v, p, part.label(), help) { mut v =>
-                line(mut v, "state", if have.has(part) { "Installed" } else { "Not installed" }, if have.has(part) { p.good } else { p.muted }, inter(13.0))
+                line(mut v, "state", if have.has(part) { "Installed" } else { "Not installed" }, if have.has(part) { p.good } else { p.muted }, plain(14.5))
                 if have.has(part) && !is_busy { small(mut v, p, "delete", "Delete", part.label(), .DeleteModel(part)) }
             }
         }
@@ -302,15 +304,15 @@ fn draw_integration(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
         }
         match s.settings_page.connection {
             .Unknown => ()
-            .Connecting => para(mut v, "state", "Moustache connects to Claude Code.", p.muted, inter(13.0))
-            .Connected => para(mut v, "state", "Connected. Start Claude Code again to use it.", p.good, inter(13.0))
-            .Failed => para(mut v, "state", "Claude Code did not accept the connection. Install Claude Code, or copy the command and run it in a terminal.", p.warn, inter(13.0))
+            .Connecting => para(mut v, "state", "Moustache connects to Claude Code.", p.muted, plain(14.5))
+            .Connected => para(mut v, "state", "Connected. Start Claude Code again to use it.", p.good, plain(14.5))
+            .Failed => para(mut v, "state", "Claude Code did not accept the connection. Install Claude Code, or copy the command and run it in a terminal.", p.warn, plain(14.5))
         }
         return
     }
     let example = "${s.settings_page.terminal_name()} transcribe meeting.wav --save"
     setting(mut v, p, "Command line", "Transcribe files and read your meetings in a terminal.") { mut v => button(mut v, p, "copy", "Copy the example", .Quiet, .Copy(example.clone())) }
-    para(mut v, "example", example, p.muted, inter(12.0, ui.FACE_MONO))
+    para(mut v, "example", example, p.muted, ui.Font.sized(12.0, ui.FACE_MONO))
 }
 
 fn draw_help(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
@@ -345,7 +347,7 @@ fn draw_update(s: State, mut v: ui.View<Msg>, p: Palette) {
             _ => button(mut v, p, "look", "Look for updates", .Quiet, .LookForUpdate)
         }
     }
-    if !text.is_empty() { para(mut v, "state", text, ink, inter(13.0)) }
+    if !text.is_empty() { para(mut v, "state", text, ink, plain(14.5)) }
 }
 
 fn draw_report(s: State, mut v: ui.View<Msg>, p: Palette) {
@@ -354,21 +356,21 @@ fn draw_report(s: State, mut v: ui.View<Msg>, p: Palette) {
     }
     match s.settings_page.report {
         .Closed => ()
-        .Preparing { .. } => para(mut v, "state", "Moustache prepares the report.", p.muted, inter(13.0))
+        .Preparing { .. } => para(mut v, "state", "Moustache prepares the report.", p.muted, plain(14.5))
         .Preview { text, .. } => {
-            para(mut v, "preview", snippet(text, 1_500), p.muted, inter(12.0, ui.FACE_MONO))
+            para(mut v, "preview", snippet(text, 1_500), p.muted, ui.Font.sized(12.0, ui.FACE_MONO))
             v.row("send", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                 button(mut v, p, "send", "Save", .Primary, .SendReport)
                 button(mut v, p, "cancel", "Cancel", .Bare, .CloseReport)
             }
         }
-        .Sending => para(mut v, "state", "Moustache saves the report.", p.muted, inter(13.0))
+        .Sending => para(mut v, "state", "Moustache saves the report.", p.muted, plain(14.5))
         .Sent { path } => {
-            para(mut v, "state", "The report is in $path.", p.good, inter(13.0))
+            para(mut v, "state", "The report is in $path.", p.good, plain(14.5))
             button(mut v, p, "done", "Close", .Quiet, .CloseReport)
         }
         .Failed => {
-            para(mut v, "state", "Moustache could not save the report. Check the free disk space.", p.warn, inter(13.0))
+            para(mut v, "state", "Moustache could not save the report. Check the free disk space.", p.warn, plain(14.5))
             button(mut v, p, "again", "Try again", .Quiet, .PrepareReport { dumps: false })
         }
     }

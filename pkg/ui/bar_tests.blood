@@ -55,7 +55,13 @@ test "only a dictation without the key has a stop button" {
     assert pressed(.Listening { trigger: .HandsFree, level: 0.2, elapsed_ms: 0 }, "Stop") == [.BarStop]
 }
 
-test "the user can cancel while Moustache writes" { assert pressed(.Working { waiting: 0 }, "Cancel") == [.BarCancel] }
+test "the user can cancel while Moustache writes" {
+    assert pressed(.Working { waiting: 1 }, "Cancel") == [.BarCancel]
+    let s = with_bar_state(.Working { waiting: 0 })
+    assert !stage(s.clone(), .Bar).has("Cancel")
+    s.sway = LONG_WAIT
+    assert stage(move s, .Bar).has("Cancel")
+}
 
 test "a problem with the microphone opens the settings" {
     let s = stage(with_bar_state(.Problem { message: "No sound comes from the microphone.", next: .OpenSettings }), .Bar)
@@ -146,16 +152,37 @@ test "a drag with the pointer moves the bar and does not start a dictation" {
     assert !s.host.sent.contains(.BarStart)
 }
 
-/// The heights of the level bars.
-priv fn level_heights(motion: ui.MotionPref, level: f32) -> Vec<f32> {
-    let s = stage(State { motion, bar: .Listening { trigger: .Hold, level, elapsed_ms: 0 } }, .Bar)
-    let root = ui.key("bar").child("level")
-    [(s.scene.rect_of(root.index(i)) ?? ui.Rect.zero()).h for i in 0..5]
+/// The picture of the moustache for this sound.
+priv fn heard_frame(motion: ui.MotionPref, level: f32) -> Frame {
+    let s = State { motion, bar: .Listening { trigger: .Hold, level, elapsed_ms: 0 } }
+    s.bar_frame()
 }
 
-test "with reduced motion the level bars do not move" {
-    assert level_heights(.Reduced, 0.1) == level_heights(.Reduced, 0.9)
-    assert level_heights(.Full, 0.1) != level_heights(.Full, 0.9)
+test "the moustache moves with the voice, and with reduced motion it stays" {
+    assert heard_frame(.Reduced, 0.1) == heard_frame(.Reduced, 0.9)
+    assert heard_frame(.Full, 0.01) != heard_frame(.Full, 0.9)
+    assert loud_frame(std.f32.NAN) == 0
+}
+
+test "the moustache falls slower than the voice" {
+    let s = State {}
+    let _ = s.update(.BarIs(.Listening { trigger: .Hold, level: 0.8, elapsed_ms: 0 }))
+    let _ = s.update(.BarIs(.Listening { trigger: .Hold, level: 0.0, elapsed_ms: 60 }))
+    assert s.loud > 0.4 && s.loud < 0.8
+    let _ = s.update(.BarIs(.Resting))
+    assert s.loud == 0.0
+}
+
+test "the moustache goes from side to side only while Moustache writes" {
+    let s = State {}
+    let first = s.update(.BarIs(.Working { waiting: 0 }))
+    assert first == [.Wait { ms: SWAY_MS, then: .Sway(1) }]
+    assert s.update(.BarIs(.Working { waiting: 0 })) == []
+    assert s.update(.Sway(1)).len() == 1
+    let _ = s.update(.BarIs(.Done(.Pasted)))
+    assert s.update(.Sway(1)) == []
+    let calm = State { motion: .Reduced }
+    assert calm.update(.BarIs(.Working { waiting: 0 })) == []
 }
 
 test "each state of the bar has names and contrast in light and dark" {

@@ -4,6 +4,13 @@ priv fn loads(sent: [Request]) -> u64 { [r.clone() for r in sent if r is .LoadTi
 
 priv fn main_stage(move state: State) -> Stage { stage(move state, .Main) }
 
+/// The page with all dictations.
+priv fn history_stage(move state: State) -> Stage {
+    let s = move state
+    s.page = .History
+    main_stage(move s)
+}
+
 priv fn with_open_dictation(heard: str, written: str) -> State {
     let s = ready([dictated(1, heard, written)])
     let _ = s.update(.ToggleRow(id_of(1)))
@@ -11,23 +18,24 @@ priv fn with_open_dictation(heard: str, written: str) -> State {
 }
 
 test "the menu has a place for each page" {
-    assert [page.label() for page in Page.values()] == ["Home", "Meetings", "Dictionary", "Snippets", "Style", "Settings"]
     let s = main_stage(ready([]))
-    for page in Page.values() {
+    for page in [Page.History, Page.Meetings, Page.Settings, Page.Home] {
         assert s.press(page.label())
         assert s.host.state.page == page
     }
 }
 
-test "home has the numbers, the test field, the import and the dictations with their day" {
+test "home has the numbers and the newest dictations, and a row opens in the history" {
     let state = ready([dictated(1, "hello", "Hello."), met(7)])
     let _ = state.update(.StatsAre(moustache.store.Stats { words_today: 412, words_total: 12_480, dictations_total: 90, seconds_saved: 12_000 }))
     let s = main_stage(move state)
-    for text in ["412", "12,480", "3 h 20 min", "Today", "Hello."] { assert s.shows(text) }
-    assert s.has("Test field")
+    for text in ["412", "12,480", "3 h 20 min", "Hello."] { assert s.shows(text) }
     assert !s.shows("Weekly plan")
-    assert s.press("Import a recording")
-    assert s.host.sent == [.ImportRecording]
+    assert !s.shows("As heard")
+    assert s.press(s.host.state.entry_name(dictated(1, "hello", "Hello.")))
+    assert s.host.state.page is .History
+    assert s.shows("Today")
+    assert s.shows("As heard")
 }
 
 test "numbers and times are easy to read" {
@@ -82,6 +90,8 @@ test "older entries come below the others, and one answer counts one time" {
 test "an empty list, an empty search and an empty trash say different things" {
     let s = ready([])
     assert main_stage(s.clone()).shows("There are no dictations yet")
+    s.page = .History
+    assert main_stage(s.clone()).shows("There are no dictations yet")
     s.home.search = "budget"
     assert main_stage(s.clone()).shows("Nothing found")
     s.home.search = ""
@@ -94,16 +104,16 @@ test "an empty list, an empty search and an empty trash say different things" {
 test "a list shows that it loads, and an error with its next step" {
     let s = ready([])
     s.home.loading = .Waiting
-    assert main_stage(s.clone()).shows("Loading")
+    assert history_stage(s.clone()).shows("Loading")
     s.home.loading = .Failed(.DiskFull)
-    let failed = main_stage(move s)
+    let failed = history_stage(move s)
     assert failed.shows("The disk is full. Free some space and try again.")
     assert failed.press("Try again")
     assert loads(failed.host.sent) == 2
 }
 
 test "Details shows the words as heard below the final words" {
-    let s = main_stage(ready([dictated(1, "um send the plan", "Send the plan.")]))
+    let s = history_stage(ready([dictated(1, "um send the plan", "Send the plan.")]))
     assert !s.shows("um send the plan")
     assert s.press("Details")
     assert (s.top_of("um send the plan") ?? 0.0) > (s.top_of("Send the plan.") ?? 9_999.0)
@@ -112,7 +122,7 @@ test "Details shows the words as heard below the final words" {
 }
 
 test "the words as heard come back with one action, and one more action takes that back" {
-    let s = main_stage(with_open_dictation("um send the plan", "Send the plan."))
+    let s = history_stage(with_open_dictation("um send the plan", "Send the plan."))
     assert s.press("Use the words as heard")
     assert s.host.sent.contains(.SetWords { id: id_of(1), text: "um send the plan" })
     assert s.press("Undo")
@@ -120,7 +130,7 @@ test "the words as heard come back with one action, and one more action takes th
 }
 
 test "a dictation can be copied and pasted again" {
-    let s = main_stage(with_open_dictation("send it", "Send it."))
+    let s = history_stage(with_open_dictation("send it", "Send it."))
     assert s.press("Copy")
     assert s.press("Paste again")
     assert s.host.sent.contains(.Copy("Send it."))
@@ -128,7 +138,7 @@ test "a dictation can be copied and pasted again" {
 }
 
 test "a deleted entry goes to the trash and has an undo" {
-    let s = main_stage(ready([dictated(1, "send it", "Send it.")]))
+    let s = history_stage(ready([dictated(1, "send it", "Send it.")]))
     assert s.press("Delete")
     assert s.host.sent.contains(.Trash(id_of(1)))
     assert s.host.state.home.entries.is_empty()
@@ -170,8 +180,8 @@ test "the keyboard reaches the pages and closes a meeting" {
     assert s.host.state.detail is .Nothing
     s.key(.Char { ch: '1' }, ui.Mods { cmd: true })
     assert s.host.state.page is .Home
-    s.key(.Char { ch: '5' }, ui.Mods { cmd: true })
-    assert s.host.state.page is .Style
+    s.key(.Char { ch: '2' }, ui.Mods { cmd: true })
+    assert s.host.state.page is .History
     s.key(.Char { ch: ',' }, ui.Mods { cmd: true })
     assert s.host.state.page is .Settings
 }
@@ -219,7 +229,7 @@ test "a row of the meetings has one name with its title, source and time" {
 }
 
 test "the buttons of a dictation tell a screen reader which one" {
-    let s = main_stage(ready([dictated(1, "hello", "Hello.")]))
+    let s = history_stage(ready([dictated(1, "hello", "Hello.")]))
     let row = s.host.state.entry_name(dictated(1, "hello", "Hello."))
     assert row == "Hello., Notes, ${s.host.state.clock.time(moment(99))}"
     assert s.spoken().any({ said => said.starts_with("Copy, ") && said.contains(row) })

@@ -30,6 +30,35 @@ pub layer Appearance.Live(): Appearance needs { Native } {
         if code != 0 { fail .Windows { code } }
         if number[0] == 0 && number[1] == 0 { .Dark } else { .Light }
     }
+    fn give_icon(title: str, png: [u8]) -> bool {
+        if !(std.os.target() is .Windows) { return false }
+        let window = own_window(title)
+        if window == 0 || png.is_empty() { return window != 0 }
+        // The windows keep the icons until the program ends.
+        let sizes: [(u64, i32); 2] = [(SMALL_ICON, 32), (LARGE_ICON, 64)]
+        for (place, size) in sizes {
+            let icon = User32.icon_from(png, png.len().to_u32(), 1, 0x3_0000, size, size, 0)
+            if icon != 0 { let _ = User32.post_message(window, SET_ICON, place, icon.cast_signed()) }
+        }
+        true
+    }
+}
+
+/// `WM_SETICON`
+priv const SET_ICON: u32 = 0x80
+priv const SMALL_ICON: u64 = 0
+priv const LARGE_ICON: u64 = 1
+
+/// The window of this program with this title, also when it is not visible. 0 when there is none.
+priv fn own_window(title: str) -> u64 needs { User32, Kernel32 } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let window: u64 = 0
+    for _ in 0..MOST_WINDOWS {
+        window = User32.next_window(0, window, 0, 0)
+        if window == 0 { break }
+        if window_process(window) == Kernel32.current_process() && window_title(window) == title { return window }
+    }
+    0
 }
 
 pub layer Startup.Live(): Startup needs { Native } {

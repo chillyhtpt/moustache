@@ -22,6 +22,14 @@ pub fn Clock.day(c: Clock, at: std.time.Timestamp) -> str {
     }
 }
 
+/// The name of the day that many days before today.
+fn Clock.days_back(c: Clock, days: u64) -> str { c.day(c.before(days)) }
+
+/// The first letter of that day, for a chart.
+fn Clock.letter(c: Clock, days: u64) -> str { std.time.format_civil(std.time.at_offset(c.before(days), c.zone_s), "%A")[0..1].clone() }
+
+fn Clock.before(c: Clock, days: u64) -> std.time.Timestamp { std.time.Timestamp { ns: c.now.ns - days.to_i64() * 86_400_000_000_000 } }
+
 pub fn Clock.days_ago(c: Clock, at: std.time.Timestamp) -> i64 { c.day_number(c.now) - c.day_number(at) }
 
 /// Midnight at the place of the user.

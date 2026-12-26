@@ -3,43 +3,60 @@
 namespace moustache.ui
 
 pub fn draw_bar(s: State, mut v: ui.View<Msg>) {
-    let p = Palette.of(s.theme)
     match s.bar_face() {
         .Hidden => v.spacer("hidden", .Fill, .Fill)
-        .Mark => draw_mark(mut v, p)
-        .Says { mood, text, clock, level, actions } => {
-            v.row("bar", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, style: v.style(ui.Style {
-                bg: paint(p.surface), border: paint(p.edge), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(12.0, 5.0)
-            }) }) { mut v =>
-                draw_dot(mut v, mood.ink(p))
-                para(mut v, "text", text, p.text, inter(13.0, ui.FACE_MEDIUM))
+        .Mark => draw_mark(mut v)
+        .Moves { says } => {
+            let shape = v.style(ui.Style { bg: paint(INK), border: paint(BAR.edge), border_w: 1.0, corners: .Capsule })
+            v.stack("bar", ui.Box { w: .Fill, h: .Fill, style: shape }) { mut v =>
+                // The moustache says it to the eye, and this text says it to a screen reader.
+                v.text_box("text", says, .Fill, .Fill, v.style(ui.Style { color: paint(BAR.text), font: ui.Font.sized(0.0, FACE_TEXT) }))
                 v.on_drag(drag_message)
-                if level is .Some(heard) { draw_level(mut v, p, heard, s.motion) }
-                if !clock.is_empty() { line(mut v, "clock", clock, p.muted, inter(13.0, ui.FACE_TABULAR_MONO)) }
+                v.col("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    moustache(mut v, "moustache", s.bar_frame(), LIME, 44.0)
+                }
+            }
+        }
+        .Says { mood, text, clock, actions } => {
+            v.row("bar", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style: v.style(ui.Style {
+                bg: paint(BAR.surface), border: paint(BAR.edge), border_w: 1.0, radius: BAR_HEIGHT / 2.0, pad: ui.Insets.xy(14.0, 5.0)
+            }) }) { mut v =>
+                moustache(mut v, "moustache", s.bar_frame(), mood.ink(), 20.0)
+                para(mut v, "text", text, BAR.text, strong(14.5))
+                v.on_drag(drag_message)
+                if !clock.is_empty() { line(mut v, "clock", clock, BAR.muted, plain(14.5)) }
                 for i in 0..actions.len() {
                     let look: Look = if i == 0 { .Quiet } else { .Bare }
-                    button(mut v, p, actions[i].label(), actions[i].label(), look, actions[i].message())
+                    button(mut v, BAR, actions[i].label(), actions[i].label(), look, actions[i].message())
                 }
             }
         }
     }
 }
 
-fn Mood.ink(m: Mood, p: Palette) -> u32 {
-    match m { .Calm => p.muted, .Live => p.live, .Busy => p.accent, .Good => p.good, .Trouble => p.warn }
+/// The moustache rises with the voice, and goes from side to side while Moustache writes.
+fn State.bar_frame(s: State) -> Frame {
+    match s.bar {
+        .Listening { level, .. } => LOUD[if s.motion is .Full { loud_frame(std.num.max(s.loud, level)) } else { 9 }].clone()
+        .Working { .. } => TILT[s.sway % TILT.len()].clone()
+        .Done(_) | .Learned { .. } => LOUD[12].clone()
+        _ => LOUD[2].clone()
+    }
 }
 
-fn draw_mark(mut v: ui.View<Msg>, p: Palette) {
-    let shape = v.style(ui.Style { corners: .Capsule, bg: paint(p.accent) })
+fn Mood.ink(m: Mood) -> u32 { match m { .Calm => BAR.muted, .Live | .Busy | .Good => LIME, .Trouble => BAR.warn } }
+
+fn draw_mark(mut v: ui.View<Msg>) {
     v.stack("mark", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         let area = v.style(named_only(ui.Style {
-            bg: paint(p.surface), hover_bg: paint(p.hover), pressed_bg: paint(p.sunken), border: paint(p.edge), border_w: 1.0, corners: .Capsule
+            bg: paint(INK), hover_bg: paint(VIOLET), pressed_bg: paint(VIOLET), border: paint(BAR.edge), border_w: 1.0, corners: .Capsule
         }))
         v.button_box("start", BarAction.Start.label(), .Fill, .Fill, area, .BarStart)
         v.on_drag(drag_message)
         v.col("over", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            v.rect("shape", ui.Box { w: .Fixed(24.0), h: .Fixed(4.0), style: shape })
+            moustache(mut v, "moustache", LOUD[2], LIME, 20.0)
         }
     }
 }
@@ -55,22 +72,5 @@ fn drag_message(e: ui.DragEvent) -> Option<Msg> {
 
 fn draw_dot(mut v: ui.View<Msg>, ink: u32) {
     let dot = v.style(ui.Style { corners: .Circle, bg: paint(ink) })
-    v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
-}
-
-const LEVEL_SHAPE: [f32; 5] = [0.5, 0.8, 1.0, 0.7, 0.4]
-
-/// The sound that arrives now. With reduced motion the bars have one height, and only their number changes.
-fn draw_level(mut v: ui.View<Msg>, p: Palette, level: f32, motion: ui.MotionPref) {
-    let heard = if std.f32.is_finite(level) { std.num.max(0.0, std.num.min(level, 1.0)) } else { 0.0 }
-    let on = v.style(ui.Style { corners: .Capsule, bg: paint(p.live) })
-    let off = v.style(ui.Style { corners: .Capsule, bg: paint(p.line) })
-    v.row("level", ui.Box { w: .Fixed(32.0), h: .Fixed(20.0), gap: 3.0, align: .Center }) { mut v =>
-        for i in 0..LEVEL_SHAPE.len() {
-            let is_on = motion is .Full || heard * 5.0 > i.to_f32()
-            let h: f32 = if motion is .Full { 4.0 + 16.0 * heard * LEVEL_SHAPE[i] } else { 8.0 }
-            v.col_ix(i, ui.Box { w: .Fixed(4.0), h: .Fixed(h), style: if is_on { on } else { off } }) { mut _v => }
-        }
-    }
-    v.decorative()
+    v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: dot })
 }

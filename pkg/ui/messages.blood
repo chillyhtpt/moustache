@@ -7,6 +7,8 @@ pub enum Msg {
     Go(Page)
     CloseMain
     OpenMain
+    /// Ends Moustache. The key does nothing after that.
+    Quit
     Theme(ui.tokens.Theme)
     Motion(ui.MotionPref)
     Tick(Clock)
@@ -25,6 +27,13 @@ pub enum Msg {
     BarDrop
     BarDragCancelled
     KeepRecording
+    /// The next picture of the moustache while Moustache writes.
+    Sway(u64)
+
+    // The Barber Shop.
+    ShowCut(Cut)
+    StartCut
+    NextCut(u64)
 
     // The lists of dictations and meetings.
     Search { list: moustache.store.Kind, text: str }
@@ -33,6 +42,8 @@ pub enum Msg {
     ShowOlder(moustache.store.Kind)
     /// Shows or hides the words as heard of one dictation.
     ToggleRow(moustache.store.EntryId)
+    /// Opens one dictation of the home page in the history.
+    ShowInHistory(moustache.store.EntryId)
     Open(moustache.store.EntryId)
     CloseDetail
     Reload
@@ -142,6 +153,8 @@ pub enum Msg {
     TimelineChanged
     TimelineFailed { list: moustache.store.Kind, turn: u64, error: moustache.store.Error }
     StatsAre(moustache.store.Stats)
+    InsightsAre(moustache.store.Insights)
+    InsightsFailed(moustache.store.Error)
     MeetingLoaded { id: moustache.store.EntryId, record: moustache.store.Meeting }
     EntryFailed { id: moustache.store.EntryId, error: moustache.store.Error }
     /// A new segment of the meeting that records now.
@@ -182,6 +195,8 @@ pub enum Request {
     Focus(ui.Id)
     Wait { ms: u64, then: Request.Later }
 
+    Quit
+
     BarStart
     BarStop
     BarCancel
@@ -193,6 +208,7 @@ pub enum Request {
     LoadEntry(moustache.store.EntryId)
     /// `day_start` is midnight at the place of the user.
     LoadStats { day_start: std.time.Timestamp }
+    LoadInsights { day_start: std.time.Timestamp }
     Trash(moustache.store.EntryId)
     Untrash(moustache.store.EntryId)
     DeleteForever(moustache.store.EntryId)
@@ -254,4 +270,4 @@ pub enum Request {
 
 /// What a wait ends with.
 @derive(Copy, Eq)
-pub enum Request.Later { Search { list: moustache.store.Kind, turn: u64 }, SaveNotes(u64), CloseNote(u64) }
+pub enum Request.Later { Search { list: moustache.store.Kind, turn: u64 }, SaveNotes(u64), CloseNote(u64), Sway(u64), NextCut(u64) }
