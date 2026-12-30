@@ -10,6 +10,8 @@ pub enum SpeechJob {
     Rewrite { ticket: Ticket, part: u64, instructions: str, text: str }
     Recover { recording: moustache.platform.LostRecording, recipe: Recipe }
     LearnVoice { samples: Vec<f32> }
+    /// Writes the words of the page "Test my voice" with one model.
+    Score { engine: moustache.Engine, language: str, samples: Vec<f32> }
     /// Closes the files of a model, so the user can delete it.
     Unload(moustache.ui.ModelPart)
     /// The languages that TinyASR expects.
@@ -58,7 +60,7 @@ pub bundle Speech = { moustache.Recognizer, moustache.Polisher, moustache.speech
 pub fn SpeechJob.ticket(job: SpeechJob) -> Option<Ticket> {
     match job {
         .Prepare { ticket, .. } | .Recognize { ticket, .. } | .Rewrite { ticket, .. } => .Some(ticket),
-        .Warm(_) | .Recover { .. } | .LearnVoice { .. } | .Unload(_) | .Speak(_) | .TestTiny { .. } => .None,
+        .Warm(_) | .Recover { .. } | .LearnVoice { .. } | .Score { .. } | .Unload(_) | .Speak(_) | .TestTiny { .. } => .None,
     }
 }
 
@@ -70,6 +72,7 @@ pub fn do_speech(move job: SpeechJob) -> Vec<News> needs { Speech } {
         .Recognize { ticket, recipe } => [recognize(ticket.dictation, recipe)],
         .Rewrite { ticket, part, instructions, text } => [rewrite(ticket.dictation, part, instructions, text)],
         .Recover { recording, recipe } => [recover(move recording, recipe)],
+        .Score { engine, language, samples } => [score(engine, language, move samples)],
         .Speak(languages) => { Engines.use_languages(languages); [] },
         .TestTiny { sound, languages } => [.TinyTested(Engines.test_tiny(sound, languages))],
         .Unload(part) => { Engines.let_go(part); [.ModelUnloaded(part)] },
@@ -78,6 +81,23 @@ pub fn do_speech(move job: SpeechJob) -> Vec<News> needs { Speech } {
             .Ok(.None) => [.Tell(.Said("Moustache heard too little speech. Try again."))],
             .Err(_) => [.Tell(.Said("The model for voices is not ready. Download the models first."))],
         },
+    }
+}
+
+/// The time does not have the load of the model, because a dictation does not wait for that.
+priv fn score(engine: moustache.Engine, language: str, move samples: Vec<f32>) -> News needs { moustache.Recognizer, Engines, std.sys.Clock } {
+    let wanted = moustache.voice_text(language) ?? ""
+    let words = moustache.text.count_words(wanted)
+    let _ = try Engines.warm(engine)
+    let timer = std.time.Timer.start()
+    let result = try moustache.flow.recognize(engine, move samples, .Some(language.clone()), [])
+    let took_ms = timer.elapsed_ms()
+    match move result {
+        .Ok(heard) => {
+            let errors = (moustache.flow.word_error_rate(wanted, heard.text) * words.to_f64()).round().to_u64()
+            .Tell(.VoiceScored(moustache.ui.VoiceScore { engine, errors: .Some(std.num.min(errors, words)), words, took_ms, text: heard.text }))
+        },
+        .Err(_) => .Tell(.VoiceScored(moustache.ui.VoiceScore { engine, errors: .None, words, took_ms, text: "" })),
     }
 }
 

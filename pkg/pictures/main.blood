@@ -141,7 +141,7 @@ priv fn example(theme: ui.tokens.Theme) -> moustache.ui.State {
 }
 
 /// `home`, `insights`, `lab`, `lab-cut`, `history`, `details`, `meetings`, `notes`, `transcript`, `naming`, `dictionary`, `snippets`, `style`,
-/// `settings`, `language`, `more`, `help`, `setup`, `busy`, `tour-talk`, `tour-text`, `tour-names`,
+/// `settings`, `language`, `more`, `help`, `setup`, `voice`, `busy`, `tour-talk`, `tour-text`, `tour-names`,
 /// `tour-meetings` or `tour-places`.
 priv fn turn_to(mut s: moustache.ui.State, wanted: str) {
     match wanted {
@@ -172,6 +172,15 @@ priv fn turn_to(mut s: moustache.ui.State, wanted: str) {
         "snippets" => { let _ = s.update(.Go(.Snippets)); let _ = s.update(.ChangeSnippet(1)) }
         "style" => { let _ = s.update(.Go(.Style)) }
         "language" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.ToggleMenu(.Language)) }
+        "voice" => {
+            let _ = s.update(.Go(.VoiceTest))
+            let text = moustache.voice_text("nl") ?? ""
+            s.voice_test = moustache.ui.VoiceTest { language: "nl", step: .Done, scores: [
+                moustache.ui.VoiceScore { engine: .TinyAsr, errors: .Some(3), words: 38, took_ms: 610, text: text.clone() }
+                moustache.ui.VoiceScore { engine: .Parakeet, errors: .Some(1), words: 38, took_ms: 1_240, text }
+            ] }
+        }
+        "engine" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(.More)); let _ = s.update(.ToggleMenu(.Language)) }
         "setup" => { let _ = s.update(.RunSetup) }
         "tour-talk" => { let _ = s.update(.StartTour) }
         "tour-text" => { let _ = s.update(.StartTour); let _ = s.update(.ShowStop(.Text)) }

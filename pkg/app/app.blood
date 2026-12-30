@@ -39,6 +39,8 @@ pub struct App {
     priv vocabulary: Vocabulary = Vocabulary {}
     priv models: Models = Models {}
     priv tiny: TinyTest = .NotDone
+    /// The language of the page "Test my voice", while it works.
+    priv reads: Option<str> = .None
     /// Moustache gets a new standard model without a question, one time for each start.
     priv asked_for_models: bool = false
     /// The test recording that comes with Moustache.
@@ -145,6 +147,7 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
         .KeysFailed => out.push(.Tell(.KeyIs(.Failed))),
         .PasteAgain(text) => out.push(.Desk(.PasteAgain { target: a.last_target.clone(), text, earlier: earlier_clipboard(a.settings.paste) })),
         .VoiceSample(samples) => out.push(.Speech(.LearnVoice { samples })),
+        .VoiceTestSample(samples) => a.compare_models(move samples, mut out),
         .VoiceprintIs(print) => out.push(.Data(.LearnVoice { name: "Me", print, length_ms: (ENROLL_TIME.ns / 1_000_000).to_u64() })),
         .LostRecording(recording) => if a.recovering != .Some(recording.path.clone()) {
             a.lost = .Some(recording)
@@ -259,6 +262,9 @@ priv fn App.answer(mut a: App, move request: moustache.ui.Request, now: std.time
         .TestMicrophone => out.push(.Sound(.Test(.On))),
         .StopMicrophoneTest => out.push(.Sound(.Test(.Off))),
         .EnrollVoice => out.push(.Sound(.Enroll)),
+        .StartVoiceTest { language } => { a.reads = .Some(language); out.push(.Sound(.StartSample)) },
+        .StopVoiceTest => out.push(.Sound(.EndSample)),
+        .CancelVoiceTest => { a.reads = .None; out.push(.Sound(.DropSample)) },
         .Download => out.push(.InstallModels(a.wanted())),
         .AddLanguage(code) => a.add_language(code, mut out),
         .RecoverSavedAudio => if std.mem.take(mut a.lost) is .Some(recording) {
@@ -398,6 +404,18 @@ priv fn App.delete_old_model(mut a: App, mut out: Vec<Work>) {
     out.push(.Data(.Ask(.SaveSettings(a.settings.clone()))))
     out.push(.Tell(.SettingsAre(a.settings.clone())))
     if a.models.parakeet { a.delete_model(.Parakeet, mut out) }
+}
+
+/// Each model on this computer that knows the language writes the same recording.
+priv fn App.compare_models(mut a: App, move samples: Vec<f32>, mut out: Vec<Work>) {
+    let .Some(language) = std.mem.take(mut a.reads) else { return }
+    let able: Vec<moustache.Engine> = [e for e in moustache.Engine.values() if a.models.can(e, .Some(language.clone()))]
+    if able.is_empty() {
+        out.push(.Tell(.VoiceTestStopped { why: "No model is ready. Download the models first." }))
+        return
+    }
+    out.push(.Tell(.VoiceTestHeard { models: able.len() }))
+    for engine in able { out.push(.Speech(.Score { engine, language: language.clone(), samples: samples.clone() })) }
 }
 
 priv fn App.uses_models(a: App) -> bool { !(a.meeting is .None) || !a.talks.is_empty() || a.importing is .Some(_) || a.recovering is .Some(_) }

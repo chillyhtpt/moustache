@@ -20,6 +20,8 @@ pub enum News {
     SettingsAre(moustache.store.Settings)
     VocabularyIs(Vocabulary)
     ModelsAre(Models)
+    /// The recording of the page "Test my voice".
+    VoiceTestSample(Vec<f32>)
     /// The answer of the test recording. `false` when TinyASR does not work here.
     TinyTested(bool)
     UpdateReady(ReadyUpdate)

@@ -104,6 +104,7 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
                 .Insights => s.load_insights(mut out),
                 .Dictionary | .Snippets | .Style => { s.words.loading = .Waiting; out.push(.LoadWords) },
                 .Settings => { out.push(.LoadMicrophones); out.push(.LoadVoices) },
+                .VoiceTest => (),
             }
         },
         .Trash(id) => {
@@ -233,7 +234,7 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .UpdateIs(update) => { s.settings_page.update = move update },
         .Download => { s.download = .Waiting; out.push(.Download) },
         .DownloadIs(download) => { s.download = download },
-        .RunSetup => { s.stop_test(mut out); s.trial = Trial {}; s.go_setup(.Microphone, mut out) },
+        .RunSetup => { s.stop_test(mut out); s.trial = Trial {}; s.go_setup(.Languages, mut out) },
         .SetupNext => {
             let had_languages = s.settings.setup is .Languages
             s.go_setup(step_after(s.settings.setup), mut out)
@@ -243,6 +244,22 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
             }
             // The options come after the first dictation.
             if s.settings.setup is .Finished { s.start_tour(mut out) }
+        },
+        .ReadIn(language) => if !s.voice_test.is_busy() { s.voice_test = VoiceTest { language } },
+        .StartVoiceTest => {
+            let language = s.read_language()
+            s.voice_test = VoiceTest { language: language.clone(), step: .Recording }
+            out.push(.StartVoiceTest { language })
+        },
+        .StopVoiceTest => if s.voice_test.step is .Recording { out.push(.StopVoiceTest) },
+        .VoiceTestHeard { models } => if s.voice_test.step is .Recording { s.voice_test.step = .Comparing { models } },
+        .VoiceTestStopped { why } => if s.voice_test.is_busy() {
+            s.voice_test.step = .Ready
+            s.say(move why, .None, mut out)
+        },
+        .VoiceScored(score) => if s.voice_test.step is .Comparing { models } {
+            s.voice_test.scores.push(move score)
+            if s.voice_test.scores.len() >= models { s.voice_test.step = .Done }
         },
         .StartTour => s.start_tour(mut out),
         .ShowStop(stop) => s.show_stop(stop),
@@ -308,6 +325,8 @@ fn State.undo(mut s: State, mut out: Vec<Request>) {
 fn State.go(mut s: State, page: Page, mut out: Vec<Request>) {
     s.save_notes(mut out)
     s.stop_test(mut out)
+    if s.voice_test.is_busy() { out.push(.CancelVoiceTest) }
+    s.voice_test = VoiceTest { language: s.voice_test.language.clone() }
     s.settings_page.menu = .None
     // The menu always opens the short page.
     s.settings_page.section = .Short

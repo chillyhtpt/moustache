@@ -1,0 +1,46 @@
+namespace moustache.ui
+
+priv fn score(engine: moustache.Engine, errors: Option<u64>) -> VoiceScore { VoiceScore { engine, errors, words: 38, took_ms: 1_260, text: "Morgen" } }
+
+test "the user reads a text, and the page compares the models" {
+    let s = ready([])
+    s.settings.speech.languages = ["it", "nl"]
+    s.settings.speech.engine = .TinyAsr
+    let shown = tall_stage(move s)
+    let _ = shown.host.state.update(.Go(.VoiceTest))
+    // Italian has no text, so the page has the Dutch one.
+    let requests = shown.host.state.update(.StartVoiceTest)
+    assert requests == [.StartVoiceTest { language: "nl" }]
+    assert shown.host.state.update(.StopVoiceTest) == [.StopVoiceTest]
+    let _ = shown.host.state.update(.VoiceTestHeard { models: 2 })
+    let _ = shown.host.state.update(.VoiceScored(score(.TinyAsr, .Some(5))))
+    assert shown.host.state.voice_test.step == .Comparing { models: 2 }
+    let _ = shown.host.state.update(.VoiceScored(score(.Parakeet, .Some(3))))
+    assert shown.host.state.voice_test.step == .Done
+    assert shown.host.state.voice_test.best() == .Some(3)
+}
+
+test "another page stops the recording" {
+    let s = ready([])
+    let _ = s.update(.Go(.VoiceTest))
+    let _ = s.update(.StartVoiceTest)
+    assert s.update(.Go(.Home)).contains(.CancelVoiceTest)
+    assert s.voice_test.step == .Ready
+    // A late answer changes nothing.
+    let _ = s.update(.VoiceScored(score(.Gemma, .None)))
+    assert s.voice_test.scores.is_empty()
+}
+
+test "each step of the voice test has its text and names" {
+    for step in [VoiceTestStep.Ready, VoiceTestStep.Recording, VoiceTestStep.Comparing { models: 3 }, VoiceTestStep.Done] {
+        let s = ready([])
+        s.page = .VoiceTest
+        s.settings.speech.engine = .TinyAsr
+        s.voice_test = VoiceTest { language: "en", step, scores: [score(.TinyAsr, .Some(4)), score(.Parakeet, .Some(2)), score(.Gemma, .None)] }
+        let shown = tall_stage(move s)
+        assert shown.shows("Test my voice")
+        assert shown.unnamed() == []
+        assert shown.shows("4 of 38 words wrong, in 1.3 seconds") && shown.shows("This model did not work.")
+        assert shown.has("Use Parakeet") && !shown.has("Use Gemma")
+    }
+}

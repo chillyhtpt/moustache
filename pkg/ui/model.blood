@@ -3,11 +3,11 @@ namespace moustache.ui
 
 /// The places in the main window. The menu has Home, History, Meetings and Settings. Another page opens from one of these.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Page { Home, History, Meetings, Settings, Insights, Lab, Tour, Dictionary, Snippets, Style }
+pub enum Page { Home, History, Meetings, Settings, Insights, Lab, Tour, Dictionary, Snippets, Style, VoiceTest }
 
 /// The place in the menu that this page belongs to.
 pub fn Page.parent(page: Page) -> Page {
-    match page { .Insights | .Lab | .Tour => .Home, .Dictionary | .Snippets | .Style => .Settings, other => other }
+    match page { .Insights | .Lab | .Tour => .Home, .Dictionary | .Snippets | .Style | .VoiceTest => .Settings, other => other }
 }
 
 /// Work that the app does for a page.
@@ -230,6 +230,35 @@ pub struct Lab {
     priv turn: u64 = 0
 }
 
+/// What one model wrote on the page "Test my voice".
+@derive(Eq)
+pub struct VoiceScore {
+    pub engine: moustache.Engine
+    /// `.None` when the model did not work.
+    pub errors: Option<u64>
+    pub words: u64
+    pub took_ms: u64
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceTestStep {
+    Ready
+    Recording
+    /// The number of models that take part.
+    Comparing { models: u64 }
+    Done
+}
+
+/// The user reads a text, and each model on this computer writes it. Nothing of this goes to the disk.
+@derive(Eq)
+pub struct VoiceTest {
+    /// Empty for the first language of the user that has a text.
+    pub language: str = ""
+    pub step: VoiceTestStep = .Ready
+    pub scores: Vec<VoiceScore> = []
+}
+
 /// The parts of the tour, in their order.
 @derive(Copy, Eq, Show, std.Variants)
 pub enum TourStop { Talk, Text, Names, Meetings, Places }
@@ -292,6 +321,7 @@ pub struct State {
     pub insights: InsightsPage = InsightsPage {}
     pub lab: Lab = Lab {}
     pub tour: TourStop = .Talk
+    pub voice_test: VoiceTest = VoiceTest {}
     pub meetings: Timeline = Timeline { only: .Meetings }
     pub import: Import = .Idle
     pub detail: Detail = .Nothing

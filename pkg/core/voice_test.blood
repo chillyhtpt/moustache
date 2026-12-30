@@ -1,0 +1,16 @@
+/// The texts of the page "Test my voice". They have no numbers and no names, because each model writes those in its own way.
+namespace moustache
+
+pub const VOICE_TEXTS: [(str, str); 5] = [
+    ("nl", "Morgen bespreken we wat er deze week is gebeurd. De nieuwe computer werkt goed, maar het programma heeft nog een paar fouten. Kun je mij vandaag een kort overzicht sturen, zodat ik het met het hele team kan delen?")
+    ("en", "Tomorrow we will discuss what happened this week. The new computer works well, but the program still has a few errors. Can you send me a short overview today, so that I can share it with the whole team?")
+    ("de", "Morgen besprechen wir, was diese Woche passiert ist. Der neue Computer funktioniert gut, aber das Programm hat noch ein paar Fehler. Kannst du mir heute eine kurze Übersicht schicken, damit ich sie mit dem ganzen Team teilen kann?")
+    ("fr", "Demain, nous parlerons de ce qui s'est passé cette semaine. Le nouvel ordinateur marche bien, mais le programme a encore quelques erreurs. Peux-tu m'envoyer un court résumé aujourd'hui, pour que je le partage avec toute l'équipe ?")
+    ("es", "Mañana hablaremos de lo que pasó esta semana. El ordenador nuevo funciona bien, pero el programa todavía tiene algunos errores. ¿Puedes enviarme hoy un breve resumen, para que lo comparta con todo el equipo?")
+]
+
+/// The text in this language, when there is one.
+pub fn voice_text(language: str) -> Option<str> {
+    for one in VOICE_TEXTS { if one.0 == language { return .Some(one.1.clone()) } }
+    .None
+}

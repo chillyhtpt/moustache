@@ -1,0 +1,76 @@
+/// The page "Test my voice": the user reads a text, and each model on this computer writes it.
+namespace moustache.ui
+
+fn VoiceTest.is_busy(t: VoiceTest) -> bool { t.step is .Recording || t.step is .Comparing { .. } }
+
+pub fn engine_label(engine: moustache.Engine) -> str { match engine { .TinyAsr => "TinyASR", .Parakeet => "Parakeet", .Gemma => "Gemma" } }
+
+/// The choice on the page, and otherwise the first language of the user that has a text.
+fn State.read_language(s: State) -> str {
+    if !s.voice_test.language.is_empty() { return s.voice_test.language.clone() }
+    for code in s.settings.speech.languages { if moustache.voice_text(code) is .Some(_) { return code.clone() } }
+    "en"
+}
+
+fn draw_voice_test(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let language = s.read_language()
+    page(mut v, p, "voice test", "", "") { mut v =>
+        back_to(mut v, p, .Settings)
+        name_of_page(mut v, p, "Test my voice", "Read the text aloud. Each model on this computer writes it, so you see which one knows your voice best.")
+        v.row("languages", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            for one in moustache.VOICE_TEXTS { option(mut v, p, one.0, moustache.language_name(one.0), one.0 == language, .ReadIn(one.0.clone())) }
+        }
+        panel(mut v, p, "text") { mut v => para(mut v, "text", moustache.voice_text(language) ?? "", p.text, plain(18.0)) }
+        v.row("go", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            match s.voice_test.step {
+                .Ready => button(mut v, p, "start", "Start reading", .Primary, .StartVoiceTest)
+                .Recording => {
+                    button(mut v, p, "stop", "I am ready, compare", .Primary, .StopVoiceTest)
+                    meter(mut v, "level", "Microphone level", s.trial.level, 200.0, p.line, p.live)
+                }
+                .Comparing { models } => line(mut v, "busy", "Model ${s.voice_test.scores.len() + 1} of $models writes your words.", p.muted, plain(15.0))
+                .Done => button(mut v, p, "start", "Read it again", .Quiet, .StartVoiceTest)
+            }
+        }
+        for i in 0..s.voice_test.scores.len() { draw_score(s, mut v, p, s.voice_test.scores[i], i) }
+        para(mut v, "private", "Moustache does not keep this recording. Only the models that you downloaded take part.", p.muted, plain(14.5))
+    }
+}
+
+/// The fewest errors, when more than one model did the test.
+fn VoiceTest.best(t: VoiceTest) -> Option<u64> {
+    if t.scores.len() < 2 || !(t.step is .Done) { return .None }
+    let least: Option<u64> = .None
+    for one in t.scores { if one.errors is .Some(n) { least = .Some(if least is .Some(m) { std.num.min(m, n) } else { n }) } }
+    least
+}
+
+fn draw_score(s: State, mut v: ui.View<Msg>, p: Palette, score: VoiceScore, i: u64) {
+    let name = engine_label(score.engine)
+    let is_best = score.errors is .Some(n) && s.voice_test.best() == .Some(n)
+    panel(mut v, p, "score $i") { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            line(mut v, "name", if is_best { "$name, fewest errors" } else { name }, p.text, strong(16.0))
+            v.space()
+            if s.settings.speech.engine == score.engine {
+                line(mut v, "used", "You use this model", p.muted, plain(14.5))
+            } else if score.errors is .Some(_) {
+                let speech = moustache.store.SpeechSettings { engine: score.engine, old_model: .Keep, ..s.settings.speech.clone() }
+                button(mut v, p, "use", "Use $name", .Quiet, .Settings(s.with_speech(speech)))
+            }
+        }
+        match score.errors {
+            .Some(errors) => {
+                line(mut v, "errors", "$errors of ${score.words} words wrong, in ${seconds_text(score.took_ms)} seconds", p.muted, plain(15.0))
+                para(mut v, "words", if score.text.is_empty() { "It wrote no words." } else { score.text.clone() }, p.text, plain(15.0))
+            }
+            .None => line(mut v, "errors", "This model did not work.", p.warn, plain(15.0))
+        }
+    }
+}
+
+/// 1_260 milliseconds are "1.3".
+fn seconds_text(ms: u64) -> str {
+    let all = (ms + 50) / 100
+    "${all / 10}.${all % 10}"
+}

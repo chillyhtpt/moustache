@@ -15,6 +15,10 @@ pub enum SoundJob {
     ListMicrophones
     Test(MicrophoneTest)
     Enroll
+    /// The page "Test my voice".
+    StartSample
+    EndSample
+    DropSample
     /// Looks for the recording of a crash.
     FindLost
     KeepLost(moustache.platform.LostRecording)
@@ -25,11 +29,16 @@ pub enum MicrophoneTest { On, Off }
 
 /// The speech for a voiceprint.
 pub const ENROLL_TIME: std.time.Duration = std.time.seconds(10)
+/// The longest recording of "Test my voice".
+pub const SAMPLE_TIME_MS: u64 = 60_000
+/// A shorter recording does not have the text.
+const LEAST_SAMPLE_MS: u64 = 2_000
 
 priv enum Listening {
     Idle
     Dictation { id: u64, spill: Option<moustache.platform.Spill> }
     Enrolling { samples: Vec<f32> }
+    Sampling { samples: Vec<f32> }
 }
 
 /// The file of a dictation that is closed.
@@ -61,6 +70,9 @@ pub fn Recorder.work(mut r: Recorder, move job: SoundJob) -> Vec<News> needs { R
         .ListMicrophones => [.Tell(.Microphones([d.name.clone() for d in moustache.platform.SoundDevices.microphones() ?? []]))],
         .Test(to) => { r.set_trial(to); [] },
         .Enroll => r.enroll(),
+        .StartSample => r.start_sample(),
+        .EndSample => r.end_sample(),
+        .DropSample => { if r.listening is .Sampling { .. } { let _ = r.end_sample() }; [] },
         .Release(id) => {
             Tapes.drop(id)
             r.files.retain { f => f.id != id }
@@ -86,6 +98,7 @@ pub fn Recorder.listen(mut r: Recorder) -> Vec<News> needs { Recording } {
             news
         },
         .Enrolling { .. } => r.enroll_more(move samples, failure),
+        .Sampling { .. } => r.sample_more(move samples, failure),
         .Idle => {
             if failure is .Some(_) { r.trial = .Off }
             if samples.is_empty() { [] } else { [.Tell(.MicrophoneLevel(level_of(samples)))] }
@@ -104,18 +117,26 @@ pub fn level_of(samples: [f32]) -> f32 { ((moustache.flow.dbfs(moustache.flow.rm
 
 priv fn Recorder.open(mut r: Recorder, id: u64, engine: moustache.Engine, language: Option<str>) -> Vec<News> needs { Recording } {
     if r.is_open() { let _ = try moustache.Microphone.stop() }
+    // The dictation of the user comes before the test.
+    let was_sampling = r.listening is .Sampling { .. }
     let target = (try moustache.Desktop.target()).ok()
     Tapes.open(id, engine)
     if (try moustache.Microphone.start()).err() is .Some(error) {
         r.listening = .Dictation { id, spill: .None }
-        return [.Session(.Opened { id, target }), .Session(.MicrophoneFailed { id, error })]
+        return with_lost_sample([.Session(.Opened { id, target }), .Session(.MicrophoneFailed { id, error })], was_sampling)
     }
     let note = moustache.platform.RecordingNote {
         language: language.clone() ?? "", app_name: if target is .Some(t) { t.executable.clone() } else { "" }, started_ms: std.time.wall_ns() / 1_000_000,
     }
     // A full disk is no reason to refuse the dictation.
     r.listening = .Dictation { id, spill: (try moustache.platform.Spill.start(r.folder, note)).ok() }
-    [.Session(.Opened { id, target })]
+    with_lost_sample([.Session(.Opened { id, target })], was_sampling)
+}
+
+priv fn with_lost_sample(move news: Vec<News>, was_sampling: bool) -> Vec<News> {
+    let out = move news
+    if was_sampling { out.push(.Tell(.VoiceTestStopped { why: "The dictation stopped the test." })) }
+    out
 }
 
 priv fn Recorder.record(mut r: Recorder, id: u64, samples: [f32]) -> Vec<News> needs { Recording } {
@@ -183,6 +204,40 @@ priv fn Recorder.enroll_more(mut r: Recorder, move samples: Vec<f32>, failure: O
     }
     let _ = try moustache.Microphone.stop()
     if is_done { [.VoiceSample(move voice)] } else { [.Tell(.Said("The microphone stopped. Try again."))] }
+}
+
+priv fn Recorder.start_sample(mut r: Recorder) -> Vec<News> needs { Recording } {
+    if !(r.listening is .Idle) { return [.Tell(.VoiceTestStopped { why: "Stop the dictation first." })] }
+    if r.is_open() { let _ = try moustache.Microphone.stop() }
+    if (try moustache.Microphone.start()) is .Err(_) { return [.Tell(.VoiceTestStopped { why: "The microphone did not start." })] }
+    r.listening = .Sampling { samples: [] }
+    []
+}
+
+priv fn Recorder.sample_more(mut r: Recorder, move samples: Vec<f32>, failure: Option<moustache.AudioError>) -> Vec<News> needs { Recording } {
+    let .Sampling { samples: all } = std.mem.replace(mut r.listening, .Idle) else { return [] }
+    let level = level_of(samples)
+    let voice = move all
+    voice.append_move(move samples)
+    let is_full = ms_of(voice.len()) >= SAMPLE_TIME_MS
+    r.listening = .Sampling { samples: move voice }
+    if failure is .Some(_) {
+        r.listening = .Idle
+        let _ = try moustache.Microphone.stop()
+        return [.Tell(.VoiceTestStopped { why: "The microphone stopped. Try again." })]
+    }
+    if is_full { r.end_sample() } else { [.Tell(.MicrophoneLevel(level))] }
+}
+
+priv fn Recorder.end_sample(mut r: Recorder) -> Vec<News> needs { Recording } {
+    let .Sampling { samples: all } = std.mem.replace(mut r.listening, .Idle) else { return [] }
+    let voice = move all
+    let last: Vec<f32> = []
+    let _ = try moustache.Microphone.drain(mut last)
+    voice.append_move(move last)
+    let _ = try moustache.Microphone.stop()
+    if ms_of(voice.len()) < LEAST_SAMPLE_MS { return [.Tell(.VoiceTestStopped { why: "The recording is too short. Read the complete text." })] }
+    [.VoiceTestSample(move voice)]
 }
 
 /// The settings keep the name, because the id changes when Windows installs the device again.

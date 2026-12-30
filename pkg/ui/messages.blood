@@ -150,11 +150,19 @@ pub enum Msg {
     SetupNext
     SetupBack
     StartTour
+    /// The language of the text on the page "Test my voice".
+    ReadIn(str)
+    StartVoiceTest
+    StopVoiceTest
     /// Shows this part of the tour.
     ShowStop(TourStop)
     EditTrial(str)
 
     // Answers from the app.
+    /// The recording is complete, and this number of models writes it.
+    VoiceTestHeard { models: u64 }
+    VoiceTestStopped { why: str }
+    VoiceScored(VoiceScore)
     BarIs(moustache.Bar)
     CallEnds(Option<u64>)
     TimelineLoaded { list: moustache.store.Kind, turn: u64, entries: Vec<moustache.store.Entry> }
@@ -260,6 +268,9 @@ pub enum Request {
     DeleteVoice(moustache.store.VoiceId)
     RenameVoice { id: moustache.store.VoiceId, name: str }
     EnrollVoice
+    StartVoiceTest { language: str }
+    StopVoiceTest
+    CancelVoiceTest
     StartWithWindows
     RetryKey
     DeleteModel(ModelPart)

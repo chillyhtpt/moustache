@@ -24,6 +24,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
                     .Insights => draw_insights(s, mut v, p)
                     .Lab => draw_lab(s, mut v, p)
                     .Tour => draw_tour(s, mut v, p)
+                    .VoiceTest => draw_voice_test(s, mut v, p)
                     .History => draw_history(s, mut v, p)
                     .Meetings => draw_meetings(s, mut v, p)
                     .Dictionary => draw_dictionary(s, mut v, p)
@@ -82,14 +83,14 @@ const MENU_WIDTH: f32 = 220.0
 pub fn Page.label(page: Page) -> str {
     match page {
         .Home => "Home", .History => "History", .Meetings => "Meetings", .Settings => "Settings", .Insights => "Insights", .Lab => "The Barber Shop", .Tour => "Tour"
-        .Dictionary => "Dictionary", .Snippets => "Snippets", .Style => "Style"
+        .Dictionary => "Dictionary", .Snippets => "Snippets", .Style => "Style", .VoiceTest => "Test my voice"
     }
 }
 
 fn Page.icon(page: Page) -> Icon {
     match page {
         .Home => .Home, .History => .History, .Meetings => .Meetings, .Settings => .Settings, .Insights => .Insights, .Lab => .Barber, .Tour => .Play
-        .Dictionary => .Dictionary, .Snippets => .Snippets, .Style => .Style
+        .Dictionary => .Dictionary, .Snippets => .Snippets, .Style => .Style, .VoiceTest => .Play
     }
 }
 

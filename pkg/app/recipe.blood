@@ -26,7 +26,7 @@ pub fn plan_engines(wanted: moustache.Engine, models: Models, language: Option<s
     Engines.Plan { first: able[0], spare }
 }
 
-priv fn Models.can(m: Models, engine: moustache.Engine, language: Option<str>) -> bool {
+fn Models.can(m: Models, engine: moustache.Engine, language: Option<str>) -> bool {
     match engine {
         .TinyAsr => m.tiny && (if language is .Some(code) { moustache.speech.tiny_knows(code) } else { true }),
         .Parakeet => m.parakeet && moustache.speech.parakeet_knows(language),

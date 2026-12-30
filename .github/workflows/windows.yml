@@ -253,7 +253,7 @@ jobs:
           Write-Host "Window: '$($app.MainWindowTitle)', memory: $([math]::Round($app.WorkingSet64 / 1MB)) MB"
           Stop-Process -Id $app.Id
           # Each page with example data.
-          foreach ($page in "home", "insights", "lab", "lab-cut", "history", "notes", "dictionary", "style", "settings", "more", "help", "setup", "tour-talk", "tour-text", "tour-names", "tour-meetings", "tour-places") {
+          foreach ($page in "home", "insights", "lab", "lab-cut", "history", "notes", "dictionary", "style", "settings", "more", "help", "setup", "voice", "tour-talk", "tour-text", "tour-names", "tour-meetings", "tour-places") {
             $theme = if ($page -in "insights", "notes", "more") { "dark" } else { "light" }
             $one = Start-Process "$env:RUNNER_TEMP\pictures.exe" -ArgumentList $page, $theme -PassThru -NoNewWindow
             Start-Sleep -Seconds 4
