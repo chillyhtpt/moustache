@@ -26,6 +26,7 @@ function Start-WithModels {
   $null = $app.Handle
   Start-Sleep -Seconds 4
   $before = Get-Megabytes $app
+  if (Get-Ears) { throw "Moustache loaded a speech model before the first dictation" }
   $bar = [Desk]::Find("Moustache bar")
   [Desk]::Click(($bar[0] + $bar[2]) / 2, ($bar[1] + $bar[3]) / 2)
   Start-Sleep -Milliseconds 700
@@ -34,8 +35,11 @@ function Start-WithModels {
   while ((Get-Date) -lt $end -and -not $app.HasExited -and $high -lt $before + 600) { Start-Sleep -Milliseconds 500; if (-not $app.HasExited) { $high = [math]::Max($high, (Get-Megabytes $app)) } }
   if ($app.HasExited) { throw "Moustache stopped with code $($app.ExitCode) while it loaded its models" }
   Write-Host "Memory: $before MB before the click, $high MB after it"
-  $needed = if (Get-Ears) { 100 } else { 300 }
-  if ($high -lt $before + $needed) { Save-Screen "no-models"; throw "A click on the bar loaded no model" }
+  # The small program of TinyASR starts for the first dictation, and then has its model. Without it, a large model must be in Moustache.
+  $ears = Get-Ears | Select-Object -First 1
+  $size = if ($ears) { [math]::Round($ears.PrivateMemorySize64 / 1MB) } else { 0 }
+  Write-Host "The recognizer moustache-ears has $size MB"
+  if ($size -lt 40 -and $high -lt $before + 300) { Save-Screen "no-models"; throw "A click on the bar loaded no model" }
   $app
 }
 
