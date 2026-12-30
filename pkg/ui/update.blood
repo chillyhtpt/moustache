@@ -99,7 +99,7 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .CloseDetail => { s.save_notes(mut out); s.detail = .Nothing },
         .Reload => {
             match s.page {
-                .Home | .History | .Meetings | .Lab => s.load_lists(mut out),
+                .Home | .History | .Meetings | .Lab | .Tour => s.load_lists(mut out),
                 .Insights => s.load_insights(mut out),
                 .Dictionary | .Snippets | .Style => { s.words.loading = .Waiting; out.push(.LoadWords) },
                 .Settings => { out.push(.LoadMicrophones); out.push(.LoadVoices) },
@@ -232,7 +232,13 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .Download => { s.download = .Waiting; out.push(.Download) },
         .DownloadIs(download) => { s.download = download },
         .RunSetup => { s.stop_test(mut out); s.trial = Trial {}; s.go_setup(.Microphone, mut out) },
-        .SetupNext => s.go_setup(step_after(s.settings.setup), mut out),
+        .SetupNext => {
+            s.go_setup(step_after(s.settings.setup), mut out)
+            // The options come after the first dictation.
+            if s.settings.setup is .Finished { s.start_tour(mut out) }
+        },
+        .StartTour => s.start_tour(mut out),
+        .ShowStop(stop) => s.show_stop(stop),
         .SetupBack => s.go_setup(step_before(s.settings.setup), mut out),
         .EditTrial(text) => { s.trial.typed = move text },
         .MicrophoneLevel(level) => if std.f32.is_finite(level) {

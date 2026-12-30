@@ -1,0 +1,131 @@
+/// The tour: what Moustache can do, in five short parts. It opens after setup and from Settings, Help and data.
+/// The user can try or switch on each function here, so the tour never sends the user to another page.
+namespace moustache.ui
+
+fn State.start_tour(mut s: State, mut out: Vec<Request>) {
+    s.go(.Tour, mut out)
+    s.show_stop(.Talk)
+}
+
+fn State.show_stop(mut s: State, stop: TourStop) {
+    s.tour = stop
+    // The example starts again with the words as heard.
+    s.lab = Lab { turn: s.lab.turn + 1 }
+}
+
+fn TourStop.number(stop: TourStop) -> u64 {
+    match stop { .Talk => 1, .Text => 2, .Names => 3, .Meetings => 4, .Places => 5 }
+}
+
+fn TourStop.next(stop: TourStop) -> Option<TourStop> {
+    match stop { .Talk => .Some(.Text), .Text => .Some(.Names), .Names => .Some(.Meetings), .Meetings => .Some(.Places), .Places => .None }
+}
+
+fn TourStop.previous(stop: TourStop) -> Option<TourStop> {
+    match stop { .Talk => .None, .Text => .Some(.Talk), .Names => .Some(.Text), .Meetings => .Some(.Names), .Places => .Some(.Meetings) }
+}
+
+fn TourStop.title(stop: TourStop) -> (str, str) {
+    match stop {
+        .Talk => ("Talk in any application", "Put the cursor where you want the text. Then use one key.")
+        .Text => ("You talk, Moustache cleans", "You do not need to talk like a book. Select \"Trim it\" to see an example.")
+        .Names => ("Teach Moustache your names", "Speech recognition does not know your colleagues, products and projects. Add them one time.")
+        .Meetings => ("Notes of your meetings", "Moustache writes who said what, and makes notes when the meeting ends.")
+        .Places => ("Where to find the rest", "Moustache works without this window. Open it when you need one of these.")
+    }
+}
+
+fn draw_tour(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let stop = s.tour
+    let (name, help) = stop.title()
+    page(mut v, p, "tour", "", "") { mut v =>
+        v.row("tour top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            line(mut v, "part", "Part ${stop.number()} of ${TourStop.values().len()}", p.muted, plain(13.5))
+            v.space()
+            if stop.next() is .Some(_) { button(mut v, p, "skip", "Skip the tour", .Bare, .Go(.Home)) }
+        }
+        name_of_page(mut v, p, name, help)
+        match stop {
+            .Talk => draw_talk_stop(s, mut v, p)
+            .Text => draw_text_stop(s, mut v, p)
+            .Names => draw_names_stop(s, mut v, p)
+            .Meetings => draw_meetings_stop(s, mut v, p)
+            .Places => draw_places_stop(s, mut v, p)
+        }
+        v.row("go", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+            if stop.previous() is .Some(before) { button(mut v, p, "previous", "Previous", .Quiet, .ShowStop(before)) }
+            match stop.next() {
+                .Some(after) => button(mut v, p, "next", "Next", .Primary, .ShowStop(after))
+                .None => button(mut v, p, "next", "Start with Moustache", .Primary, .Go(.Home))
+            }
+        }
+    }
+}
+
+/// A few facts below each other, each with a name and one sentence.
+fn draw_facts(mut v: ui.View<Msg>, p: Palette, facts: [(str, str)]) {
+    panel(mut v, p, "facts") { mut v =>
+        for i in 0..facts.len() { v.col_at("fact", i, ui.Box { w: .Fill, gap: 2.0 }) { mut v => about(mut v, p, facts[i].0, facts[i].1) } }
+    }
+}
+
+fn draw_talk_stop(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let key = key_label(s.settings.keys.key)
+    draw_facts(mut v, p, [
+        ("Hold $key", "Talk, and release the key. Your words appear at the cursor."),
+        ("Press $key two times", "Talk without the key, for a long text. Press the key again to stop."),
+        ("Press Esc", "This cancels the dictation. The bar shows \"Undo\" for a moment, so you do not lose your words."),
+        ("Look at the bar", "The moustache on your screen moves when it hears you. It tells you when something is wrong."),
+    ])
+}
+
+fn draw_text_stop(s: State, mut v: ui.View<Msg>, p: Palette) {
+    draw_table(s, mut v, p)
+    let polish = s.settings.polish
+    panel(mut v, p, "polish") { mut v =>
+        switch(mut v, p, "switch", "Polish the text with AI", "Corrects punctuation and small errors on this computer. Each dictation takes a little longer. History always keeps the words as heard.",
+            polish.enabled, .Settings(moustache.store.Settings { polish: moustache.store.PolishSettings { enabled: !polish.enabled, ..polish }, ..s.settings.clone() }))
+        if polish.enabled { para(mut v, "style", "Settings, Style has a formal, casual or concise style for each kind of application.", p.muted, plain(14.5)) }
+    }
+}
+
+/// The number of terms that the tour shows.
+const TOUR_TERMS: u64 = 6
+
+fn draw_names_stop(s: State, mut v: ui.View<Msg>, p: Palette) {
+    panel(mut v, p, "try") { mut v =>
+        entry(mut v, p, "term", "A name or term that you say often", s.words.term.text, |move text| .EditTerm(move text))
+        v.on_key(.Enter, ui.Mods {}, .SaveTerm)
+        v.row("actions", ui.Box { w: .Fill }) { mut v => button(mut v, p, "save", "Add the term", .Quiet, .SaveTerm) }
+        if s.words.loading is .Failed(error) { para(mut v, "failed", advice(error), p.warn, plain(14.5)) }
+        else if !s.words.terms.is_empty() {
+            let names = [s.words.terms[i].text.clone() for i in 0..std.num.min(TOUR_TERMS, s.words.terms.len())]
+            let more = if s.words.terms.len() > TOUR_TERMS { " and more" } else { "" }
+            para(mut v, "known", "In your dictionary: ${std.text.join(names, ", ")}$more", p.good, strong(14.5))
+        }
+    }
+    draw_facts(mut v, p, [
+        ("Dictionary", "In Settings, Dictionary you can also write what Moustache hears by mistake, or import a list."),
+        ("Snippets", "Say \"my address\", and Moustache types your address. You make these in Settings, Snippets."),
+    ])
+}
+
+fn draw_meetings_stop(s: State, mut v: ui.View<Msg>, p: Palette) {
+    draw_facts(mut v, p, [
+        ("Notes of a call", "Open Meetings and select \"Notes of a call\". Moustache hears you and the other persons."),
+        ("Notes in a room", "Use this when all persons sit around one microphone."),
+        ("Import a recording", "A sound file or a video becomes a transcript with speakers."),
+        ("You decide", "Moustache records only after you start it. Tell the other persons that you make notes."),
+    ])
+    panel(mut v, p, "offer") { mut v => draw_setting(s, mut v, p, .OfferOnCall) }
+}
+
+fn draw_places_stop(s: State, mut v: ui.View<Msg>, p: Palette) {
+    draw_facts(mut v, p, [
+        ("History", "All your dictations, with a search. Open one to see the words as heard, or to restore them."),
+        ("Insights", "How fast you talk and how much time you save. Select the numbers on the home page."),
+        ("The Barber Shop", "Try how Moustache changes your words. It opens from the home page."),
+        ("Settings", "The key, the microphone, the language and the models. Help and data has this tour again."),
+    ])
+    panel(mut v, p, "claude") { mut v => draw_setting(s, mut v, p, .ClaudeCode) }
+}

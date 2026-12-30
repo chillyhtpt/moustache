@@ -3,11 +3,11 @@ namespace moustache.ui
 
 /// The places in the main window. The menu has Home, History, Meetings and Settings. Another page opens from one of these.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Page { Home, History, Meetings, Settings, Insights, Lab, Dictionary, Snippets, Style }
+pub enum Page { Home, History, Meetings, Settings, Insights, Lab, Tour, Dictionary, Snippets, Style }
 
 /// The place in the menu that this page belongs to.
 pub fn Page.parent(page: Page) -> Page {
-    match page { .Insights | .Lab => .Home, .Dictionary | .Snippets | .Style => .Settings, other => other }
+    match page { .Insights | .Lab | .Tour => .Home, .Dictionary | .Snippets | .Style => .Settings, other => other }
 }
 
 /// Work that the app does for a page.
@@ -230,6 +230,10 @@ pub struct Lab {
     priv turn: u64 = 0
 }
 
+/// The parts of the tour, in their order.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum TourStop { Talk, Text, Names, Meetings, Places }
+
 /// A short message in the main window. `undo` is the one action that takes the change back.
 @derive(Eq)
 pub struct Note { pub text: str, pub undo: Option<Undo> = .None }
@@ -285,6 +289,7 @@ pub struct State {
     pub stats: moustache.store.Stats = moustache.store.Stats { words_today: 0, words_total: 0, dictations_total: 0, seconds_saved: 0 }
     pub insights: InsightsPage = InsightsPage {}
     pub lab: Lab = Lab {}
+    pub tour: TourStop = .Talk
     pub meetings: Timeline = Timeline { only: .Meetings }
     pub import: Import = .Idle
     pub detail: Detail = .Nothing

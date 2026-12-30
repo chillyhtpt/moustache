@@ -24,7 +24,7 @@ pub const STYLES: [moustache.text.Style; 4] = [.Natural, .Formal, .Casual, .Conc
 
 @derive(Copy, Eq, Show, std.Variants)
 pub enum Setting {
-    StartWithWindows, BarStays, BarEdge, BarPlace, SetupAgain
+    StartWithWindows, BarStays, BarEdge, BarPlace, SetupAgain, TourAgain
     Key, ShortPress, Hold, DoublePress, Microphone, Language, Engine, Fillers, PasteInto, RestoreClipboard, RestoreDelay
     OfferOnCall, StopWithCall, StopAfterSilence, MeetingLanguage, Echo, CheckAgain, CorrectTerms
     MyVoice, Voices
@@ -53,7 +53,8 @@ pub fn Section.groups(s: Section) -> Vec<SettingGroup> {
             SettingGroup { title: "For experts", settings: [.CommandLine, .LookByItself] },
         ],
         .Help => [
-            SettingGroup { title: "Problems", settings: [.SetupAgain, .Report, .Diagnostics] },
+            SettingGroup { title: "Learn Moustache", settings: [.TourAgain, .SetupAgain] },
+            SettingGroup { title: "Problems", settings: [.Report, .Diagnostics] },
             SettingGroup { title: "Your data", settings: [.DataFolder, .Uninstall] },
         ],
     }
@@ -66,5 +67,6 @@ pub fn draft_field() -> ui.Id { detail_box().child("notes").child("note draft") 
 pub fn line_field(at: u64) -> ui.Id { detail_box().child("notes").child("line").index(at).child("note line") }
 pub fn speaker_field() -> ui.Id { detail_box().child("naming").child("speaker name") }
 pub fn term_field() -> ui.Id { page_box("dictionary").child("add").child("fields").child("text").child("term") }
+pub fn tour_term_field() -> ui.Id { page_box("tour").child("try").child("term") }
 pub fn trigger_field() -> ui.Id { page_box("snippets").child("write").child("trigger") }
 pub fn expansion_field(at: u64) -> ui.Id { page_box("snippets").child("write").child("line").index(at).child("expansion") }

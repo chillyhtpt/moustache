@@ -30,6 +30,7 @@ The user chose this design on 2026-12-26: the look "Soft studio", drawn letters 
 | Home | How to start, three numbers, and the newest dictations. |
 | Insights | The numbers behind the home page. It opens from the numbers. |
 | The Barber Shop | Examples that show how words become text. It opens from the home page. |
+| Tour | Five short parts about the functions. It opens after setup, and from Help and data. |
 | History | All dictations by day, with a search and a trash. |
 | Meetings | The list of meetings, and beside it the open meeting with its notes and its transcript. |
 | Settings | A maximum of 10 settings, and the way to Dictionary, Snippets, Style, More settings, and Help and data. |
@@ -51,6 +52,8 @@ The sources of this design are Wispr Flow, Granola, Hex and the guidelines of Mi
 `pkg/pictures` draws each page with example data. The Windows workflow keeps pictures of these pages.
 
 Setup has three steps: microphone, key, and first dictation. The model download runs at the same time.
+After the first dictation, a tour shows the functions in five parts: talk, clean text, names, meetings, and the other pages.
+The user can skip it. Each part has the function itself, such as a field for a name, so the tour does not open another page.
 
 ## Packages
 

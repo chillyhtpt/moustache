@@ -18,7 +18,7 @@ fn State.update_words(mut s: State, msg: Msg, mut out: Vec<Request>) {
             out.push(.SaveTerm(moustache.text.Term {
                 id: draft.id, text, misheard: if misheard.is_empty() { .None } else { .Some(misheard) }, pinned: draft.pinned
             }))
-            out.push(.Focus(term_field()))
+            out.push(.Focus(if s.page is .Tour { tour_term_field() } else { term_field() }))
         },
         .ChangeTerm(id) => for term in s.words.terms {
             if term.id != id { continue }

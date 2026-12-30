@@ -100,7 +100,7 @@ fn State.with_meetings(s: State, move meetings: moustache.store.MeetingSettings)
 
 fn draw_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     match one {
-        .StartWithWindows | .BarStays | .BarEdge | .BarPlace | .SetupAgain => draw_general(s, mut v, p, one)
+        .StartWithWindows | .BarStays | .BarEdge | .BarPlace | .SetupAgain | .TourAgain => draw_general(s, mut v, p, one)
         .Key | .ShortPress | .Hold | .DoublePress => draw_key_setting(s, mut v, p, one)
         .Microphone | .Language | .Engine | .Fillers => draw_speech_setting(s, mut v, p, one)
         .PasteInto | .RestoreClipboard | .RestoreDelay => draw_paste_setting(s, mut v, p, one)
@@ -116,6 +116,7 @@ fn draw_general(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     let bar = s.settings.bar
     match one {
         .StartWithWindows => switch(mut v, p, "switch", "Start with Windows", "Moustache starts without a window and waits for your key.", s.settings_page.starts_with_windows, .StartWithWindows)
+        .TourAgain => setting(mut v, p, "Tour", "See what Moustache can do, in five short parts.") { mut v => button(mut v, p, "tour", "Start the tour", .Quiet, .StartTour) }
         .SetupAgain => setting(mut v, p, "Setup", "Test the microphone, the key and the first dictation again.") { mut v => button(mut v, p, "again", "Start setup", .Quiet, .RunSetup) }
         .BarStays => toggle_row(mut v, p, "Always show the bar", "Select the bar to start a dictation. You can also drag it to another place.", bar.stays,
             s.with_bar(moustache.store.BarSettings { stays: !bar.stays, ..bar }))

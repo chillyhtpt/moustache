@@ -324,6 +324,14 @@ priv fn all_states() -> Vec<State> {
     out.push(move list)
     out.push(move history)
     out.push(with_insights())
+    for stop in TourStop.values() {
+        let tour = words_with_all()
+        tour.page = .Tour
+        tour.tour = stop
+        tour.settings.polish.enabled = true
+        tour.settings_page.connection = .Failed
+        out.push(move tour)
+    }
     for cut in Cut.values() {
         for is_done in [false, true] {
             let lab = ready([dictated(1, "um hello to all of you", "Hello to all of you.")])

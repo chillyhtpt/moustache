@@ -1,0 +1,77 @@
+namespace moustache.ui
+
+priv fn on_tour(stop: TourStop) -> State {
+    let s = ready([])
+    let _ = s.update(.StartTour)
+    let _ = s.update(.ShowStop(stop))
+    s
+}
+
+test "the tour opens after setup, and shows each part in order" {
+    let s = State { settings: moustache.store.Settings { setup: .FirstDictation } }
+    let shown = stage(move s, .Main)
+    assert shown.press("Finish without a test")
+    assert shown.host.state.page is .Tour
+    for n in 1u64..5u64 {
+        assert shown.shows("Part $n of 5")
+        assert shown.press("Next")
+    }
+    assert shown.shows("Part 5 of 5")
+    assert !shown.has("Skip the tour")
+    assert shown.press("Start with Moustache")
+    assert shown.host.state.page is .Home
+}
+
+test "the user can skip the tour at once" {
+    let shown = stage(on_tour(.Talk), .Main)
+    assert !shown.has("Previous")
+    assert shown.press("Skip the tour")
+    assert shown.host.state.page is .Home
+}
+
+test "the tour goes back, and starts at its first part again" {
+    let s = stage(on_tour(.Names), .Main)
+    assert s.press("Previous")
+    assert s.host.state.tour is .Text
+    let _ = s.host.state.update(.StartTour)
+    assert s.host.state.tour is .Talk
+}
+
+test "the tour tells the key that the user chose" {
+    let s = on_tour(.Talk)
+    s.settings.keys.key = .RightCtrl
+    assert stage(move s, .Main).shows("Hold Right Ctrl")
+}
+
+test "a name from the tour goes to the dictionary, and the field is ready for the next one" {
+    let s = on_tour(.Names)
+    let _ = s.update(.EditTerm(" Schiphol "))
+    let sent = s.update(.SaveTerm)
+    assert sent.contains(.SaveTerm(moustache.text.Term { text: "Schiphol" }))
+    assert sent.contains(.Focus(tour_term_field()))
+    assert s.page is .Tour
+    let _ = s.update(.WordsLoaded { terms: [moustache.text.Term { id: 1, text: "Schiphol" }], snippets: [], rules: [] })
+    let shown = stage(move s, .Main)
+    assert shown.shows("In your dictionary: Schiphol")
+    assert shown.scene.control(tour_term_field()) is .Some(_)
+}
+
+test "the tour switches the AI on" {
+    let s = on_tour(.Text)
+    s.settings.polish.enabled = false
+    let shown = tall_tour(move s)
+    assert shown.press("Polish the text with AI")
+    assert shown.host.state.settings.polish.enabled
+    assert shown.host.sent == [.SaveSettings(shown.host.state.settings.clone())]
+}
+
+priv fn tall_tour(move s: State) -> Stage { sized_stage(move s, .Main, Extent { w: 1_120.0, h: 1_600.0 }) }
+
+test "help has the tour again" {
+    let s = ready([])
+    s.page = .Settings
+    s.settings_page.section = .Help
+    let shown = tall_tour(move s)
+    assert shown.press("Start the tour")
+    assert shown.host.state.page is .Tour
+}
