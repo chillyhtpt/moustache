@@ -30,7 +30,7 @@ start_app() { open -n "$APP" --stderr "$PICTURES/errors.txt" --args "$@"; }
 
 # `look` reads and presses the controls through the accessibility functions of macOS, as a screen reader does.
 tools=${RUNNER_TEMP:-/tmp}/moustache-look
-[ -x "$tools" ] || clang -fobjc-arc -framework AppKit -framework ApplicationServices -o "$tools" "$(dirname "${BASH_SOURCE[0]}")/look.m"
+[ -x "$tools" ] || clang -fobjc-arc -framework AppKit -framework ApplicationServices -framework CoreAudio -o "$tools" "$(dirname "${BASH_SOURCE[0]}")/look.m"
 look() { "$tools" "$@" 2>> "$PICTURES/look.txt"; }
 has_window() { [ "$(look windows)" -ge 1 ] 2> /dev/null; }
 no_window() { ! has_window; }

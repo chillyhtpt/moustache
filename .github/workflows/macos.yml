@@ -158,7 +158,13 @@ jobs:
         run: scripts/macos/user-flows.sh "$RUNNER_TEMP/out/Moustache.app" "$RUNNER_TEMP/pictures/flows"
       - name: Dictate as a user does
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
-        run: scripts/macos/dictate.sh "$RUNNER_TEMP/out/Moustache.app" "$RUNNER_TEMP/pictures/dictate"
+        run: |
+          set -euo pipefail
+          # Only for this test: a sound device that gives its output back as a microphone.
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask blackhole-2ch
+          sudo killall coreaudiod
+          sleep 5
+          scripts/macos/dictate.sh "$RUNNER_TEMP/out/Moustache.app" "$RUNNER_TEMP/pictures/dictate"
       - name: Update one test build to another one
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |

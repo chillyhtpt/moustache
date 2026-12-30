@@ -1,8 +1,9 @@
 #!/bin/bash
 # dictate.sh APP PICTURES : gives Moustache its permissions, tests the dictation key, and dictates into TextEdit.
 #
-# The runner has a sound device that gives its output back as a microphone, so the test recording can be the voice.
-# It runs only on a runner of GitHub, because it changes the permissions of the computer.
+# The microphone of the runner is silent. BlackHole is a sound device that gives its output back as a microphone, so the
+# test recording is the voice. The workflow installs it. Moustache does not contain it.
+# This runs only on a runner of GitHub, because it changes the permissions and the sound of the computer.
 set -euo pipefail
 APP=$1 PICTURES=$2
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -17,6 +18,7 @@ end_old_copy
 # As after an installation, so the setup opens. The models can stay.
 rm -rf "$data/data"
 allow || fail "This runner does not let the test give permissions"
+look sound BlackHole || fail "There is no loopback device"
 probe
 [[ $(permissions) == *"accessibility Allowed.Yes"* ]] || fail "The permission does not count"
 # The sound of the computer, as in a meeting.
@@ -32,7 +34,7 @@ press "Continue"
 wait_until 10 "the step for the microphone opens" shows "Can Moustache hear you"
 sleep 2
 afplay "$voice"
-if shows "Moustache hears you"; then echo "Yes: the microphone works"; else echo "::warning::No sound from the microphone of the runner"; fi
+if shows "Moustache hears you"; then echo "Yes: the microphone works"; else fail "Moustache does not hear the recording"; fi
 save_screen microphone
 press "Continue" || press "Skip the test"
 wait_until 10 "the step for the key opens" shows "Hold one key and talk"
@@ -46,19 +48,26 @@ press "Finish" || true
 wait_until 240 "TinyASR is here" test -s "$data/models/tinyasr/en-ru-uk.tzf.gz"
 sleep 10
 
-osascript -e 'tell application "TextEdit" to activate' -e 'tell application "TextEdit" to make new document' || fail "TextEdit does not open"
-sleep 3
+note=$PICTURES/note.txt
+: > "$note"
+open -a TextEdit "$note"
+in_note() { LOOK_APP=com.apple.TextEdit look "$@"; }
+note_opens() { [ "$(in_note windows)" -ge 1 ] 2> /dev/null; }
+wait_until 30 "TextEdit opens" note_opens
+sleep 2
 hold; sleep 0.8
+afplay "$voice" &
+sleep 1.5
 save_screen listening
-afplay "$voice"; sleep 0.5
+wait
+sleep 0.5
 release
-written() { osascript -e 'tell application "TextEdit" to get text of document 1' | grep -qi "country"; }
-for i in $(seq 1 30); do if written; then break; fi; sleep 1; done
+written() { in_note show | grep -qi "ask what you can do for your country"; }
+for i in $(seq 1 60); do if written; then break; fi; sleep 0.5; done
 save_screen dictated
-osascript -e 'tell application "TextEdit" to get text of document 1' || true
-if ! written; then look show | head -40; fail "The words are not in TextEdit"; fi
+if ! written; then in_note show; look show | head -40; fail "The words are not in TextEdit"; fi
 echo "Yes: Moustache wrote the words in TextEdit"
-osascript -e 'tell application "TextEdit" to close every document saving no' || true
+pkill -x TextEdit || true
 start_app --quit
 wait_until 40 "Moustache ends" has_ended
 [ ! -f "$marker" ] || fail "The mark stays after a normal end"

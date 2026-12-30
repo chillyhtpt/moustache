@@ -2,9 +2,12 @@
 // look show               : the text of each control in the window
 // look press TEXT         : presses the first button with this text
 // look key CODE FLAGS on  : presses a modifier key, and "off" releases it
+// look sound NAME         : makes the device with this name the microphone and the speakers of macOS
+// LOOK_APP can give the bundle of another application than Moustache.
 // Only for the tests on a Mac.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreAudio/CoreAudio.h>
 
 static id value(AXUIElementRef element, CFStringRef name) {
     CFTypeRef out = NULL;
@@ -34,6 +37,26 @@ static BOOL walk(AXUIElementRef element, NSString *wanted, int depth) {
     return NO;
 }
 
+static int use_sound(NSString *wanted) {
+    AudioObjectPropertyAddress all = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectID devices[64];
+    UInt32 size = sizeof devices;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &all, 0, NULL, &size, devices) != noErr) return 1;
+    for (UInt32 i = 0; i < size / sizeof devices[0]; i++) {
+        AudioObjectPropertyAddress name = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        CFStringRef text = NULL;
+        UInt32 room = sizeof text;
+        if (AudioObjectGetPropertyData(devices[i], &name, 0, NULL, &room, &text) != noErr || !text) continue;
+        if (![(NSString *)CFBridgingRelease(text) containsString:wanted]) continue;
+        AudioObjectPropertyAddress input = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioObjectPropertyAddress output = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        OSStatus one = AudioObjectSetPropertyData(kAudioObjectSystemObject, &input, 0, NULL, sizeof devices[i], &devices[i]);
+        OSStatus two = AudioObjectSetPropertyData(kAudioObjectSystemObject, &output, 0, NULL, sizeof devices[i], &devices[i]);
+        return one != noErr || two != noErr;
+    }
+    return 1;
+}
+
 int main(int count, char **words) {
     @autoreleasepool {
         if (count < 2) return 2;
@@ -49,7 +72,9 @@ int main(int count, char **words) {
             usleep(50000);
             return 0;
         }
-        NSRunningApplication *app = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.moustache.desktop"].firstObject;
+        if ([what isEqualToString:@"sound"] && count == 3) return use_sound(@(words[2]));
+        NSString *bundle = NSProcessInfo.processInfo.environment[@"LOOK_APP"] ?: @"com.moustache.desktop";
+        NSRunningApplication *app = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle].firstObject;
         if (!app) { if ([what isEqualToString:@"windows"]) printf("0\n"); return 1; }
         AXUIElementRef root = AXUIElementCreateApplication(app.processIdentifier);
         int windows = 0;

@@ -224,7 +224,9 @@ macOS asks the user for these permissions. Moustache shows a button for each one
 The test version has an ad-hoc signature, because Moustache has no Apple certificate.
 Apple says that such a signature belongs to one version of the code only. macOS cannot connect a permission with the next version:
 [TN3127: Inside Code Signing: Requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+The workflow also shows this on a real Mac: the old version had the permissions for the microphone and for accessibility, and after the update macOS refused both.
 The user thus gives the permissions again after each update. The application tells this.
+The button "Allow" first deletes the old entry of Moustache, because its switch stays on but does not count.
 A signature with a Developer ID solves this. The code does not need a change.
 
 ### Test version
