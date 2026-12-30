@@ -31,6 +31,7 @@ The user chose this design on 2026-12-26: the look "Soft studio", drawn letters 
 | Insights | The numbers behind the home page. It opens from the numbers. |
 | The Barber Shop | Examples that show how words become text. It opens from the home page. |
 | Tour | Five short parts about the functions. It opens after setup, and from Help and data. |
+| Test my voice | A text to read, and the errors, the time and the words of each model. It opens from the recognizer in More settings. |
 | History | All dictations by day, with a search and a trash. |
 | Meetings | The list of meetings, and beside it the open meeting with its notes and its transcript. |
 | Settings | A maximum of 10 settings, and the way to Dictionary, Snippets, Style, More settings, and Help and data. |
@@ -51,7 +52,7 @@ The sources of this design are Wispr Flow, Granola, Hex and the guidelines of Mi
 
 `pkg/pictures` draws each page with example data. The Windows workflow keeps pictures of these pages.
 
-Setup has three steps: microphone, key, and first dictation. The model download runs at the same time.
+Setup has four steps: languages, microphone, key, and first dictation. The model download starts after the first step, because the languages decide which files are necessary.
 After the first dictation, a tour shows the functions in five parts: talk, clean text, names, meetings, and the other pages.
 The user can skip it. Each part has the function itself, such as a field for a name, so the tour does not open another page.
 
@@ -118,8 +119,9 @@ The main window offers this recording again. Moustache moves the recording to th
 
 | Engine | Runtime | Use |
 | --- | --- | --- |
+| TinyASR | `moustache-ears`, a separate program | Default speech recognition on the branch `tinyasr`, with one file for each group of languages |
 | Gemma 4 E2B | LiteRT-LM 0.21.0 | AI polish, meeting notes, and speech recognition when Parakeet cannot do it |
-| Parakeet TDT 0.6B v3 | sherpa-onnx 2.0.3 | Default speech recognition, and word timings for meetings |
+| Parakeet TDT 0.6B v3 | sherpa-onnx 2.0.3 | Default speech recognition of version 1.0. The spare for TinyASR |
 
 The user selected Parakeet as the default for speech on 2026-12-25.
 The runtimes are not in the installer. They come with the models, in the folder `models/libraries`. Moustache loads a runtime at its first use.
@@ -129,6 +131,26 @@ If the user selects Gemma, Parakeet continues the work when Gemma fails. If Para
 Google publishes a FLEURS word error rate of 0.09 for Gemma 4 E2B. Google does not publish a result for Dutch.
 A benchmark on 2026-12-23 compared the two engines on 120 public Dutch FLEURS recordings (21 minutes) on a GitHub processor.
 Parakeet had a word error rate of 11.7% in 94 seconds. Gemma had 14.4% in 396 seconds.
+
+### TinyASR
+
+TinyASR is a set of small speech models of Telegram. `engine/ears.blood` uses it through blood-stt, at one fixed commit.
+Moustache starts `moustache-ears` for the first dictation, and talks to it through its standard input and output. A crash of this program does not stop Moustache.
+`moustache-ears` needs a processor with AVX2. Without AVX2 the test recording fails, and Moustache uses Parakeet.
+
+`pkg/speech/packs.blood` has the files of all languages. Moustache downloads only the files for the languages in the settings.
+At the first start it takes the languages of the Windows display and of the keyboards. The user can change them in setup and in Settings.
+
+An update from version 1.0 has these steps:
+
+1. Moustache reads the old settings. Parakeet was the standard, so it changes to TinyASR. A user of Gemma keeps Gemma.
+2. It downloads TinyASR, and compares the size and the SHA-256 of each file. The old model does the work during this time.
+3. It writes the words of the recording `test-en.wav` with TinyASR.
+4. After a good result it deletes Parakeet, when no dictation, meeting or import runs. It never deletes Gemma.
+5. After a bad result it keeps Parakeet, or downloads it when it is not there.
+
+`scripts/windows/verify-models.ps1` does this with the real version 1.0.1 on Windows: first without a connection, and then with one.
+The accuracy of the models is in [BENCHMARK.md](BENCHMARK.md).
 
 ## Data
 

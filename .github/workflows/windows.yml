@@ -220,6 +220,12 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $words.Trim().Length -lt 10) { $failed += $kind }
           }
           if ($failed) { throw "No words from: $failed" }
+          Set-Content "$env:RUNNER_TEMP\right.txt" "Ask not what your country can do for you, ask what you can do for your country."
+          & $cli --data-dir "$env:RUNNER_TEMP\data" bench "$env:RUNNER_TEMP\en.m4a" --reference "$env:RUNNER_TEMP\right.txt" --lang en --engine tinyasr --out "$env:RUNNER_TEMP\bench.json"
+          if ($LASTEXITCODE -ne 0) { throw "The benchmark does not read an M4A file" }
+          $bench = Get-Content "$env:RUNNER_TEMP\bench.json" -Raw | ConvertFrom-Json
+          Write-Host "Benchmark of the M4A file: word error rate $($bench.wer_vs_reference), $($bench.live_stt_ms) ms"
+          if ($bench.wer_vs_reference -gt 0.25) { throw "The benchmark has the wrong words" }
 
       - name: Start the app and make pictures of the screen
         if: ${{ !cancelled() }}
