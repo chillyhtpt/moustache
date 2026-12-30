@@ -1,0 +1,23 @@
+/// `moustache.mac`: the desktop program for the Mac. It is `moustache.app` with the layers of macOS. A program of Blood has
+/// one `main`, so the Mac has its own package.
+Package {
+    name: "moustache.mac"
+    version: "1.0.0"
+    entry: "moustache.mac.main"
+    caps: [.Fs, .Clock, .Stdio, .Env, .Process, .Scheduler]
+    deps: [
+        Dep { name: "moustache" }
+        Dep { name: "moustache.text" }
+        Dep { name: "moustache.flow" }
+        Dep { name: "moustache.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "moustache.speech", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "moustache.platform", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "moustache.ui", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "moustache.app", caps: [.Fs, .Clock, .Stdio, .Env, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "moustache.cli", caps: [.Fs, .Clock, .Stdio, .Env, .Process], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["memcpy"] }
+}

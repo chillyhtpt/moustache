@@ -136,6 +136,8 @@ pub enum Work {
     SaveReport { path: str, text: str }
     /// Starts the keyboard, or gives it new options.
     Keys(moustache.platform.KeyOptions)
+    /// Asks macOS for a permission.
+    Allow(moustache.platform.MacPermission)
     /// Presses the dictation key for the user.
     PassKey
     /// Starts Moustache with Windows, or stops that.

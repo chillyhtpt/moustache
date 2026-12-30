@@ -1,0 +1,76 @@
+/// The permissions that macOS wants. Other computers do not ask, and then nothing here shows.
+namespace moustache.ui
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Permission { Microphone, OtherApps, Keyboard, SystemSound }
+
+@derive(Copy, Eq, Show)
+pub enum Allowed { NotAsked, Yes, No }
+
+@derive(Copy, Eq, Show)
+pub struct Access { pub microphone: Allowed = .NotAsked, pub other_apps: Allowed = .NotAsked, pub keyboard: Allowed = .NotAsked }
+
+/// `None` when macOS does not tell it.
+pub fn Access.of(a: Access, what: Permission) -> Option<Allowed> {
+    match what { .Microphone => .Some(a.microphone), .OtherApps => .Some(a.other_apps), .Keyboard => .Some(a.keyboard), .SystemSound => .None }
+}
+
+/// The name is the name of the list in the settings of macOS.
+pub fn Permission.label(p: Permission) -> str {
+    match p { .Microphone => "Microphone", .OtherApps => "Accessibility", .Keyboard => "Input Monitoring", .SystemSound => "System Audio Recording" }
+}
+
+pub fn Permission.reason(p: Permission) -> str {
+    match p {
+        .Microphone => "Moustache hears you only while you dictate or record a meeting."
+        .OtherApps => "Moustache pastes your words into other applications, and uses your dictation key there."
+        .Keyboard => "Only with this, Moustache knows when you release Caps Lock. It keeps no keys."
+        .SystemSound => "For the voices of the other people in an online meeting. macOS asks at the first meeting."
+    }
+}
+
+/// The dictation works without the last one, when the key is not Caps Lock.
+fn State.needs(s: State, what: Permission) -> bool { !(what is .Keyboard) || s.settings.keys.key is .CapsLock }
+
+fn State.is_missing(s: State, what: Permission) -> bool {
+    let .Some(access) = s.settings_page.access else { return false }
+    let .Some(answer) = access.of(what) else { return false }
+    s.needs(what) && !(answer is .Yes)
+}
+
+/// The permissions of this list that are not there, each with its button.
+fn draw_access(s: State, mut v: ui.View<Msg>, p: Palette, wanted: [Permission]) {
+    for what in wanted { if s.is_missing(what) { draw_permission(s, mut v, p, what) } }
+}
+
+fn draw_permission(s: State, mut v: ui.View<Msg>, p: Palette, what: Permission) {
+    let answer: Option<Allowed> = if s.settings_page.access is .Some(access) { access.of(what) } else { .None }
+    v.col("$what", ui.Box { w: .Fill }) { mut v =>
+        setting(mut v, p, what.label(), what.reason()) { mut v =>
+            if answer is .Some(.Yes) { line(mut v, "state", "Allowed", p.good, strong(14.5)) } else {
+                button(mut v, p, "allow", if what is .SystemSound { "Open" } else { "Allow" }, .Quiet, .Allow(what))
+                v.describe(0, "Allow ${what.label()}")
+            }
+        }
+    }
+}
+
+/// All of them, in the settings.
+fn draw_permissions(s: State, mut v: ui.View<Msg>, p: Palette) {
+    line(mut v, "title", "Permissions of macOS", p.text, strong(15.5))
+    for what in Permission.values() { draw_permission(s, mut v, p, what) }
+    para(mut v, "update", AFTER_UPDATE, p.muted, plain(13.5))
+}
+
+/// The signature of a test version changes with each update, and macOS then forgets the permission.
+const AFTER_UPDATE: str = "This is a test version. After an update macOS can forget these permissions. Then select Allow again, also when the switch in the settings of macOS is on."
+
+/// Each page shows this until the dictation can work.
+fn draw_missing_access(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if s.page is .Settings || !(s.is_missing(.OtherApps) || s.is_missing(.Microphone)) { return }
+    v.col("access", ui.Box { w: .Fill, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(18.0, 10.0), ..card(p) }) }) { mut v =>
+        para(mut v, "text", "macOS does not let Moustache work yet.", p.warn, strong(14.5))
+        draw_access(s, mut v, p, [.Microphone, .OtherApps, .Keyboard])
+        if s.is_missing(.OtherApps) { para(mut v, "update", AFTER_UPDATE, p.muted, plain(13.5)) }
+    }
+}

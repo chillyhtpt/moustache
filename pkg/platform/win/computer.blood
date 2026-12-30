@@ -44,6 +44,7 @@ pub layer Appearance.Live(): Appearance needs { Native } {
     }
     fn take_frame(title: str) -> bool { take_frame(title) }
     fn act(title: str, action: FrameAction) { do_frame_action(title, action) }
+    fn has_window(_open: bool) {}
 }
 
 /// The key of the installer (pkg/app/installer/moustache.nsi).

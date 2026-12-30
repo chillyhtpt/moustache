@@ -218,7 +218,7 @@ pub fn tray_look(icon: [u8], start: moustache.platform.StartWithWindows) -> mous
         icon: icon.to_vec(), tip: "Moustache",
         menu: [
             .Choice { id: MenuChoice.Open.id(), text: "Open Moustache" }, .Choice { id: MenuChoice.TakeNotes.id(), text: "Take meeting notes" },
-            .Choice { id: MenuChoice.StartWithWindows.id(), text: match start { .Off => "Start with Windows", .On => "Do not start with Windows" } },
+            .Choice { id: MenuChoice.StartWithWindows.id(), text: match start { .Off => moustache.START_BY_ITSELF.clone(), .On => moustache.DO_NOT_START_BY_ITSELF.clone() } },
             .Separator, .Choice { id: MenuChoice.Quit.id(), text: "Quit Moustache" },
         ],
     }
@@ -288,6 +288,7 @@ priv fn App.answer(mut a: App, move request: moustache.ui.Request, now: std.time
         .Maximize => out.push(.Frame(.Maximize)),
         .StartWithWindows => out.push(.ToggleStart),
         .RetryKey => out.push(.Keys(key_options(a.settings.keys))),
+        .Allow(what) => out.push(.Allow(match what { .Microphone => .Microphone, .OtherApps => .OtherApps, .Keyboard => .Keyboard, .SystemSound => .SystemSound })),
         .DeleteModel(part) => a.delete_model(part, mut out),
         .Help(action) => a.help(action, mut out),
         .PrepareReport { .. } => out.push(.Tell(.ReportReady(a.diagnostics()))),
@@ -704,7 +705,7 @@ priv fn App.show_meeting(mut a: App, now: std.time.Instant, mut out: Vec<Work>) 
 priv fn meeting_problem(e: moustache.AudioError) -> str {
     match e {
         .NoDevice => "Moustache found no microphone. Connect one and try again.",
-        .AccessDenied => "Windows does not let Moustache use the microphone. Change this in the privacy settings of Windows.",
+        .AccessDenied => "${moustache.SYSTEM} does not let Moustache use the microphone. Change this in the privacy settings of ${moustache.SYSTEM}.",
         .DeviceLost | .Unsupported | .Failed(_) => "The meeting did not start. Try again.",
     }
 }

@@ -35,7 +35,7 @@ pub fn delete_model(part: moustache.ui.ModelPart, root: str, languages: [str]) -
     for id in ids { files.append_move(id.own_files()) }
     if part is .TinyAsr { files = moustache.speech.every_tiny_file() }
     let out: Vec<News> = []
-    if (try moustache.speech.uninstall(files, root)) is .Err(_) { out.push(.Tell(.Said("Windows did not delete the model. Start Moustache again, and then try again."))) }
+    if (try moustache.speech.uninstall(files, root)) is .Err(_) { out.push(.Tell(.Said("${moustache.SYSTEM} did not delete the model. Start Moustache again, and then try again."))) }
     out.push(.ModelsAre(find_models(root, languages)))
     out
 }

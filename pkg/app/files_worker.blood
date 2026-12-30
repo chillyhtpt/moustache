@@ -32,7 +32,7 @@ pub fn do_file(move job: FileJob) -> Vec<News> needs { FileWork } {
             .Err(_) => [no_dialog()],
         },
         .Export { name, text } => match move (try moustache.platform.FileDialogs.place_for(name)) {
-            .Ok(.Some(path)) => [.Tell(.Said(if (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) { "Saved: $path" } else { "Windows did not save the file. Choose another folder." }))],
+            .Ok(.Some(path)) => [.Tell(.Said(if (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) { "Saved: $path" } else { "${moustache.SYSTEM} did not save the file. Choose another folder." }))],
             .Ok(.None) => [],
             .Err(_) => [no_dialog()],
         },
@@ -43,7 +43,7 @@ pub fn do_file(move job: FileJob) -> Vec<News> needs { FileWork } {
     }
 }
 
-priv fn no_dialog() -> News { .Tell(.Said("Windows did not open the file window. Try again.")) }
+priv fn no_dialog() -> News { .Tell(.Said("${moustache.SYSTEM} did not open the file window. Try again.")) }
 
 priv fn read_terms(path: str) -> News needs { std.sys.Fs } {
     let content: Option<str> = try std.sys.Fs.read_text(path)
@@ -55,7 +55,7 @@ priv fn read_terms(path: str) -> News needs { std.sys.Fs } {
 /// The program for the command line. The installer puts it next to Moustache.
 pub fn command_line_path() -> str needs { std.sys.Process } {
     let .Ok(program) = (try std.sys.Process.self_path()) else { return "moustache-cli" }
-    "${folder_of(program)}moustache-cli.exe"
+    "${folder_of(program)}${if std.os.target() is .Windows { "moustache-cli.exe" } else { "moustache-cli" }}"
 }
 
 /// The folder of a file, with the last separator.
@@ -68,7 +68,7 @@ pub fn folder_of(path: str) -> str {
 /// The settings file of Claude Code, from the data folder of Moustache in the same profile.
 pub fn claude_settings(root: str) -> str {
     let clean = root.replace("\\", "/")
-    let end = clean.find_from("/AppData/", 0) catch { NotFound {} => return "" }
+    let end = clean.find_from("/AppData/", 0) catch { NotFound {} => clean.find_from("/Library/Application Support/", 0) catch { NotFound {} => return "" } }
     "${clean[..end]}/.claude.json"
 }
 
@@ -101,8 +101,13 @@ priv fn connect_claude() -> bool needs { std.sys.Process } {
 }
 
 priv fn run_claude(arguments: [str]) -> bool needs { std.sys.Process } {
-    let command = std.sys.command("cmd.exe")
-    for a in ["/d", "/c", "claude"] { command.args.push(a.clone()) }
+    let command = std.sys.command(if moustache.ON_MAC { "/bin/zsh" } else { "cmd.exe" })
+    if moustache.ON_MAC {
+        // An application gets a short PATH from macOS. The login shell of the user knows where Claude Code is.
+        for a in ["-lic", "claude \"$@\"", "claude"] { command.args.push(a.clone()) }
+    } else {
+        for a in ["/d", "/c", "claude"] { command.args.push(a.clone()) }
+    }
     for a in arguments { command.args.push(a.clone()) }
     command.timeout_ns = CLAUDE_TIME_NS
     match move (try std.sys.Process.run_status(command)) { .Ok(done) => done.status is .Code(code) && code == 0, .Err(_) => false }

@@ -71,7 +71,7 @@ pub fn State.bar_face(s: State) -> BarFace {
         .Working { waiting } => if waiting > 0 { says(.Busy, "Writing, $waiting more in the queue", [.Cancel]) }
             else if s.sway < LONG_WAIT && s.motion is .Full { .Moves { says: "Writing" } } else { says(.Busy, "Writing", [.Cancel]) }
         .Done(.Pasted) => .Moves { says: "Pasted" }
-        .Done(.CopiedOnly) => says(.Good, "Copied. Press Ctrl+V to paste.", [.Copy, .Close])
+        .Done(.CopiedOnly) => says(.Good, "Copied. Press ${moustache.PASTE_KEYS} to paste.", [.Copy, .Close])
         .Cancelled => says(.Calm, "Cancelled", [.Undo, .Close])
         .Learned { word } => says(.Good, "Learned \"${snippet(word, 32)}\"", [.Undo, .Close])
         .Problem { message, next } => says(.Trouble, snippet(message, 120), actions_for(next))

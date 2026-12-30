@@ -1,0 +1,103 @@
+/// Moustache for the Mac: the real layers around the owner thread of `moustache.app`.
+namespace moustache.mac
+
+/// Prints what macOS gives to each service, and ends. It opens no window and asks for nothing.
+const PROBE_ARGUMENT: str = "--probe"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let first = std.sys.Env.arg(0) ?? ""
+    let start: moustache.app.StartMode = if first == moustache.platform.BACKGROUND_ARGUMENT { .InBackground } else { .WithWindow }
+    provide { std.Unsafe } { provide {
+        moustache.platform.NativeMac, std.sys.Clock.Live, moustache.platform.DataFolders.Mac, moustache.platform.SingleInstance.Mac, moustache.platform.Programs.Mac, moustache.platform.Permissions.Mac
+    } {
+        let .Ok(folders) = (try moustache.platform.DataFolders.find()) else {
+            std.sys.Stdio.eprintln("error: Moustache needs macOS and a folder for its data")
+            return 1
+        }
+        if first == PROBE_ARGUMENT { return provide { moustache.platform.SoundDevices.Mac, moustache.platform.Startup.Mac, moustache.platform.Appearance.Mac, moustache.platform.CallProbe.Mac, moustache.platform.UserLanguages.Mac } { probe() } }
+        if first == moustache.platform.QUIT_ARGUMENT {
+            moustache.platform.SingleInstance.ask_to_end()
+            return 0
+        }
+        // After an update the old copy still ends. A start at login never opens the window of the first copy.
+        let copy = if first == moustache.platform.UPDATED_ARGUMENT { try moustache.platform.SingleInstance.take_over(moustache.app.OLD_COPY_TIME) }
+            else if start is .InBackground { try moustache.platform.SingleInstance.take_over(std.time.millis(0)) }
+            else { try moustache.platform.SingleInstance.claim() }
+        if copy is .Ok(.Second) { return 0 }
+        moustache.app.clear_old_application("${folders.root}/updates")
+        for folder in [folders.data.clone(), folders.models.clone(), folders.recovery.clone()] { let _ = try std.sys.Fs.make_dir_all(folder) }
+        let gemma_cache = "${folders.models}/${moustache.speech.ModelId.Gemma.folder()}"
+        let processors = std.num.clamp(moustache.platform.mac_processors(), 1, 8)
+        provide {
+            std.tasks.PoolTasks
+            moustache.platform.SoundDevices.Mac
+            moustache.Microphone.Mac
+            moustache.platform.MeetingSound.Mac
+            moustache.Desktop.Mac
+            moustache.platform.Keyboard.Mac
+            moustache.platform.NotificationArea.Mac
+            moustache.platform.CallProbe.Mac
+            moustache.platform.Startup.Mac
+            moustache.platform.Appearance.Mac
+            moustache.Fetch.Mac
+            moustache.Sha256.Mac
+            moustache.platform.Signature.Mac
+            moustache.platform.FileDialogs.Mac
+            moustache.platform.MediaFiles.Mac
+            moustache.speech.LiteRt
+            moustache.speech.Sherpa
+            moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(folders.models, gemma_cache))
+            moustache.speech.Parakeet.Live(moustache.speech.ParakeetConfig.from_root(folders.models, processors))
+            std.sys.ProcSys
+            std.os.Libc
+            moustache.platform.Native
+            moustache.platform.Pipes.Live
+            moustache.Companion.Live
+            moustache.speech.TinyAsr.Live(moustache.speech.TinyConfig.from_root(folders.models, moustache.app.ears_program(moustache.app.program_folder() ?? "")))
+            moustache.platform.UserLanguages.Mac
+            moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(folders.models, processors))
+            moustache.Recognizer.Live
+            moustache.Polisher.Live
+            moustache.app.Engines.Live
+            moustache.app.Tapes.InMemory
+            moustache.app.Switch.Live
+            ui.WindowHost
+        } {
+            let refused = (try {
+                provide { moustache.store.Store.Live(.File("${folders.data}/moustache3.db")) } { moustache.app.run(folders, start, moustache.app.open_store(folders)) }
+            }).err()
+            // Dictation still works when the data file does not open. The user must know that nothing is stored.
+            if refused is .Some(_) {
+                let again = try { provide { moustache.store.Store.Live(.Memory) } { moustache.app.run(folders, start, .Some(moustache.app.NO_STORE)) } }
+                if again is .Err(_) { return 1 }
+            }
+            // All data is in its files now.
+            moustache.app.mark_ended(folders.data)
+            moustache.platform.Programs.end_now()
+            0
+        }
+    } }
+}
+
+bundle ProbeTools = { moustache.platform.Permissions, moustache.platform.SoundDevices, moustache.platform.Startup, moustache.platform.Appearance, moustache.platform.CallProbe, moustache.platform.UserLanguages, std.sys.Stdio }
+
+/// The answers have no text of the user: only names of devices, numbers and settings.
+fn probe() -> u8 needs { ProbeTools } {
+    if moustache.platform.Permissions.state() is .Some(access) {
+        std.sys.Stdio.eprintln("permissions: microphone ${access.microphone}, accessibility ${access.other_apps}, input monitoring ${access.keyboard}")
+    }
+    match move (try moustache.platform.SoundDevices.microphones()) {
+        .Ok(all) => std.sys.Stdio.eprintln("microphones: ${all.len()}"),
+        .Err(e) => std.sys.Stdio.eprintln("microphones: $e"),
+    }
+    match (try moustache.platform.SoundDevices.microphone_switch()) { .Ok(s) => std.sys.Stdio.eprintln("microphone switch: $s"), .Err(e) => std.sys.Stdio.eprintln("microphone switch: $e") }
+    match (try moustache.platform.Appearance.colors()) { .Ok(c) => std.sys.Stdio.eprintln("colors: $c"), .Err(e) => std.sys.Stdio.eprintln("colors: $e") }
+    match move (try moustache.platform.CallProbe.active_call()) { .Ok(c) => std.sys.Stdio.eprintln("call: ${c ?? "none"}"), .Err(e) => std.sys.Stdio.eprintln("call: $e") }
+    std.sys.Stdio.eprintln("languages: ${std.text.join(moustache.platform.UserLanguages.list(), " ")}")
+    // The start at login changes and goes back to what it was.
+    let before = moustache.platform.Startup.setting() ?? moustache.platform.StartWithWindows.Off
+    let changed = try moustache.platform.Startup.set(.On)
+    match changed { .Ok(_) => std.sys.Stdio.eprintln("start at login: accepted, now ${moustache.platform.Startup.setting() ?? moustache.platform.StartWithWindows.Off}"), .Err(e) => std.sys.Stdio.eprintln("start at login: $e") }
+    if before is .Off { let _ = try moustache.platform.Startup.set(.Off) }
+    0
+}

@@ -61,6 +61,7 @@ fn draw_microphone_step(s: State, mut v: ui.View<Msg>, p: Palette) {
     } else {
         para(mut v, "result", "No sound yet. Select another microphone if the line does not move.", p.muted, plain(15.0))
     }
+    draw_access(s, mut v, p, [.Microphone])
     draw_microphones(s, mut v, p)
 }
 
@@ -68,6 +69,7 @@ fn draw_key_step(s: State, mut v: ui.View<Msg>, p: Palette) {
     let key = key_label(s.settings.keys.key)
     title(mut v, p, "Hold one key and talk", "Hold $key while you talk. Press it two times to talk without the key. Esc cancels.")
     draw_keys(s, mut v, p)
+    draw_access(s, mut v, p, [.OtherApps, .Keyboard])
     if s.trial.key_seen {
         para(mut v, "result", "The key works.", p.good, strong(15.0))
     } else {
@@ -87,6 +89,8 @@ fn draw_first_step(s: State, mut v: ui.View<Msg>, p: Palette) {
 }
 
 pub fn key_label(key: moustache.store.TriggerKey) -> str {
+    // A MacBook has no right Control, Scroll Lock or Insert. `TriggerKey.mac_key` in `moustache.platform` has the same choice.
+    if moustache.ON_MAC { return match key { .CapsLock => "Caps Lock", .RightCtrl => "Right Option", .ScrollLock => "Right Command", .Insert => "F13" } }
     match key { .CapsLock => "Caps Lock", .RightCtrl => "Right Ctrl", .ScrollLock => "Scroll Lock", .Insert => "Insert" }
 }
 
@@ -103,7 +107,7 @@ fn draw_keys(s: State, mut v: ui.View<Msg>, p: Palette) {
 fn draw_microphones(s: State, mut v: ui.View<Msg>, p: Palette) {
     let chosen = s.settings.speech.microphone.clone()
     v.col("microphones", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-        option(mut v, p, "default", "Windows default", chosen is .None, s.with_microphone(.None))
+        option(mut v, p, "default", moustache.DEFAULT_MICROPHONE, chosen is .None, s.with_microphone(.None))
         for name in s.settings_page.microphones { option(mut v, p, "device $name", name, chosen == .Some(name.clone()),
             s.with_microphone(.Some(name.clone()))) }
     }

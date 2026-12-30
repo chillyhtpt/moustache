@@ -43,7 +43,7 @@ priv fn write_transcript(path: str) needs { Importing, moustache.cli.Models, mou
 pub fn import_problem(f: moustache.cli.Fault) -> str {
     match f {
         .FileNotFound { .. } => "Moustache cannot open the file. Check that it still exists and that no other program uses it.",
-        .UnsupportedSound { kind } => "Windows cannot read the sound of this $kind file. Save it as MP3, M4A or WAV, and try again.",
+        .UnsupportedSound { kind } => "${moustache.SYSTEM} cannot read the sound of this $kind file. Save it as MP3, M4A or WAV, and try again.",
         .DamagedSound { .. } => "This file has no sound that Moustache can read.",
         .TooLongForMeeting => "The recording is longer than 3 hours. Divide it into shorter files.",
         .ModelMissing(_) | .Speech(.ModelMissing) => "A model is missing. Download the models in Settings.",

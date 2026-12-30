@@ -45,7 +45,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
 }
 
 /// The program that runs TinyASR, next to this one.
-fn ears_program() -> str needs { std.sys.Process } {
+pub fn ears_program() -> str needs { std.sys.Process } {
     let own = (try std.sys.Process.self_path()).ok() ?? ""
     let end: u64 = 0
     for i in 0..own.len() { if own.byte(i) == 47 || own.byte(i) == 92 { end = i + 1 } }

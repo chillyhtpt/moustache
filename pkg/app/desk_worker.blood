@@ -24,19 +24,19 @@ pub fn do_desk(move job: DeskJob) -> Vec<News> needs { moustache.Desktop, std.sy
         },
         .PasteAgain { target, text, earlier } => {
             if target is .Some(t) && (try moustache.Desktop.paste(t, text, earlier)) is .Ok(_) { return [.Tell(.Said("Pasted."))] }
-            if (try moustache.Desktop.copy(text)) is .Ok(_) { [.Tell(.Said("Copied. Press Ctrl+V to paste."))] } else { [clipboard_is_busy()] }
+            if (try moustache.Desktop.copy(text)) is .Ok(_) { [.Tell(.Said("Copied. Press ${moustache.PASTE_KEYS} to paste."))] } else { [clipboard_is_busy()] }
         },
         .CopyText(text) => if (try moustache.Desktop.copy(text)) is .Ok(_) { [] } else { [clipboard_is_busy()] },
         .ShowFolder(path) => if explore(path) { [] } else { [.Tell(.Said("The folder did not open. It is $path"))] },
-        .ShowWindowsApps => if explore("ms-settings:appsfeatures") { [] } else { [.Tell(.Said("Open the settings of Windows, and then select Apps."))] },
+        .ShowWindowsApps => if moustache.ON_MAC { if explore("/Applications") { [] } else { [.Tell(.Said("Open the folder Applications in the Finder."))] } } else if explore("ms-settings:appsfeatures") { [] } else { [.Tell(.Said("Open the settings of Windows, and then select Apps."))] },
     }
 }
 
 priv fn explore(place: str) -> bool needs { std.sys.Process } {
-    let command = std.sys.command("explorer.exe")
+    let command = std.sys.command(if moustache.ON_MAC { "/usr/bin/open" } else { "explorer.exe" })
     command.args.push(place.clone())
     // Explorer gives status 1 also when the window opens.
-    (try std.sys.Process.run_status(command)) is .Ok(_)
+    match move (try std.sys.Process.run_status(command)) { .Ok(done) => !moustache.ON_MAC || (done.status is .Code(code) && code == 0), .Err(_) => false }
 }
 
 priv fn clipboard_is_busy() -> News { .Tell(.Said("The clipboard is busy. Try again.")) }

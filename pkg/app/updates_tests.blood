@@ -154,3 +154,46 @@ test "the app looks for updates after the start and some hours later" {
     assert !looks_at(mut a, 3_600)
     assert looks_at(mut a, 21_700)
 }
+
+test "a program knows its application bundle, and a place that nobody can change is none" {
+    assert bundle_of("/Applications/Moustache.app/Contents/MacOS/") == .Some("/Applications/Moustache.app")
+    assert bundle_of("/Volumes/Moustache/Moustache.app/Contents/MacOS/") is .None
+    assert bundle_of("/private/var/folders/x/AppTranslocation/A1/d/Moustache.app/Contents/MacOS/") is .None
+    assert bundle_of("/usr/local/bin/") is .None
+    assert bundle_of("C:\\Program Files\\Moustache\\") is .None
+}
+
+@target(os: "linux", os: "macos")
+test "a list with other files never replaces the application" {
+    provide { std.sys.MemFs, std.sys.Process.None } {
+        assert put_application(["Moustache.exe"], "/m", "/a/Moustache.app") is .None
+        assert put_application([moustache.platform.MAC_PACKAGE, "b.txt"], "/m", "/a/Moustache.app") is .None
+        assert put_application([moustache.platform.MAC_PACKAGE], "/m", "") is .None
+    }
+}
+
+/// On a Mac `codesign` also checks the package, so the workflow tests that with a real application.
+@target(os: "linux")
+test "the new application takes the place of the complete old one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$folder/source/Moustache.app/Contents/MacOS")?
+        std.sys.Fs.write("$folder/source/Moustache.app/Contents/MacOS/Moustache", std.bytes.of_str("new"))?
+        assert does_run("/usr/bin/tar", ["-cf", "$folder/${moustache.platform.MAC_PACKAGE}", "-C", "$folder/source", "Moustache.app"])
+        std.sys.Fs.make_dir_all("$folder/place/Moustache.app/Contents/MacOS")?
+        std.sys.Fs.write("$folder/place/Moustache.app/Contents/MacOS/Moustache", std.bytes.of_str("old"))?
+        std.sys.Fs.write("$folder/place/Moustache.app/Contents/only-in-the-old-one", std.bytes.of_str("x"))?
+        assert put_application([moustache.platform.MAC_PACKAGE], folder, "$folder/place/Moustache.app") == .Some("$folder/place/Moustache.app")
+        assert std.sys.Fs.read_text("$folder/place/Moustache.app/Contents/MacOS/Moustache")? == "new"
+        assert !std.sys.Fs.exists("$folder/place/Moustache.app/Contents/only-in-the-old-one")?
+        assert std.sys.Fs.exists("$folder/old.app")?
+        clear_old_application(folder)
+        assert !std.sys.Fs.exists("$folder/old.app")?
+        // A damaged package leaves the application as it is.
+        std.sys.Fs.write("$folder/${moustache.platform.MAC_PACKAGE}", std.bytes.of_str("damaged"))?
+        assert put_application([moustache.platform.MAC_PACKAGE], folder, "$folder/place/Moustache.app") is .None
+        assert std.sys.Fs.read_text("$folder/place/Moustache.app/Contents/MacOS/Moustache")? == "new"
+    }
+}

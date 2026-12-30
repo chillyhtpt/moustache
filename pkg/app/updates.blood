@@ -83,6 +83,54 @@ pub fn put_update(files: [str], folder: str, program: str) -> bool needs { std.s
     true
 }
 
+/// The application bundle of a program in it: "/Applications/Moustache.app". `None` outside a bundle, and when macOS runs
+/// a copy in a place that it does not let us change.
+pub fn bundle_of(program: str) -> Option<str> {
+    let end = program.find_from("/Contents/MacOS/", 0) catch { NotFound {} => return .None }
+    let bundle = program[..end].clone()
+    if !bundle.ends_with(".app") || bundle.starts_with("/Volumes/") || bundle.contains("/AppTranslocation/") { .None } else { .Some(bundle) }
+}
+
+/// Puts the complete new application of the Mac in the place of the old one. The answer is the application to start.
+/// After a problem the old application is back, and the answer is `None`.
+pub fn put_application(files: [str], folder: str, bundle: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    // Only the list of the Mac has this one file.
+    if bundle.is_empty() || files.len() != 1 || files[0] != moustache.platform.MAC_PACKAGE { return .None }
+    let place = "$folder/new"
+    let _ = try std.sys.Fs.remove_tree(place)
+    if (try std.sys.Fs.make_dir_all(place)) is .Err(_) { return .None }
+    let new = "$place/Moustache.app"
+    if !does_run("/usr/bin/tar", ["-xf", "$folder/${files[0]}", "-C", place]) || !(std.sys.Fs.exists("$new/Contents/MacOS/Moustache") ?? false) { return .None }
+    // A damaged application would not start. The list with the hash is signed, so this finds only an error on the disk.
+    if moustache.ON_MAC && !does_run("/usr/bin/codesign", ["--verify", "--deep", "--strict", new.clone()]) { return .None }
+    let old = "$folder/$OLD_APPLICATION"
+    let _ = try std.sys.Fs.remove_tree(old)
+    if (try std.sys.Fs.rename(bundle, old)) is .Err(_) { return .None }
+    if (try std.sys.Fs.rename(new, bundle)) is .Err(_) {
+        let _ = try std.sys.Fs.rename(old, bundle)
+        return .None
+    }
+    let _ = try std.sys.Fs.remove("$folder/${files[0]}")
+    .Some(bundle.clone())
+}
+
+/// The application before this one. The old copy still runs from it for a moment, so the next start deletes it.
+priv const OLD_APPLICATION: str = "old.app"
+
+pub fn clear_old_application(folder: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree("$folder/$OLD_APPLICATION")
+    let _ = try std.sys.Fs.remove_tree("$folder/new")
+}
+
+priv const TOOL_TIME_NS: u64 = 120_000_000_000
+
+priv fn does_run(program: str, arguments: [str]) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for a in arguments { command.args.push(a.clone()) }
+    command.timeout_ns = TOOL_TIME_NS
+    match move (try std.sys.Process.run_status(command)) { .Ok(done) => done.status is .Code(code) && code == 0, .Err(_) => false }
+}
+
 /// Deletes the files of the version before this one.
 pub fn clear_old_files(program: str) needs { std.sys.Fs } {
     let .Ok(entries) = move (try std.sys.Fs.list(if program.is_empty() { "." } else { program.clone() })) else { return }

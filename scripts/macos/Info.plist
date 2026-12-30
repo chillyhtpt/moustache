@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>com.moustache.desktop</string>
+    <key>CFBundleName</key><string>Moustache</string>
+    <key>CFBundleDisplayName</key><string>Moustache</string>
+    <key>CFBundleExecutable</key><string>Moustache</string>
+    <key>CFBundleIconFile</key><string>Moustache</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+    <key>CFBundleVersion</key><string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key><string>14.4</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSMicrophoneUsageDescription</key><string>Moustache writes what you say. Your voice stays on this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>Moustache writes what the other people say in your online meeting. The sound stays on this Mac.</string>
+</dict>
+</plist>

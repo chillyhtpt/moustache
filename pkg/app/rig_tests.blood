@@ -94,7 +94,7 @@ fn Rig.carry(mut r: Rig, move work: Work) needs { World } {
         .DeleteModel { part, .. } => { r.deleted_models.push(part); r.take(.ModelsAre(Models { gemma: !(part is .Gemma), parakeet: !(part is .Parakeet), speakers: !(part is .Speakers), tiny: !(part is .TinyAsr) })) },
         .LookForUpdate => r.looks_for_updates += 1,
         .InstallModels(wanted) => r.installs.push(wanted),
-        .FindModels(_) | .PutUpdate(_) | .Frame(_) | .SaveReport { .. } | .Keys(_) | .ToggleStart => (),
+        .FindModels(_) | .PutUpdate(_) | .Frame(_) | .SaveReport { .. } | .Keys(_) | .ToggleStart | .Allow(_) => (),
     }
 }
 

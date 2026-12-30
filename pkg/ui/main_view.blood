@@ -18,6 +18,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
             v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: 26.0, top: 2.0, right: 26.0, bottom: 18.0 } }) { mut v =>
                 draw_recording(s, mut v, p)
                 draw_banners(s, mut v, p)
+                draw_missing_access(s, mut v, p)
                 draw_import(s, mut v, p)
                 match s.page {
                     .Home => draw_home(s, mut v, p)
@@ -55,6 +56,11 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
 /// The upper part of the window. It moves the window, and has the three buttons that Windows has in a title bar. The sizes are
 /// those of `GRIP_HEIGHT` and `GRIP_BUTTONS` in `moustache.platform`.
 fn draw_grip(mut v: ui.View<Msg>, p: Palette) {
+    // macOS draws its own three buttons at the left, and its own invisible title bar moves the window.
+    if moustache.ON_MAC {
+        v.spacer("grip", .Fill, .Fixed(34.0))
+        return
+    }
     v.row("grip", ui.Box { w: .Fill, h: .Fixed(34.0), justify: .End }) { mut v =>
         window_button(mut v, p, "Minimize", .Minimize, p.hover, p.muted, .Minimize)
         window_button(mut v, p, "Maximize", .Maximize, p.hover, p.muted, .Maximize)
@@ -99,6 +105,7 @@ fn draw_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     let side = v.style(ui.Style { bg: paint(p.soft) })
     let here = s.page.parent()
     v.col("menu", ui.Box { w: .Fixed(MENU_WIDTH), h: .Fill, gap: 4.0, pad: ui.Insets.xy(14.0, 18.0), style: side }) { mut v =>
+        if moustache.ON_MAC { v.spacer("buttons of macOS", .Fill, .Fixed(18.0)) }
         v.row("top", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             logo(mut v, "logo", 36.0, VIOLET, LIME, LOUD[if s.bar is .Listening { .. } { loud_frame(s.loud) } else { 2 }])
             line(mut v, "name", "Moustache", p.text, display(22.0))

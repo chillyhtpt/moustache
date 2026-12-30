@@ -160,7 +160,7 @@ pub fn SpeakersConfig.from_root(root: str, processors: u64) -> SpeakersConfig {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Platform { Windows, Linux }
+pub enum Platform { Windows, Linux, Macos }
 
 /// An archive with native libraries. They are not in git, because they are large.
 @derive(Eq)
@@ -169,7 +169,8 @@ pub struct NativeArchive {
     pub url: str
     pub size: u64
     pub sha256: str
-    /// Paths in the archive. The Windows files go next to the program, the Linux files in `native/linux/lib`.
+    /// Paths in the archive. The Windows files go next to the program, the Linux files in `native/linux/lib`, and the
+    /// files of the Mac in `native/macos` and in the application bundle.
     pub files: Vec<str>
 }
 
@@ -180,6 +181,9 @@ pub struct NativeArchive {
 /// - Linux (tests only): put the files in `native/linux/lib`. Then make a link file with an absolute path, because
 ///   the tests run in another folder. In `native/linux`, for `litert-lm` and `sherpa-onnx-c-api`:
 ///   `llvm-ifs --input-format=ELF --output-elf=libNAME.so --soname=$PWD/lib/libNAME.so lib/libNAME.so`.
+///
+/// - macOS: put the files in `native/macos`. The file `liblitert-lm.dylib` calls itself `@rpath/liblitert-lm.so`, so
+///   the program looks for that name: copy the file to it.
 ///
 /// The "MT" build of sherpa-onnx does not need the Visual C++ runtime on the computer of the user.
 /// The SHA-256 values are those that PyPI and GitHub publish.
@@ -213,6 +217,21 @@ pub fn native_archives() -> Vec<NativeArchive> {
             files: [
                 "sherpa-onnx-v2.0.3-linux-x64-shared-no-tts-lib/lib/libsherpa-onnx-c-api.so",
                 "sherpa-onnx-v2.0.3-linux-x64-shared-no-tts-lib/lib/libonnxruntime.so",
+            ],
+        },
+        NativeArchive {
+            platform: .Macos, size: 17_256_071,
+            url: "https://files.pythonhosted.org/packages/e8/82/0907a6286c28d78461be48517e27cec8b5537dbc84b43ff01793a8745b13/litert_lm_api-0.21.0-py3-none-macosx_12_0_arm64.whl",
+            sha256: "dea8e951c0d3ee071b5699d28b21d3029b100bb5096340984e8250f2d5c05a42",
+            files: ["litert_lm/liblitert-lm.dylib"],
+        },
+        NativeArchive {
+            platform: .Macos, size: 8_763_090,
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-osx-arm64-shared-no-tts-lib.tar.bz2",
+            sha256: "fb8854a17d2abd0704217da577a555a6b4b949f509f54f6e5386ded7c74b8818",
+            files: [
+                "sherpa-onnx-v2.0.3-osx-arm64-shared-no-tts-lib/lib/libsherpa-onnx-c-api.dylib",
+                "sherpa-onnx-v2.0.3-osx-arm64-shared-no-tts-lib/lib/libonnxruntime.dylib",
             ],
         },
     ]

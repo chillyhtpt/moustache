@@ -177,6 +177,8 @@ pub struct SettingsPage {
     pub renaming: Option<VoiceDraft> = .None
     pub starts_with_windows: bool = false
     pub key: KeyState = .Working
+    /// `None` on a computer that does not ask for permissions.
+    pub access: Option<Access> = .None
     pub installed: Installed = Installed {}
     pub connection: Connection = .Unknown
     /// The program for the command line, with its folder.

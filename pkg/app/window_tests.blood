@@ -177,6 +177,7 @@ test "without Claude Code the connection fails with a message" {
 test "Moustache reads the settings of Claude Code" {
     assert claude_settings("C:\\Users\\Sam\\AppData\\Local\\com.moustache.desktop") == "C:/Users/Sam/.claude.json"
     assert claude_settings("D:\\elsewhere") == ""
+    assert claude_settings("/Users/sam/Library/Application Support/com.moustache.desktop") == "/Users/sam/.claude.json"
     assert claude_program("{\"numStartups\":3,\"mcpServers\":{\"moustache\":{\"type\":\"stdio\",\"command\":\"C:\\\\P\\\\moustache-cli.exe\",\"args\":[\"mcp\"]}}}") == .Some("C:\\P\\moustache-cli.exe")
     for other in ["", "{", "{}", "{\"mcpServers\":{\"other\":{\"command\":\"x\"}}}"] { assert claude_program(other) is .None }
 }

@@ -6,7 +6,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     let is_new_version = std.sys.Env.arg(0) == .Some(moustache.platform.UPDATED_ARGUMENT)
     let processors = std.num.clamp(std.text.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "4") ?? 4, 1, 8)
     provide { std.Unsafe } { provide {
-        moustache.platform.Native, std.sys.Clock.Live, moustache.platform.DataFolders.Live, moustache.platform.SingleInstance.Windows, moustache.platform.Programs.Windows
+        moustache.platform.Native, std.sys.Clock.Live, moustache.platform.DataFolders.Live, moustache.platform.SingleInstance.Windows, moustache.platform.Programs.Windows, moustache.platform.Permissions.None
     } {
         let .Ok(folders) = (try moustache.platform.DataFolders.find()) else {
             std.sys.Stdio.eprintln("error: Moustache needs Windows and a folder for its data")
@@ -75,9 +75,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
 }
 
 @derive(Copy, Eq, Show)
-priv enum StartMode { WithWindow, InBackground }
+pub enum StartMode { WithWindow, InBackground }
 
-priv const NO_STORE: str = "Moustache cannot open its data file. It does not store new dictations now."
+pub const NO_STORE: str = "Moustache cannot open its data file. It does not store new dictations now."
 
 /// Brings the data of the old Moustache, one time, and closes what a crash left open. The answer is a problem that the user must know.
 pub fn open_store(folders: moustache.platform.Folders) -> Option<str> needs { moustache.store.Store, std.sys.Clock } {
@@ -93,8 +93,8 @@ pub fn open_store(folders: moustache.platform.Folders) -> Option<str> needs { mo
     }
 }
 
-priv bundle OwnerTools = {
-    Tools, moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.Startup, moustache.platform.Appearance, moustache.platform.Programs, moustache.platform.UserLanguages, ui.WindowHost
+pub bundle OwnerTools = {
+    Tools, moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.Startup, moustache.platform.Appearance, moustache.platform.Programs, moustache.platform.UserLanguages, moustache.platform.Permissions, ui.WindowHost
 }
 
 /// The owner thread: the windows, the keys, the timers and the one `App`.
@@ -107,6 +107,10 @@ priv struct Owner {
     window_icon: Vec<u8>
     /// The main window has no title bar of Windows any more.
     has_frame: bool = false
+    /// Whether the system knows that the main window is open.
+    is_shown: Option<bool> = .None
+    /// The last answer of macOS about the permissions.
+    access: Option<moustache.platform.MacAccess> = .None
     ends: bool = false
     clock_at: Option<std.time.Instant> = .None
 }
@@ -114,7 +118,7 @@ priv struct Owner {
 /// How often the clock, the colors and the screen go to the windows.
 priv const CLOCK_TIME: std.time.Duration = std.time.seconds(5)
 
-priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Option<str>) needs { OwnerTools } {
+pub fn run(folders: moustache.platform.Folders, start: StartMode, problem: Option<str>) needs { OwnerTools } {
     let settings = moustache.store.Store.settings() ?? moustache.store.Settings {}
     if settings.speech.languages.is_empty() {
         settings.speech.languages = first_languages(settings.speech.language, moustache.platform.UserLanguages.list())
@@ -129,15 +133,15 @@ priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Opti
         app: App.new(settings, folders.clone()), desk: moustache.ui.Desk { state, requests: [] },
         runner: ui.app.Runner.open<moustache.ui.Window, moustache.ui.Msg>(), icon: picture_of("tray.png"), window_icon: picture_of("window.png"),
     }
-    owner.app.set_program(program_folder() ?? "")
+    owner.app.set_program(look_folder() ?? "")
     defer owner.runner.close()
     owner.runner.set_quit_policy(.Explicit)
     owner.runner.set_idle_wait_ms(16)
     // The installer puts the letters and the marks next to the program.
-    if program_folder() is .Some(folder) { for one in moustache.ui.FONT_FILES { owner.runner.font(one.face, "$folder${one.file}") } }
+    if look_folder() is .Some(folder) { for one in moustache.ui.FONT_FILES { owner.runner.font(one.face, "$folder${one.file}") } }
     keep_last_run(folders.data)
     mark_running(folders.data, std.sys.Clock.wall(), "runs")
-    with_workers(lines, Places.of(folders, program_folder() ?? "")) {
+    with_workers(lines, Places.of(folders, look_folder() ?? "")) {
         owner.show_tray()
         owner.desk.requests = owner.desk.state.start()
         for work in move owner.app.start() { owner.carry(lines, move work) }
@@ -159,18 +163,25 @@ pub fn first_languages(chosen: Option<str>, computer: [str]) -> Vec<str> {
 }
 
 /// The program that runs TinyASR, next to Moustache.
-priv fn ears_program(folder: str) -> str { if std.os.target() is .Windows { "${folder}moustache-ears.exe" } else { "${folder}moustache-ears" } }
+pub fn ears_program(folder: str) -> str { if std.os.target() is .Windows { "${folder}moustache-ears.exe" } else { "${folder}moustache-ears" } }
 
 /// The installer puts the pictures next to the program. Without them Windows shows its standard icon.
 priv fn picture_of(name: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } {
-    let .Some(folder) = program_folder() else { return [] }
+    let .Some(folder) = look_folder() else { return [] }
     std.sys.Fs.read("$folder$name") ?? []
 }
 
 /// The folder of this program, with its last separator.
-priv fn program_folder() -> Option<str> needs { std.sys.Process } {
+pub fn program_folder() -> Option<str> needs { std.sys.Process } {
     let .Ok(program) = (try std.sys.Process.self_path()) else { return .None }
     .Some(folder_of(program))
+}
+
+/// The folder of the letters, the pictures and the test recording, with its last separator. In an application of the Mac
+/// the programs and the other files have their own folder.
+priv fn look_folder() -> Option<str> needs { std.sys.Process } {
+    let folder = program_folder()?
+    .Some(if moustache.ON_MAC { "${folder}../Resources/" } else { folder })
 }
 
 /// One turn. `false` when Moustache must end.
@@ -183,6 +194,10 @@ priv fn Owner.turn(mut o: Owner, lines: Lines) -> bool needs { OwnerTools } {
     if !o.desk.next(mut o.runner) { return false }
     // Before the first turn there is no window that can tell the screen, and without a screen the bar does not show.
     if o.desk.state.screen is .None { o.look_at_screen() }
+    if o.is_shown != .Some(o.desk.state.main_open) {
+        o.is_shown = .Some(o.desk.state.main_open)
+        moustache.platform.Appearance.has_window(o.desk.state.main_open)
+    }
     // Windows makes the main window when it opens for the first time.
     if !o.has_frame && o.desk.state.main_open { o.has_frame = moustache.platform.Appearance.take_frame("Moustache") }
     if !o.window_icon.is_empty() && o.desk.state.main_open && moustache.platform.Appearance.give_icon("Moustache", o.window_icon) { o.window_icon = [] }
@@ -214,11 +229,12 @@ priv fn Owner.carry(mut o: Owner, lines: Lines, move work: Work) needs { OwnerTo
         .SaveReport { path, text } => o.tell(if (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) { .ReportSent(path) } else { .ReportFailed }),
         .ToggleStart => {
             let next: moustache.platform.StartWithWindows = match moustache.platform.Startup.setting() ?? moustache.platform.StartWithWindows.Off { .Off => .On, .On => .Off }
-            if (try moustache.platform.Startup.set(next)) is .Err(_) { o.tell(.Said("Windows did not accept the change.")) }
+            if (try moustache.platform.Startup.set(next)) is .Err(_) { o.tell(.Said("${moustache.SYSTEM} did not accept the change.")) }
             o.show_tray()
         },
         .PutUpdate(files) => o.put_update(files),
         .Frame(action) => moustache.platform.Appearance.act("Moustache", action),
+        .Allow(what) => moustache.platform.Permissions.ask(what),
         .Quit => o.ends = true,
         _ => (),
     }
@@ -227,11 +243,13 @@ priv fn Owner.carry(mut o: Owner, lines: Lines, move work: Work) needs { OwnerTo
 /// The new copy starts now and waits for the end of this one, so there is no moment without Moustache.
 priv fn Owner.put_update(mut o: Owner, files: [str]) needs { OwnerTools } {
     let program = program_folder() ?? ""
-    if !put_update(files, "${o.app.folders.root}/updates", program) {
-        o.tell(.Said("Windows did not replace the files of Moustache. Try again."))
+    let updates = "${o.app.folders.root}/updates"
+    let new: Option<str> = if moustache.ON_MAC { put_application(files, updates, bundle_of(program) ?? "") } else if put_update(files, updates, program) { .Some("${program}Moustache.exe") } else { .None }
+    let .Some(start) = new else {
+        o.tell(.Said(if moustache.ON_MAC { "macOS did not replace Moustache. Move Moustache to the folder Applications, start it there, and try again." } else { "Windows did not replace the files of Moustache. Try again." }))
         return
     }
-    if (try moustache.platform.Programs.start("${program}Moustache.exe", moustache.platform.UPDATED_ARGUMENT)) is .Ok(_) { o.ends = true } else { o.tell(.Said("The new version is ready. Quit Moustache, and start it again.")) }
+    if (try moustache.platform.Programs.start(start, moustache.platform.UPDATED_ARGUMENT)) is .Ok(_) { o.ends = true } else { o.tell(.Said("The new version is ready. Quit Moustache, and start it again.")) }
 }
 
 /// With both windows closed the state still changes.
@@ -255,8 +273,26 @@ priv fn Owner.look_at_computer(mut o: Owner) needs { OwnerTools } {
     o.tell(.Tick(clock))
     let colors = moustache.platform.Appearance.colors() ?? moustache.platform.AppColors.Light
     o.tell(.Theme(match colors { .Light => .Light, .Dark => .Dark }))
+    o.look_at_access()
     o.look_at_screen()
 }
+
+/// The user can change a permission at any time. The dictation key then starts by itself.
+priv fn Owner.look_at_access(mut o: Owner) needs { OwnerTools } {
+    let now = moustache.platform.Permissions.state()
+    if now == o.access { return }
+    let before = o.access
+    o.access = now
+    let .Some(access) = now else { return }
+    o.tell(.AccessIs(.Some(moustache.ui.Access { microphone: shown(access.microphone), other_apps: shown(access.other_apps), keyboard: shown(access.keyboard) })))
+    // The first look is before the first start of the keys.
+    if before is .Some(old) && (old.other_apps != access.other_apps || old.keyboard != access.keyboard) {
+        moustache.platform.Keyboard.stop()
+        o.desk.requests.push(.RetryKey)
+    }
+}
+
+priv fn shown(answer: moustache.platform.Allowed) -> moustache.ui.Allowed { match answer { .NotAsked => .NotAsked, .Yes => .Yes, .No => .No } }
 
 priv fn Owner.look_at_screen(mut o: Owner) needs { OwnerTools } {
     let screen: Option<ui.DisplayMetrics> = .None

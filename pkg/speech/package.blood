@@ -12,6 +12,8 @@ Package {
         symbols: ["litert_lm_*", "SherpaOnnx*", "moustache_speech_on_chunk", "memcpy"]
         linux: Link { libs: ["litert-lm", "sherpa-onnx-c-api"], lib_dirs: ["native/linux"] }
         windows: Link { libs: ["litert-lm", "sherpa-onnx-c-api"], lib_dirs: ["native/windows"] }
+        // The application bundle has the libraries in Contents/Frameworks.
+        macos: Link { libs: ["litert-lm", "sherpa-onnx-c-api"], lib_dirs: ["native/macos"], ld_flags: ["-Wl,-rpath,@loader_path/../Frameworks"] }
     }
     batches: [
         Batch { name: "speech", include: ["pkg/speech/*.blood"], exclude: ["pkg/speech/*_tests.blood", "pkg/speech/check/*.blood"] }

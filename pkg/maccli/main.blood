@@ -1,0 +1,42 @@
+/// `moustache-cli` for the Mac: the real layers around `run` of `moustache.cli`.
+namespace moustache.maccli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let line = match move (try moustache.cli.parse_line(std.os.args())) { .Ok(l) => l, .Err(usage) => return cli.report(usage) }
+    let home = match move (try moustache.cli.find_home(line.data_dir)) {
+        .Ok(h) => h,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            return e.exit_status()
+        },
+    }
+    let models = home.models()
+    // This folder is always there when Gemma can load.
+    let gemma_cache = "$models/${moustache.speech.ModelId.Gemma.folder()}"
+    // Agents read standard error too, and the server of an agent can run for days.
+    let loudness: moustache.cli.Loudness = if line.quiet || line.command is .Mcp { .Quiet } else { .Normal }
+    provide { std.Unsafe } { provide { std.sys.Clock.Live, moustache.platform.NativeMac } {
+        let processors = std.num.clamp(moustache.platform.mac_processors(), 1, 8)
+        provide {
+            moustache.speech.LiteRt
+            moustache.speech.Sherpa
+            moustache.platform.Native
+            moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(models, gemma_cache))
+            moustache.speech.Parakeet.Live(moustache.speech.ParakeetConfig.from_root(models, processors))
+            std.sys.ProcSys
+            std.os.Libc
+            moustache.platform.Pipes.Live
+            moustache.Companion.Live
+            moustache.speech.TinyAsr.Live(moustache.speech.TinyConfig.from_root(models, moustache.cli.ears_program()))
+            moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(models, processors))
+            moustache.Recognizer.Live
+            moustache.Polisher.Live
+            moustache.Fetch.Mac
+            moustache.Sha256.Mac
+            moustache.platform.MediaFiles.Mac
+            moustache.cli.Models.InFolder(models)
+            moustache.cli.Engines.Live
+            moustache.cli.Progress.Lines(loudness)
+        } { moustache.cli.run(line, home) }
+    } }
+}

@@ -1,0 +1,18 @@
+/// `moustache.maccli`: the command line for the Mac. It is `moustache.cli` with the layers of macOS.
+Package {
+    name: "moustache.maccli"
+    version: "1.0.0"
+    entry: "moustache.maccli.main"
+    caps: [.Fs, .Clock, .Stdio, .Env, .Process]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "moustache" }
+        Dep { name: "moustache.text" }
+        Dep { name: "moustache.flow" }
+        Dep { name: "moustache.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "moustache.speech", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "moustache.platform", caps: [.Fs, .Clock, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "moustache.cli", caps: [.Fs, .Clock, .Stdio, .Env, .Process], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["memcpy"] }
+}

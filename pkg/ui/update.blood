@@ -187,6 +187,8 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .StartsWithWindows(on) => { s.settings_page.starts_with_windows = on },
         .RetryKey => { s.settings_page.key = .Working; out.push(.RetryKey) },
         .KeyIs(key) => { s.settings_page.key = key },
+        .AccessIs(access) => { s.settings_page.access = access },
+        .Allow(what) => out.push(.Allow(what)),
         .TestMicrophone => if s.settings_page.is_testing { s.stop_test(mut out) } else {
             s.trial = Trial {}
             s.settings_page.is_testing = true
@@ -506,7 +508,7 @@ pub fn advice(e: moustache.store.Error) -> str {
     match e {
         .Busy => "Another copy of Moustache uses the data. Close it and try again."
         .DiskFull => "The disk is full. Free some space and try again."
-        .Disk => "Windows cannot read or write the data file. Try again."
+        .Disk => "${moustache.SYSTEM} cannot read or write the data file. Try again."
         .Damaged => "The data file is damaged. Copy the diagnostics in Settings, Help and data."
         .NewerVersion => "A newer version of Moustache wrote the data. Install that version."
         .OlderVersion => "Start Moustache 2.4.9 one time to update the data."

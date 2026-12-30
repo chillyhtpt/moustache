@@ -129,12 +129,14 @@ void moustache_platform_mac_ask(uint32_t which) {
     }
 }
 
-// Start at login.
+// Start at login. The bundle has a small file for launchd, because an application that macOS itself starts at login cannot
+// get the argument "--background".
+static SMAppService *start_agent(void) { return [SMAppService agentServiceWithPlistName:@"com.moustache.desktop.start.plist"]; }
 
 /// 1 is on and 0 is off. 2 means that the user must allow it in the settings.
 int32_t moustache_platform_mac_login_item(void) {
     @autoreleasepool {
-        switch (SMAppService.mainAppService.status) {
+        switch (start_agent().status) {
             case SMAppServiceStatusEnabled: return 1;
             case SMAppServiceStatusRequiresApproval: return 2;
             default: return 0;
@@ -145,17 +147,9 @@ int32_t moustache_platform_mac_login_item(void) {
 int32_t moustache_platform_mac_set_login_item(uint32_t on) {
     @autoreleasepool {
         NSError *error = nil;
-        BOOL done = on ? [SMAppService.mainAppService registerAndReturnError:&error] : [SMAppService.mainAppService unregisterAndReturnError:&error];
+        BOOL done = on ? [start_agent() registerAndReturnError:&error] : [start_agent() unregisterAndReturnError:&error];
         if (done) return 0;
         return error.code == 0 ? MOUSTACHE_FAILED : moustache_error((int32_t)error.code);
-    }
-}
-
-/// Whether macOS started this program at login. Then no window opens. Ask this after the first event.
-uint32_t moustache_platform_mac_from_login(void) {
-    @autoreleasepool {
-        NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
-        return event.eventID == kAEOpenApplication && [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
     }
 }
 

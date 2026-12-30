@@ -12,6 +12,7 @@ pub fn find_home(wanted: Option<str>) -> Home needs { std.sys.Env } fails { Faul
         return Home { root: moustache.platform.Folders.under(local).root }
     }
     if std.sys.Env.var("HOME") is .Some(user) && !user.is_empty() {
+        if moustache.ON_MAC { return Home { root: moustache.platform.Folders.in_library("$user/Library/Application Support").root } }
         return Home { root: "$user/.local/share/${moustache.platform.APP_ID}" }
     }
     fail .NoDataFolder

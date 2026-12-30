@@ -24,6 +24,8 @@ pub shareable service Appearance {
     /// Removes the title bar of Windows from the window with this title. `false` when there is no such window yet.
     fn take_frame(title: str) -> bool
     fn act(title: str, action: FrameAction)
+    /// On a Mac without a window, Moustache is only in the menu bar and not in the Dock.
+    fn has_window(open: bool)
 }
 
 pub shareable service Startup {

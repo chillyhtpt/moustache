@@ -19,9 +19,6 @@ priv fn allowed_from(answer: i32) -> Allowed { match answer { 0 => .NotAsked, 1 
 /// The number of processors that work now.
 pub fn mac_processors() -> u64 needs { MacSystem } { if std.os.target() is .MacOs { MacSystem.processors() } else { 4 } }
 
-/// Whether macOS itself started Moustache at login.
-pub fn is_login_start() -> bool needs { MacSystem } { std.os.target() is .MacOs && MacSystem.from_login() == 1 }
-
 pub layer DataFolders.Mac(): DataFolders needs { MacSystem } {
     fn find() -> Folders fails { SystemError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
@@ -81,7 +78,7 @@ pub layer Startup.Mac(): Startup needs { MacSystem } {
     }
 }
 
-pub layer Appearance.Mac(): Appearance needs { MacSystem } {
+pub layer Appearance.Mac(): Appearance needs { MacSystem, MacDesktop } {
     fn colors() -> AppColors fails { SystemError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         if MacSystem.is_dark() == 1 { .Dark } else { .Light }
@@ -93,10 +90,9 @@ pub layer Appearance.Mac(): Appearance needs { MacSystem } {
     fn act(title: str, action: FrameAction) {
         if std.os.target() is .MacOs { MacSystem.window(std.bytes.of_str(title), match action { .Minimize => 0, .Maximize => 1, .Show => 2 }) }
     }
+    /// The owner thread is the main thread, as AppKit wants.
+    fn has_window(open: bool) { if std.os.target() is .MacOs { MacDesktop.dock(if open { 1 } else { 0 }) } }
 }
-
-/// With a window Moustache is in the Dock. Without one it is only in the menu bar. Call this on the main thread.
-pub fn show_in_dock(visible: bool) needs { MacDesktop } { if std.os.target() is .MacOs { MacDesktop.dock(if visible { 1 } else { 0 }) } }
 
 pub layer NotificationArea.Mac(): NotificationArea needs { MacDesktop, std.sys.Clock } {
     fn show(look: TrayLook) fails { SystemError } {

@@ -14,6 +14,7 @@ fn draw_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
         }
         para(mut v, "name", section.label(), p.text, display(31.0))
+        if section is .Short && s.settings_page.access is .Some(_) { panel(mut v, p, "permissions") { mut v => draw_permissions(s, mut v, p) } }
         let groups = section.groups()
         for at in 0..groups.len() {
             // The words of the user come directly after how the user talks.
@@ -109,7 +110,7 @@ fn draw_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
 fn draw_general(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     let bar = s.settings.bar
     match one {
-        .StartWithWindows => switch(mut v, p, "switch", "Start with Windows", "Moustache starts without a window and waits for your key.", s.settings_page.starts_with_windows, .StartWithWindows)
+        .StartWithWindows => switch(mut v, p, "switch", moustache.START_BY_ITSELF, "Moustache starts without a window and waits for your key.", s.settings_page.starts_with_windows, .StartWithWindows)
         .TourAgain => setting(mut v, p, "Tour", "See what Moustache can do, in five short parts.") { mut v => button(mut v, p, "tour", "Start the tour", .Quiet, .StartTour) }
         .SetupAgain => setting(mut v, p, "Setup", "Test the microphone, the key and the first dictation again.") { mut v => button(mut v, p, "again", "Start setup", .Quiet, .RunSetup) }
         .BarStays => toggle_row(mut v, p, "Always show the bar", "Select the bar to start a dictation. You can also drag it to another place.", bar.stays,
@@ -140,7 +141,7 @@ fn draw_key_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
             menu_row(s, mut v, p, one, "Dictation key", "Hold it to talk. Press it two times to talk without the key. Esc cancels.", key_label(keys.key), all, 4)
             if s.settings_page.key is .Failed {
                 v.row("problem", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    para(mut v, "text", "Windows does not give the key to Moustache.", p.warn, plain(14.5))
+                    para(mut v, "text", "${moustache.SYSTEM} does not give the key to Moustache.", p.warn, plain(14.5))
                     button(mut v, p, "retry", "Try again", .Quiet, .RetryKey)
                 }
             }
@@ -202,11 +203,11 @@ fn draw_speech_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) 
     let speech = s.settings.speech.clone()
     match one {
         .Microphone => {
-            let all: Vec<Choice> = [Choice { key: "default", label: "Windows default", is_chosen: speech.microphone is .None, msg: s.with_microphone(.None) }]
+            let all: Vec<Choice> = [Choice { key: "default", label: moustache.DEFAULT_MICROPHONE.clone(), is_chosen: speech.microphone is .None, msg: s.with_microphone(.None) }]
             for name in s.settings_page.microphones {
                 all.push(Choice { key: "device $name", label: name.clone(), is_chosen: speech.microphone == .Some(name.clone()), msg: s.with_microphone(.Some(name.clone())) })
             }
-            menu_row(s, mut v, p, one, "Microphone", "", speech.microphone.clone() ?? "Windows default", all, 1)
+            menu_row(s, mut v, p, one, "Microphone", "", speech.microphone.clone() ?? moustache.DEFAULT_MICROPHONE.clone(), all, 1)
             v.row("test", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
                 button(mut v, p, "test", if s.settings_page.is_testing { "Stop the test" } else { "Test the microphone" }, .Quiet, .TestMicrophone)
                 if s.settings_page.is_testing {
@@ -357,9 +358,11 @@ fn draw_help(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
             button(mut v, p, "copy", "Copy diagnostics", .Quiet, .Do(.CopyDiagnostics))
         }
         .DataFolder => setting(mut v, p, "Data folder", "All data is in one folder on this computer.") { mut v => button(mut v, p, "open", "Open the folder", .Quiet, .Do(.OpenDataFolder)) }
-        .Uninstall => setting(mut v, p, "Remove Moustache", "Windows shows the list of applications. Your data stays until you delete the folder.") { mut v =>
+        .Uninstall => if moustache.ON_MAC { setting(mut v, p, "Remove Moustache", "Quit Moustache, and move it from Applications to the Trash. Your data stays until you delete the folder.") { mut v =>
+            button(mut v, p, "open", "Open Applications", .Quiet, .Do(.OpenWindowsApps))
+        } } else { setting(mut v, p, "Remove Moustache", "Windows shows the list of applications. Your data stays until you delete the folder.") { mut v =>
             button(mut v, p, "open", "Open Windows settings", .Quiet, .Do(.OpenWindowsApps))
-        }
+        } }
         _ => draw_report(s, mut v, p)
     }
 }

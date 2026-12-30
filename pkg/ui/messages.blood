@@ -126,6 +126,8 @@ pub enum Msg {
     ToggleMenu(Setting)
     StartWithWindows
     RetryKey
+    /// Asks macOS for a permission.
+    Allow(moustache.ui.Permission)
     TestMicrophone
     EditVoice(moustache.store.VoiceId)
     EditVoiceName(str)
@@ -189,6 +191,7 @@ pub enum Msg {
     Voices(Vec<moustache.store.Voice>)
     StartsWithWindows(bool)
     KeyIs(KeyState)
+    AccessIs(Option<moustache.ui.Access>)
     InstalledAre(moustache.ui.Installed)
     ConnectionIs(moustache.ui.Connection)
     DownloadIs(moustache.ui.Download)
@@ -273,6 +276,8 @@ pub enum Request {
     CancelVoiceTest
     StartWithWindows
     RetryKey
+    /// Asks macOS for a permission.
+    Allow(moustache.ui.Permission)
     DeleteModel(ModelPart)
     AddLanguage(str)
     ConnectClaude

@@ -43,6 +43,8 @@ priv fn run_without_end(text: str) -> Option<CrashRecord> {
 }
 
 priv fn windows_record() -> Option<CrashRecord> needs { std.sys.Process } {
+    // The reports of macOS are in a folder that Moustache does not read. The file of the last run is enough.
+    if moustache.ON_MAC { return .None }
     let command = std.sys.command("wevtutil.exe")
     for a in ["qe", "Application", "/q:$CRASH_QUERY", "/c:1", "/rd:true", "/f:xml"] { command.args.push(a.clone()) }
     command.timeout_ns = CRASH_TIME_NS
@@ -75,10 +77,10 @@ priv fn between_marks(text: str, before: str, after: str) -> Option<str> {
 
 /// One line for the diagnostics. Without a record of Windows, `code` is the last step of Moustache.
 pub fn CrashRecord.line(c: CrashRecord) -> str {
-    if c.part.is_empty() { return "Last crash: started ${c.at}, version ${c.version}, last step: ${c.code}, no record in Windows" }
+    if c.part.is_empty() { return "Last crash: started ${c.at}, version ${c.version}, last step: ${c.code}, no record in ${moustache.SYSTEM}" }
     "Last crash: ${c.at}, version ${c.version}, in ${c.part}, code ${c.code}, offset ${c.offset}"
 }
 
 pub fn CrashRecord.summary(c: CrashRecord) -> str {
-    if c.part.is_empty() { "Moustache ended without its last steps, and Windows has no record of a fault." } else { "Windows recorded a fault in ${c.part}." }
+    if c.part.is_empty() { "Moustache ended without its last steps, and ${moustache.SYSTEM} has no record of a fault." } else { "${moustache.SYSTEM} recorded a fault in ${c.part}." }
 }

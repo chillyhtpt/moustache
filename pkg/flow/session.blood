@@ -554,7 +554,7 @@ priv fn Session.elapse_job(mut s: Session, id: u64, turn: u64, mut out: Vec<Effe
             out.push(.Abort(id))
             s.finish_part(id, part, .Err(.TooSlow), mut out)
         },
-        .Pasting | .Copying => s.fail_job("Windows did not confirm the paste.", .Retry, mut out),
+        .Pasting | .Copying => s.fail_job("${moustache.SYSTEM} did not confirm the paste.", .Retry, mut out),
         .Waiting | .Ready => {}
     }
 }
@@ -621,7 +621,7 @@ priv fn whole_ms(d: std.time.Duration) -> u64 { if d.ns < 0 { 0 } else { d.ns.to
 priv fn microphone_message(error: moustache.AudioError) -> str {
     match error {
         .NoDevice => "No microphone is connected.",
-        .AccessDenied => "Windows does not let Moustache use the microphone.",
+        .AccessDenied => "${moustache.SYSTEM} does not let Moustache use the microphone.",
         .DeviceLost => "The microphone disconnected.",
         .Unsupported | .Failed(_) => "The microphone did not start.",
     }
