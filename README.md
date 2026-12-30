@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/chillyhtpt/moustache.svg)](https://bloodpkg.org/pkg/chillyhtpt/moustache/)
+
 <div align="center">
 
 <img src="docs/assets/banner.svg" alt="Moustache. You talk. It types. On your own computer." width="100%" />
