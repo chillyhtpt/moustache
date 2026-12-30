@@ -2,8 +2,13 @@
 /// Moustache uses nothing from the network before the signature is correct.
 namespace moustache.platform
 
-/// This address always gives the newest release.
-pub const UPDATE_ADDRESS: str = "https://github.com/chillyhtpt/moustache/releases/latest/download/moustache.txt"
+/// This address always gives the newest release. The Mac has its own list, so the list of Windows never changes for it.
+pub const UPDATE_ADDRESS: str = if std.os.target() is .MacOs { MAC_LIST } else { WINDOWS_LIST }
+pub const WINDOWS_LIST: str = "https://github.com/chillyhtpt/moustache/releases/latest/download/moustache.txt"
+pub const MAC_LIST: str = "https://github.com/chillyhtpt/moustache/releases/latest/download/moustache-mac.txt"
+
+/// The one file in the list of the Mac: the complete application.
+pub const MAC_PACKAGE: str = "Moustache.app.tar"
 
 /// The public ECDSA P-256 key of the release workflow: x and y. The private key is a secret of the repository.
 priv const UPDATE_KEY: str = "fc0a6f242a2058fd63dfdb90d765bed36dc5c178738072a6963986f8b97e1c9bb5d6c46526a32f84d6e40def6755bc49c333998e1361235c52b8939e8f7b5010"

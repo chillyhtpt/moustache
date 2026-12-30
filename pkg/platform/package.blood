@@ -1,5 +1,6 @@
 /// `moustache.platform`: the keyboard, the sound, the clipboard, the notification area and the network of
 /// Windows, written in Blood without C files. `memcpy` copies between the memory of Windows and Blood values.
+/// macOS needs Objective-C for its frameworks: see the files in `mac`, and "macOS" in docs/DESIGN.md.
 /// The rules are pure functions and run in tests on each operating system.
 Package {
     name: "moustache.platform"
@@ -19,9 +20,15 @@ Package {
             "LCIDToLocaleName", "CreatePipe", "CreateProcessW", "WriteFile", "ReadFile", "PeekNamedPipe", "WinHttp*", "BCrypt*", "LoadLibraryExW", "CommDlgExtendedError",
         ]
         windows: Link { libs: ["user32", "kernel32", "ole32", "advapi32", "winhttp", "bcrypt", "shell32", "wtsapi32", "comdlg32"] }
+        macos: Link {
+            c_sources: ["mac/system.m", "mac/keys.m", "mac/desktop.m", "mac/sound.m", "mac/network.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "CoreFoundation", "CoreGraphics", "CoreMedia", "Foundation", "IOKit", "Security", "ServiceManagement", "UniformTypeIdentifiers"]
+        }
     }
     batches: [
-        Batch { name: "platform", include: ["pkg/platform/*.blood", "pkg/platform/win/*.blood", "pkg/platform/posix/*.blood"], exclude: ["pkg/platform/*_tests.blood"] }
+        Batch { name: "platform", include: ["pkg/platform/*.blood", "pkg/platform/win/*.blood", "pkg/platform/posix/*.blood", "pkg/platform/mac/*.blood"], exclude: ["pkg/platform/*_tests.blood"] }
         Batch { name: "probe", include: ["pkg/platform/probe/*.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/platform/*_tests.blood"] }
     ]

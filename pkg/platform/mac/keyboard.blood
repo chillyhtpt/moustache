@@ -1,0 +1,125 @@
+/// The dictation key on the Mac: an event tap on its own thread. The tap asks `KeyFilter`, as on Windows.
+namespace moustache.platform
+
+/// What the thread of the tap uses.
+priv linear struct MacKeyState { filter: KeyFilter, notes: std.sync.Sink<KeyNote> }
+
+@target(os: "macos")
+pub shareable extern service MacKeyEntries {
+    @c_symbol("moustache_platform_mac_key") fn rule() -> std.ffi.CFn<fn(u64, u32, u32, u32) -> i32>
+    @c_symbol("moustache_platform_mac_key_news") fn news() -> std.ffi.CFn<fn(u64, u32)>
+}
+
+/// 1 when no other program gets the key.
+@c_fn("moustache_platform_mac_key")
+pub fn mac_key_rule(state: u64, key: u32, down: u32, shift: u32) -> i32 {
+    if !(std.os.target() is .MacOs) { return 0 }
+    provide { MacSystem } {
+        let ticks = MacSystem.ticks()
+        let path = std.hot.try_with_box_mut<MacKeyState, KeyPath>(state) { mut s => take_mac_key(mut s, key, down != 0, shift != 0, ticks) } ?? KeyPath.Pass
+        if path is .Swallow { 1 } else { 0 }
+    }
+}
+
+@c_fn("moustache_platform_mac_key_news")
+pub fn mac_key_news(state: u64, signal: u32) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { MacSystem } {
+        let note = KeyNote { signal: if signal == 0 { .Resumed } else { .Lost }, ticks: MacSystem.ticks() }
+        let _ = std.hot.try_with_box_mut<MacKeyState, ()>(state) { mut s =>
+            let options = s.filter.options
+            s.filter.configure(options)
+            let _ = s.notes.send(note)
+        }
+    }
+}
+
+priv fn take_mac_key(mut s: MacKeyState, key: u32, down: bool, shift: bool, ticks: u32) -> KeyPath {
+    let number = filter_key(s.filter.options.key, key)
+    if number == 0 { return .Pass }
+    let raw = RawKey { key: number, scan: 0, flags: 0, tag: 0, motion: if down { .Down } else { .Up } }
+    let decision = s.filter.handle(raw) { shift }
+    if decision.report is .Some(report) { let _ = s.notes.send(KeyNote { signal: signal_of(report), ticks }) }
+    decision.path
+}
+
+priv fn takes_caps(options: KeyOptions) -> u32 { if options.key is .CapsLock { 1 } else { 0 } }
+
+/// The state of the tap. 0 when it does not run.
+@derive(Copy)
+priv struct MacKeySlot { state: u64 = 0 }
+
+pub layer Keyboard.Mac(): Keyboard needs { MacSystem, MacKeys, MacKeyEntries, std.sys.Clock } {
+    let notes: std.sync.Channel<KeyNote> = new_key_notes()
+    defer release_key_notes(move notes)
+    let running: std.sync.Mutex<MacKeySlot> = std.sync.Mutex.new(MacKeySlot {})
+    defer stop_mac_keys(running)
+
+    fn start(options: KeyOptions) fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        // A tap that macOS turned off must open again.
+        let state = running.with { r => r.state }
+        if state != 0 && MacKeys.work() == 1 {
+            let _ = std.hot.try_with_box_mut<MacKeyState, ()>(state) { mut s => s.filter.configure(options) }
+            MacKeys.change(takes_caps(options))
+            return
+        }
+        stop_mac_keys(running)
+        let opened = open_mac_keys(options, notes.sink())?
+        running.with { mut r => r.state = opened }
+    }
+    fn next(wait: std.time.Duration) -> Option<KeyEvent> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let .Ok(note) = notes.recv_timeout(std.num.max(wait.ns, 0).to_u64()) else { return .None }
+        let now = std.time.Instant { ns: std.sys.Clock.now() }
+        .Some(KeyEvent { signal: note.signal, at: event_time(now, MacSystem.ticks(), note.ticks) })
+    }
+    fn tap_caps_lock() fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        check_result(MacKeys.tap_caps())?
+    }
+    fn stop() { stop_mac_keys(running) }
+}
+
+priv fn open_mac_keys(options: KeyOptions, move notes: std.sync.Sink<KeyNote>) -> u64 needs { MacKeys, MacKeyEntries } fails { SystemError } {
+    let state = match move std.hot.try_box_new_shared<MacKeyState>(MacKeyState { filter: KeyFilter.new(options, Modifiers {}), notes: move notes }) {
+        .Ok(handle) => handle,
+        .Err(back) => {
+            release_mac_keys(move back)
+            fail .Windows { code: NO_MEMORY }
+        },
+    }
+    if !(std.os.target() is .MacOs) {
+        let _ = free_mac_keys(state)
+        fail .Unsupported
+    }
+    let code = MacKeys.start(MacKeyEntries.rule().raw(), MacKeyEntries.news().raw(), state, takes_caps(options))
+    if code < 0 {
+        let _ = free_mac_keys(state)
+        fail .Windows { code }
+    }
+    state
+}
+
+priv fn stop_mac_keys(running: std.sync.Mutex<MacKeySlot>) needs { MacKeys } {
+    let state = running.with { mut r =>
+        let old = r.state
+        r.state = 0
+        old
+    }
+    if state == 0 || !(std.os.target() is .MacOs) { return }
+    // The thread of the tap ends here, so nothing uses the state after this.
+    MacKeys.stop()
+    let _ = free_mac_keys(state)
+}
+
+priv fn free_mac_keys(state: u64) -> bool {
+    let .Some(owned) = std.hot.try_box_into_inner<MacKeyState>(state) else { return false }
+    release_mac_keys(move owned)
+    true
+}
+
+priv fn release_mac_keys(move owned: MacKeyState) {
+    let MacKeyState { filter: _, notes } = move owned
+    std.sync.Sink.release(move notes)
+}

@@ -1,0 +1,303 @@
+/// The other services on the Mac: permissions, start at login, one copy, folders, the menu bar, the clipboard,
+/// file windows, programs, downloads and the checks of an update.
+namespace moustache.platform
+
+pub layer Permissions.Mac(): Permissions needs { MacSystem } {
+    fn state() -> Option<MacAccess> {
+        if !(std.os.target() is .MacOs) { return .None }
+        .Some(MacAccess {
+            microphone: allowed_from(MacSystem.access(MacPermission.Microphone.number()))
+            other_apps: allowed_from(MacSystem.access(MacPermission.OtherApps.number()))
+            keyboard: allowed_from(MacSystem.access(MacPermission.Keyboard.number()))
+        })
+    }
+    fn ask(what: MacPermission) { if std.os.target() is .MacOs { MacSystem.ask(what.number()) } }
+}
+
+priv fn allowed_from(answer: i32) -> Allowed { match answer { 0 => .NotAsked, 1 => .Yes, _ => .No } }
+
+/// The number of processors that work now.
+pub fn mac_processors() -> u64 needs { MacSystem } { if std.os.target() is .MacOs { MacSystem.processors() } else { 4 } }
+
+/// Whether macOS itself started Moustache at login.
+pub fn is_login_start() -> bool needs { MacSystem } { std.os.target() is .MacOs && MacSystem.from_login() == 1 }
+
+pub layer DataFolders.Mac(): DataFolders needs { MacSystem } {
+    fn find() -> Folders fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let bytes = text_room()
+        let count = MacSystem.data_folder(mut bytes)
+        if count <= 0 { fail .Windows { code: NOT_FOUND } }
+        Folders.in_library(given_text(bytes, count))
+    }
+}
+
+pub layer UserLanguages.Mac(): UserLanguages needs { MacSystem } {
+    fn list() -> Vec<str> {
+        if !(std.os.target() is .MacOs) { return [] }
+        let bytes = text_room()
+        let count = MacSystem.languages(mut bytes)
+        lines_of(given_text(bytes, count))
+    }
+}
+
+/// The file with the lock of the first copy, in the data folder.
+priv const LOCK_FILE: str = "running.lock"
+
+pub layer SingleInstance.Mac(): SingleInstance needs { MacSystem, MacDesktop, DataFolders, std.sys.Clock, std.sys.Fs } {
+    fn ask_to_end() { if std.os.target() is .MacOs { MacDesktop.tell_first(1) } }
+    fn claim() -> Copies fails { SystemError } {
+        if lock_mac()? is .First { return .First }
+        if std.os.target() is .MacOs { MacDesktop.tell_first(0) }
+        .Second
+    }
+    fn take_over(wait: std.time.Duration) -> Copies fails { SystemError } {
+        let start = std.sys.Clock.now()
+        loop {
+            if lock_mac()? is .First { return .First }
+            if std.sys.Clock.now() - start >= std.num.max(wait.ns, 0).to_u64() { return .Second }
+            std.time.sleep(std.time.millis(50))
+        }
+    }
+}
+
+priv fn lock_mac() -> Copies needs { MacSystem, DataFolders, std.sys.Fs } fails { SystemError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let folder = DataFolders.find()?.root
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let answer = MacSystem.lock(std.bytes.of_str("$folder/$LOCK_FILE"))
+    check_result(answer)?
+    if answer == 1 { .First } else { .Second }
+}
+
+pub layer Startup.Mac(): Startup needs { MacSystem } {
+    fn setting() -> StartWithWindows fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        if MacSystem.login_item() == 1 { .On } else { .Off }
+    }
+    fn set(to: StartWithWindows) fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        check_result(MacSystem.set_login_item(match to { .On => 1, .Off => 0 }))?
+    }
+}
+
+pub layer Appearance.Mac(): Appearance needs { MacSystem } {
+    fn colors() -> AppColors fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        if MacSystem.is_dark() == 1 { .Dark } else { .Light }
+    }
+    /// The icon of the application bundle is enough.
+    fn give_icon(_title: str, _png: [u8]) -> bool { true }
+    /// The window of `ui` has no title bar on the Mac, and keeps the three buttons of macOS.
+    fn take_frame(_title: str) -> bool { true }
+    fn act(title: str, action: FrameAction) {
+        if std.os.target() is .MacOs { MacSystem.window(std.bytes.of_str(title), match action { .Minimize => 0, .Maximize => 1, .Show => 2 }) }
+    }
+}
+
+/// With a window Moustache is in the Dock. Without one it is only in the menu bar. Call this on the main thread.
+pub fn show_in_dock(visible: bool) needs { MacDesktop } { if std.os.target() is .MacOs { MacDesktop.dock(if visible { 1 } else { 0 }) } }
+
+pub layer NotificationArea.Mac(): NotificationArea needs { MacDesktop, std.sys.Clock } {
+    fn show(look: TrayLook) fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        check_result(MacDesktop.tray_show(look.icon, std.bytes.of_str(look.tip), std.bytes.of_str(menu_text(look.menu))))?
+    }
+    fn next(wait: std.time.Duration) -> Option<TrayEvent> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let event = tray_event(MacDesktop.tray_next())
+        if event is .None && wait.ns > 0 {
+            std.time.sleep(wait)
+            return tray_event(MacDesktop.tray_next())
+        }
+        event
+    }
+    fn hide() { if std.os.target() is .MacOs { MacDesktop.tray_hide() } }
+}
+
+pub layer FileDialogs.Mac(): FileDialogs needs { MacDesktop } {
+    fn choose_file(kind: FileKind) -> Option<str> fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let bytes = text_room()
+        let count = MacDesktop.choose_file(match kind { .Recording => 0, .TermList => 1 }, mut bytes)
+        chosen_path(bytes, count)?
+    }
+    fn place_for(name: str) -> Option<str> fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let bytes = text_room()
+        let count = MacDesktop.new_file(std.bytes.of_str(name), mut bytes)
+        chosen_path(bytes, count)?
+    }
+}
+
+/// An empty answer means that the user cancelled.
+priv fn chosen_path(bytes: [u8], count: i64) -> Option<str> fails { SystemError } {
+    if count < 0 { fail .Windows { code: count.to_i32() } }
+    if count == 0 { .None } else { .Some(given_text(bytes, count)) }
+}
+
+pub layer Programs.Mac(): Programs needs { MacSystem } {
+    /// `path` is an application or a folder. An application with arguments starts as a new copy.
+    fn start(path: str, arguments: str) fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        check_result(MacSystem.open(std.bytes.of_str(path), std.bytes.of_str(arguments)))?
+    }
+    /// The application bundle has the libraries, and macOS loads them at the start.
+    fn use_libraries(_folder: str) {}
+    /// macOS reads the version from the bundle.
+    fn tell_version(_version: str) {}
+    fn end_now() { if std.os.target() is .MacOs { MacSystem.end_now() } }
+}
+
+// The clipboard and the front application.
+
+pub layer moustache.Desktop.Mac(): moustache.Desktop needs { MacSystem, MacDesktop, std.sys.Clock } {
+    fn target() -> moustache.Target fails { moustache.DesktopError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let bytes = text_room()
+        let count = MacDesktop.front(mut bytes)
+        front_of(given_text(bytes, count), MacDesktop.own_process()) ?? fail .NoTarget
+    }
+    fn paste(target: moustache.Target, text: str, earlier: moustache.EarlierClipboard) fails { moustache.DesktopError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        // Without the permission macOS gives no keys to other applications, as an administrator program on Windows.
+        let privilege: Privilege = if MacSystem.access(MacPermission.OtherApps.number()) == 1 { .Normal } else { .Elevated }
+        let way = paste_way(bring_to_front(target.window), privilege)
+        if way is .CopyOnly(reason) {
+            copy_on_mac(text)?
+            fail reason
+        }
+        provide { PasteBoard.Mac } { paste_and_restore(wide(text), earlier)? }
+    }
+    fn press_enter(target: moustache.Target) fails { moustache.DesktopError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        if MacDesktop.front_process().to_i64() != target.window.to_i64() { fail .NoTarget }
+        if MacDesktop.press(MAC_RETURN, 0) < 0 { fail .ElevatedTarget }
+    }
+    fn copy(text: str) fails { moustache.DesktopError } { copy_on_mac(text)? }
+}
+
+priv fn copy_on_mac(text: str) needs { MacDesktop } fails { moustache.DesktopError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    if MacDesktop.set_clipboard(std.bytes.of_str(text)) < 0 { fail .ClipboardBusy }
+}
+
+/// Gives the focus back to the application where the user started to talk.
+priv fn bring_to_front(process: u64) -> FocusResult needs { MacDesktop, std.sys.Clock } {
+    if !(std.os.target() is .MacOs) || process == 0 { return .Lost }
+    if MacDesktop.front_process().to_i64() == process.to_i64() { return .OnTarget }
+    if MacDesktop.bring(process.to_i32()) == 0 { return .Lost }
+    for _ in 0..30 {
+        std.time.sleep(std.time.millis(10))
+        if MacDesktop.front_process().to_i64() == process.to_i64() { return .OnTarget }
+    }
+    .Lost
+}
+
+layer PasteBoard.Mac(): PasteBoard needs { MacDesktop } {
+    fn read() -> Option<Vec<u16>> fails { moustache.DesktopError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let bytes = text_room()
+        let count = MacDesktop.clipboard(mut bytes)
+        if count < 0 { return .None }
+        if count.to_u64() > bytes.len() {
+            bytes = Vec.filled<u8>(count.to_u64(), 0)
+            count = MacDesktop.clipboard(mut bytes)
+            // Another application changed the clipboard in this moment.
+            if count < 0 || count.to_u64() > bytes.len() { return .None }
+        }
+        .Some(wide(given_text(bytes, count)))
+    }
+    fn write(units: [u16]) -> u32 fails { moustache.DesktopError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let number = MacDesktop.set_clipboard(std.bytes.of_str(text_of(units)))
+        if number < 0 { fail .ClipboardBusy }
+        (number & 0x7FFF_FFFF).to_u32()
+    }
+    fn number() -> u32 { if std.os.target() is .MacOs { (MacDesktop.clipboard_number() & 0x7FFF_FFFF).to_u32() } else { 0 } }
+    /// Presses Cmd+V.
+    fn press() fails { moustache.DesktopError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        if MacDesktop.press(MAC_V, 1) < 0 { fail .ElevatedTarget }
+    }
+}
+
+// Downloads and the checks of an update.
+
+/// The handle of one download or of one hash. 0 when there is none.
+@derive(Copy)
+priv struct MacHandle { raw: u64 = 0 }
+
+/// 1 MB
+priv const MAC_READ_SIZE: u64 = 1_048_576
+
+pub layer moustache.Fetch.Mac(): moustache.Fetch needs { MacNetwork } {
+    let slot: std.sync.Mutex<MacHandle> = std.sync.Mutex.new(MacHandle {})
+    defer close_mac_download(slot)
+
+    fn open(url: str, from: u64) -> u64 fails { moustache.FetchError } {
+        close_mac_download(slot)
+        if !(std.os.target() is .MacOs) { fail .Failed { code: NOT_IMPLEMENTED } }
+        // The same rules for an address as on Windows.
+        let _ = HttpsAddress.of(url)?
+        let handle: u64 = 0
+        let status: u32 = 0
+        let code = MacNetwork.open(std.bytes.of_str(url), from, mut handle, mut status)
+        if code < 0 { fail mac_http_error(code) }
+        slot.with { mut s => s.raw = handle }
+        body_start(status.to_u64(), from)?
+    }
+    fn read(mut out: Vec<u8>) -> u64 fails { moustache.FetchError } {
+        if !(std.os.target() is .MacOs) { fail .Failed { code: NOT_IMPLEMENTED } }
+        let handle = slot.with { s => s.raw }
+        if handle == 0 { fail .Interrupted }
+        let piece = Vec.filled<u8>(MAC_READ_SIZE, 0)
+        let count = MacNetwork.read(handle, mut piece)
+        if count < 0 { fail mac_http_error(count.to_i32()) }
+        piece.truncate(count.to_u64())
+        out.append_move(piece)
+        count.to_u64()
+    }
+    fn close() { close_mac_download(slot) }
+}
+
+priv fn close_mac_download(slot: std.sync.Mutex<MacHandle>) needs { MacNetwork } {
+    let handle = slot.with { mut s => take_handle(mut s) }
+    if handle != 0 && std.os.target() is .MacOs { MacNetwork.close(handle) }
+}
+
+priv fn take_handle(mut h: MacHandle) -> u64 {
+    let old = h.raw
+    h.raw = 0
+    old
+}
+
+pub layer moustache.Sha256.Mac(): moustache.Sha256 needs { MacSystem } {
+    let slot: std.sync.Mutex<MacHandle> = std.sync.Mutex.new(MacHandle {})
+    defer drop_mac_hash(slot)
+
+    fn begin() {
+        let _ = end_mac_hash(slot)
+        if std.os.target() is .MacOs { slot.with { mut s => s.raw = MacSystem.hash_begin() } }
+    }
+    fn add(bytes: [u8]) { if std.os.target() is .MacOs && !bytes.is_empty() { slot.with { s => MacSystem.hash_add(s.raw, bytes) } } }
+    fn finish() -> str { end_mac_hash(slot) }
+}
+
+priv fn drop_mac_hash(slot: std.sync.Mutex<MacHandle>) needs { MacSystem } { let _ = end_mac_hash(slot) }
+
+/// Empty without a hash.
+priv fn end_mac_hash(slot: std.sync.Mutex<MacHandle>) -> str needs { MacSystem } {
+    let handle = slot.with { mut s => take_handle(mut s) }
+    if handle == 0 || !(std.os.target() is .MacOs) { return "" }
+    let hash = Vec.filled<u8>(32, 0)
+    if MacSystem.hash_end(handle, mut hash) < 0 { "" } else { hex_of(hash) }
+}
+
+pub layer Signature.Mac(): Signature needs { MacSystem } {
+    fn is_valid(bytes: [u8], signature: [u8]) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        let key = std.text.from_hex(UPDATE_KEY) catch { std.Malformed { .. } => return false }
+        MacSystem.is_signed(bytes, key, signature) == 1
+    }
+}

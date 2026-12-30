@@ -161,7 +161,8 @@ priv const DOMAINS: [Place; 15] = [
     Place { name: "gitlab.com", activity: .Code },
 ]
 
-priv const PROGRAMS: [Place; 30] = [
+/// The last ones are applications of the Mac. `program_of` in `moustache.platform` gives them these names.
+priv const PROGRAMS: [Place; 39] = [
     Place { name: "slack.exe", activity: .WorkChat },
     Place { name: "teams.exe", activity: .WorkChat },
     Place { name: "ms-teams.exe", activity: .WorkChat },
@@ -192,4 +193,13 @@ priv const PROGRAMS: [Place; 30] = [
     Place { name: "powershell.exe", activity: .Code },
     Place { name: "pwsh.exe", activity: .Code },
     Place { name: "conhost.exe", activity: .Code },
+    Place { name: "mail.exe", activity: .Email },
+    Place { name: "messages.exe", activity: .WorkChat },
+    Place { name: "notes.exe", activity: .Notes },
+    Place { name: "textedit.exe", activity: .Notes },
+    Place { name: "pages.exe", activity: .Notes },
+    Place { name: "xcode.exe", activity: .Code },
+    Place { name: "terminal.exe", activity: .Code },
+    Place { name: "iterm.exe", activity: .Code },
+    Place { name: "warp.exe", activity: .Code },
 ]

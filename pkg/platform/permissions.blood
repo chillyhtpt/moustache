@@ -1,0 +1,35 @@
+/// What the user must allow before Moustache works. Only macOS asks for this.
+namespace moustache.platform
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum MacPermission {
+    Microphone
+    /// The control of other applications: Moustache pastes the words, and takes the dictation key.
+    OtherApps
+    /// The keyboard itself: only with this Moustache sees the release of Caps Lock.
+    Keyboard
+    /// The sound of other applications, for the notes of an online meeting. macOS does not tell whether it is allowed.
+    SystemSound
+}
+
+pub fn MacPermission.number(p: MacPermission) -> u32 { match p { .Microphone => 0, .OtherApps => 1, .Keyboard => 2, .SystemSound => 3 } }
+
+@derive(Copy, Eq, Show)
+pub enum Allowed { NotAsked, Yes, No }
+
+/// The answers of macOS.
+@derive(Copy, Eq, Show)
+pub struct MacAccess { pub microphone: Allowed = .NotAsked, pub other_apps: Allowed = .NotAsked, pub keyboard: Allowed = .NotAsked }
+
+pub shareable service Permissions {
+    /// `None` on a computer that does not ask.
+    fn state() -> Option<MacAccess>
+    /// Shows the question of macOS, or opens its settings when it does not ask again.
+    fn ask(what: MacPermission)
+}
+
+/// Windows and Linux.
+pub layer Permissions.None: Permissions {
+    fn state() -> Option<MacAccess> { .None }
+    fn ask(_what: MacPermission) {}
+}

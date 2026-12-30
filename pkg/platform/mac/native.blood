@@ -1,0 +1,97 @@
+/// The functions of the Objective-C files in this folder. Each of them does one thing, and the rules are in Blood.
+/// A code below zero is an error: an `OSStatus`, or one of the codes in `failure.blood`.
+namespace moustache.platform
+
+@target(os: "macos")
+pub shareable extern service MacSystem {
+    fn data_folder(mut out: [u8]) -> i64 = "moustache_platform_mac_data_folder"
+    fn processors() -> u64 = "moustache_platform_mac_processors"
+    fn ticks() -> u32 = "moustache_platform_mac_ticks"
+    fn languages(mut out: [u8]) -> i64 = "moustache_platform_mac_languages"
+    fn lock(path: [u8]) -> i32 = "moustache_platform_mac_lock"
+    fn unlock() = "moustache_platform_mac_unlock"
+    fn access(which: u32) -> i32 = "moustache_platform_mac_access"
+    fn ask(which: u32) = "moustache_platform_mac_ask"
+    fn login_item() -> i32 = "moustache_platform_mac_login_item"
+    fn set_login_item(on: u32) -> i32 = "moustache_platform_mac_set_login_item"
+    fn from_login() -> u32 = "moustache_platform_mac_from_login"
+    fn is_dark() -> u32 = "moustache_platform_mac_is_dark"
+    fn window(title: [u8], action: u32) = "moustache_platform_mac_window"
+    fn open(place: [u8], argument: [u8]) -> i32 = "moustache_platform_mac_open"
+    fn end_now() = "moustache_platform_mac_end_now"
+    fn hash_begin() -> u64 = "moustache_platform_mac_hash_begin"
+    fn hash_add(hash: u64, bytes: [u8]) = "moustache_platform_mac_hash_add"
+    fn hash_end(hash: u64, mut out: [u8]) -> i32 = "moustache_platform_mac_hash_end"
+    fn is_signed(bytes: [u8], key: [u8], signature: [u8]) -> u32 = "moustache_platform_mac_is_signed"
+}
+
+@target(os: "macos")
+pub shareable extern service MacKeys {
+    fn start(rule: u64, news: u64, state: u64, takes_caps: u32) -> i32 = "moustache_platform_mac_keys_start"
+    fn change(takes_caps: u32) = "moustache_platform_mac_keys_change"
+    fn work() -> u32 = "moustache_platform_mac_keys_work"
+    fn stop() = "moustache_platform_mac_keys_stop"
+    fn tap_caps() -> i32 = "moustache_platform_mac_tap_caps"
+}
+
+@target(os: "macos")
+pub shareable extern service MacDesktop {
+    fn front(mut out: [u8]) -> i64 = "moustache_platform_mac_front"
+    fn front_process() -> i32 = "moustache_platform_mac_front_process"
+    fn own_process() -> i32 = "moustache_platform_mac_own_process"
+    fn bring(process: i32) -> u32 = "moustache_platform_mac_bring"
+    fn windows(bundles: [u8], mut out: [u8]) -> i64 = "moustache_platform_mac_windows"
+    fn clipboard(mut out: [u8]) -> i64 = "moustache_platform_mac_clipboard"
+    fn set_clipboard(text: [u8]) -> i64 = "moustache_platform_mac_set_clipboard"
+    fn clipboard_number() -> i64 = "moustache_platform_mac_clipboard_number"
+    fn press(key: u32, command: u32) -> i32 = "moustache_platform_mac_press"
+    fn tray_show(png: [u8], tip: [u8], menu: [u8]) -> i32 = "moustache_platform_mac_tray_show"
+    fn tray_next() -> u32 = "moustache_platform_mac_tray_next"
+    fn tray_hide() = "moustache_platform_mac_tray_hide"
+    fn tell_first(end: u32) = "moustache_platform_mac_tell_first"
+    fn dock(visible: u32) = "moustache_platform_mac_dock"
+    fn choose_file(kind: u32, mut out: [u8]) -> i64 = "moustache_platform_mac_choose_file"
+    fn new_file(name: [u8], mut out: [u8]) -> i64 = "moustache_platform_mac_new_file"
+}
+
+@target(os: "macos")
+pub shareable extern service MacSound {
+    fn microphones(mut out: [u8]) -> i64 = "moustache_platform_mac_microphones"
+    fn wanted_device(source: u32, chosen: [u8]) -> u32 = "moustache_platform_mac_wanted_device"
+    fn muted(chosen: [u8]) -> i32 = "moustache_platform_mac_muted"
+    fn mute(chosen: [u8], muted: u32) -> i32 = "moustache_platform_mac_mute"
+    fn users(source: u32, mut out: [u8]) -> i64 = "moustache_platform_mac_sound_users"
+    fn open(source: u32, chosen: [u8], mut handle: u64) -> i32 = "moustache_platform_mac_sound_open"
+    fn read(handle: u64, mut out: [f32]) -> i64 = "moustache_platform_mac_sound_read"
+    fn close(handle: u64) = "moustache_platform_mac_sound_close"
+    fn open_media(path: [u8], mut handle: u64) -> i32 = "moustache_platform_mac_media_open"
+    fn read_media(handle: u64, mut out: [f32]) -> i64 = "moustache_platform_mac_media_read"
+    fn close_media(handle: u64) = "moustache_platform_mac_media_close"
+}
+
+@target(os: "macos")
+pub shareable extern service MacNetwork {
+    fn open(url: [u8], from: u64, mut handle: u64, mut status: u32) -> i32 = "moustache_platform_mac_fetch_open"
+    fn read(handle: u64, mut out: [u8]) -> i64 = "moustache_platform_mac_fetch_read"
+    fn close(handle: u64) = "moustache_platform_mac_fetch_close"
+}
+
+pub bundle NativeMac = { MacSystem, MacKeys, MacKeyEntries, MacDesktop, MacSound, MacNetwork }
+
+/// The first `count` bytes as text. An error of macOS gives an empty text.
+priv fn given_text(bytes: [u8], count: i64) -> str {
+    if count <= 0 { return "" }
+    std.text.from_utf8_lossy(bytes[0..std.num.min(count.to_u64(), bytes.len())])
+}
+
+/// Room for a list of windows or devices.
+priv const TEXT_ROOM: u64 = 65_536
+priv fn text_room() -> Vec<u8> { Vec.filled<u8>(TEXT_ROOM, 0) }
+
+priv fn lines_of(text: str) -> Vec<str> { [line.clone() for line in text.split("\n") if !line.is_empty()] }
+
+/// The two parts of a line with a tab.
+priv fn two_parts(line: str) -> Option<(str, str)> {
+    let tab = std.text.find(line, "\t") catch { NotFound => return .None }
+    .Some((line[0..tab].clone(), line[tab + 1..line.len()].clone()))
+}

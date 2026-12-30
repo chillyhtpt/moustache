@@ -1,0 +1,167 @@
+/// The rules of the Mac that need no macOS: names of keys and applications, folders and the sound of a line.
+namespace moustache.platform
+
+/// `root` is the folder "Application Support" of the user.
+pub fn Folders.in_library(library: str) -> Folders {
+    let root = "$library/$APP_ID"
+    Folders { models: "$root/models", data: "$root/data", recovery: "$root/recovery", root }
+}
+
+// Keys. The numbers are those of `HIToolbox/Events.h`.
+priv const MAC_CAPS_LOCK: u32 = 0x39
+priv const MAC_RIGHT_OPTION: u32 = 0x3D
+priv const MAC_RIGHT_COMMAND: u32 = 0x36
+priv const MAC_F13: u32 = 0x69
+priv const MAC_V: u32 = 0x09
+priv const MAC_RETURN: u32 = 0x24
+
+/// Each choice of Windows has one key on the Mac. A MacBook has no right Control, Scroll Lock or Insert.
+pub fn TriggerKey.mac_key(key: TriggerKey) -> u32 {
+    match key { .CapsLock => MAC_CAPS_LOCK, .RightCtrl => MAC_RIGHT_OPTION, .ScrollLock => MAC_RIGHT_COMMAND, .Insert => MAC_F13 }
+}
+
+/// The key for `KeyFilter`, which knows the numbers of Windows. 0 for a key without a rule.
+pub fn filter_key(trigger: TriggerKey, mac_key: u32) -> u32 {
+    if mac_key == trigger.mac_key() { return trigger.virtual_key() }
+    match mac_key {
+        0x35 => VK_ESCAPE,
+        0x38 => VK_LSHIFT,
+        0x3C => VK_RSHIFT,
+        _ => 0,
+    }
+}
+
+// Applications. The rules for calls and for the tone of a text use the names of the programs of Windows.
+priv struct MacApp { bundle: str, exe: str }
+priv const MAC_APPS: [MacApp; 45] = [
+    MacApp { bundle: "us.zoom.xos", exe: "zoom.exe" },
+    MacApp { bundle: "com.microsoft.teams2", exe: "ms-teams.exe" },
+    MacApp { bundle: "com.microsoft.teams", exe: "teams.exe" },
+    MacApp { bundle: "com.tinyspeck.slackmacgap", exe: "slack.exe" },
+    MacApp { bundle: "com.hnc.discord", exe: "discord.exe" },
+    MacApp { bundle: "cisco-systems.spark", exe: "ciscocollabhost.exe" },
+    MacApp { bundle: "com.webex.meetingmanager", exe: "webexmta.exe" },
+    MacApp { bundle: "com.google.chrome", exe: "chrome.exe" },
+    MacApp { bundle: "com.microsoft.edgemac", exe: "msedge.exe" },
+    MacApp { bundle: "org.mozilla.firefox", exe: "firefox.exe" },
+    MacApp { bundle: "com.brave.browser", exe: "brave.exe" },
+    MacApp { bundle: "com.operasoftware.opera", exe: "opera.exe" },
+    MacApp { bundle: "com.vivaldi.vivaldi", exe: "vivaldi.exe" },
+    MacApp { bundle: "company.thebrowser.browser", exe: "arc.exe" },
+    MacApp { bundle: "com.apple.safari", exe: "safari.exe" },
+    // The process of Safari that uses the microphone.
+    MacApp { bundle: "com.apple.webkit.gpu", exe: "safari.exe" },
+    MacApp { bundle: "com.spotify.client", exe: "spotify.exe" },
+    MacApp { bundle: "org.videolan.vlc", exe: "vlc.exe" },
+    MacApp { bundle: "com.apple.music", exe: "applemusic.exe" },
+    MacApp { bundle: "com.obsproject.obs-studio", exe: "obs64.exe" },
+    MacApp { bundle: "org.audacityteam.audacity", exe: "audacity.exe" },
+    MacApp { bundle: "net.whatsapp.whatsapp", exe: "whatsapp.exe" },
+    MacApp { bundle: "com.apple.mobilesms", exe: "messages.exe" },
+    MacApp { bundle: "ru.keepcoder.telegram", exe: "telegram.exe" },
+    MacApp { bundle: "org.whispersystems.signal-desktop", exe: "signal.exe" },
+    MacApp { bundle: "com.microsoft.outlook", exe: "outlook.exe" },
+    MacApp { bundle: "com.apple.mail", exe: "mail.exe" },
+    MacApp { bundle: "org.mozilla.thunderbird", exe: "thunderbird.exe" },
+    MacApp { bundle: "com.microsoft.word", exe: "winword.exe" },
+    MacApp { bundle: "notion.id", exe: "notion.exe" },
+    MacApp { bundle: "md.obsidian", exe: "obsidian.exe" },
+    MacApp { bundle: "com.microsoft.onenote.mac", exe: "onenote.exe" },
+    MacApp { bundle: "com.evernote.evernote", exe: "evernote.exe" },
+    MacApp { bundle: "com.apple.notes", exe: "notes.exe" },
+    MacApp { bundle: "com.apple.textedit", exe: "textedit.exe" },
+    MacApp { bundle: "com.apple.iwork.pages", exe: "pages.exe" },
+    MacApp { bundle: "com.microsoft.vscode", exe: "code.exe" },
+    MacApp { bundle: "com.exafunction.windsurf", exe: "windsurf.exe" },
+    MacApp { bundle: "com.jetbrains.intellij", exe: "idea64.exe" },
+    MacApp { bundle: "com.jetbrains.pycharm", exe: "pycharm64.exe" },
+    MacApp { bundle: "com.jetbrains.rider", exe: "rider64.exe" },
+    MacApp { bundle: "com.apple.dt.xcode", exe: "xcode.exe" },
+    MacApp { bundle: "com.apple.terminal", exe: "terminal.exe" },
+    MacApp { bundle: "com.googlecode.iterm2", exe: "iterm.exe" },
+    MacApp { bundle: "dev.warp.warp-stable", exe: "warp.exe" },
+]
+
+/// The program name for the rules. Helpers such as "com.google.Chrome.helper" belong to their application. `name` is the
+/// name that the user sees, and an unknown application keeps it.
+pub fn program_of(bundle: str, name: str) -> str {
+    let lower = std.text.ascii_lower_str(bundle)
+    for app in MAC_APPS { if lower == app.bundle || lower.starts_with("${app.bundle}.") { return app.exe.clone() } }
+    if name.is_empty() { lower } else { name.clone() }
+}
+
+/// The site in an address such as "https://meet.google.com/abc".
+pub fn site_of(address: str) -> Option<str> {
+    let start = std.text.find(address, "://") catch { NotFound => return .None }
+    if !address.starts_with("http") { return .None }
+    let rest = address[start + 3..address.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() { if "/?#:".contains(rest[i..i + 1]) {
+        end = i
+        break
+    } }
+    let host = rest[0..end].lower()
+    if host.contains(".") && !host.contains("@") { .Some(host) } else { .None }
+}
+
+/// The front application from the five lines of `MacDesktop.front`. `None` when it is Moustache or nothing.
+priv fn front_of(text: str, own: i32) -> Option<moustache.Target> {
+    let parts = [part.clone() for part in text.split("\n")]
+    if parts.len() != 5 { return .None }
+    let process = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if process == 0 || process == own.to_u64() { return .None }
+    let executable = program_of(parts[1], parts[2])
+    let domain: Option<str> = if is_browser(executable) { site_of(parts[4]) } else { .None }
+    if domain is .None { domain = browser_domain(executable, parts[3]) }
+    .Some(moustache.Target { window: process, executable, title: parts[3].clone(), domain })
+}
+
+/// The bundles of the applications that can show a call.
+priv fn call_bundles() -> str {
+    let out: Vec<str> = []
+    for bundle in ["us.zoom.xos", "com.microsoft.teams2", "com.microsoft.teams", "com.tinyspeck.slackmacgap", "com.hnc.Discord", "Cisco-Systems.Spark", "com.webex.meetingmanager", "com.google.Chrome", "com.microsoft.edgemac", "org.mozilla.firefox", "com.brave.Browser", "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "company.thebrowser.Browser", "com.apple.Safari"] { out.push(bundle.clone()) }
+    std.text.join(out, "\n")
+}
+
+/// The windows from the lines "bundle, tab, title".
+priv fn mac_windows_of(text: str) -> Vec<OpenWindow> {
+    let out: Vec<OpenWindow> = []
+    for line in lines_of(text) { if two_parts(line) is .Some((bundle, title)) { out.push(OpenWindow { executable: program_of(bundle, ""), title }) } }
+    out
+}
+
+/// The programs from the lines "process, tab, bundle".
+priv fn mac_users_of(text: str) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    for line in lines_of(text) {
+        let .Some((process, bundle)) = two_parts(line) else { continue }
+        let number = std.num.parse_u32(process) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        out.push((number, program_of(bundle, "")))
+    }
+    out
+}
+
+/// The menu for `MacDesktop.tray_show`.
+priv fn menu_text(menu: [TrayItem]) -> str {
+    let lines: Vec<str> = []
+    for item in menu { lines.push(match item { .Choice { id, text } => "$id\t$text", .Separator => "-" }) }
+    std.text.join(lines, "\n")
+}
+
+/// The first choice in the answer of `MacDesktop.tray_next`.
+priv const FIRST_CHOICE: u32 = 10
+
+priv fn tray_event(answer: u32) -> Option<TrayEvent> {
+    match answer { 0 => .None, 1 => .Some(.Open), 2 => .Some(.End), _ => if answer >= FIRST_CHOICE { .Some(.Chosen { id: answer - FIRST_CHOICE }) } else { .None } }
+}
+
+/// Names an error of `NSURLError`.
+priv fn mac_http_error(code: i32) -> moustache.FetchError {
+    match code {
+        // Timeout, unknown host, cannot connect, name not resolved, no internet.
+        -1_001 | -1_003 | -1_004 | -1_006 | -1_009 => .Offline,
+        // Connection lost, bad answer.
+        -1_005 | -1_011 => .Interrupted,
+        _ => .Failed { code },
+    }
+}

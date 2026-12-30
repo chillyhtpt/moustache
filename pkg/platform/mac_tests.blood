@@ -1,0 +1,170 @@
+/// The rules of the Mac on each operating system, and the services on a Mac.
+namespace moustache.platform
+
+test "the folders of the Mac are in the library of the user" {
+    let folders = Folders.in_library("/Users/a/Library/Application Support")
+    assert folders.root == "/Users/a/Library/Application Support/com.moustache.desktop"
+    assert folders.models == "${folders.root}/models"
+    assert folders.data == "${folders.root}/data"
+    assert folders.recovery == "${folders.root}/recovery"
+}
+
+test "each choice for the dictation key is another key of the Mac" {
+    let seen: Vec<u32> = []
+    for key in [TriggerKey.CapsLock, .RightCtrl, .ScrollLock, .Insert] {
+        assert !seen.contains(key.mac_key())
+        seen.push(key.mac_key())
+        assert filter_key(key, key.mac_key()) == key.virtual_key()
+    }
+    // Another key than the chosen one goes to the other programs.
+    assert filter_key(.CapsLock, MAC_RIGHT_OPTION) == 0
+    assert filter_key(.RightCtrl, MAC_CAPS_LOCK) == 0
+    assert filter_key(.CapsLock, 0x35) == VK_ESCAPE
+}
+
+test "the filter of Windows works with the keys of the Mac" {
+    let filter = KeyFilter.new(KeyOptions { key: .RightCtrl }, Modifiers {})
+    let raw = RawKey { key: filter_key(.RightCtrl, MAC_RIGHT_OPTION), scan: 0, flags: 0, tag: 0, motion: .Down }
+    assert filter.handle(raw) { false } == KeyDecision { path: .Swallow, report: .Some(.Down(.NotNeeded)) }
+    assert filter.handle(RawKey { motion: .Up, ..raw }) { false } == KeyDecision { path: .Swallow, report: .Some(.Up) }
+}
+
+test "Shift and Caps Lock together still change to capitals on the Mac" {
+    let filter = KeyFilter.new(KeyOptions {}, Modifiers {})
+    let shift = RawKey { key: filter_key(.CapsLock, 0x38), scan: 0, flags: 0, tag: 0, motion: .Down }
+    let caps = RawKey { key: filter_key(.CapsLock, MAC_CAPS_LOCK), ..shift }
+    assert filter.handle(shift) { true }.path is .Pass
+    assert filter.handle(caps) { true } == PASS
+}
+
+test "applications of the Mac get the names that the rules know" {
+    assert program_of("com.microsoft.teams2", "Microsoft Teams") == "ms-teams.exe"
+    assert program_of("com.google.Chrome.helper", "") == "chrome.exe"
+    assert program_of("com.apple.WebKit.GPU", "") == "safari.exe"
+    assert program_of("com.apple.mail", "Mail") == "mail.exe"
+    // This name only starts with the same letters.
+    assert program_of("com.apple.mailer", "Mailer") == "Mailer"
+    assert program_of("org.example.Editor", "Editor") == "Editor"
+    assert program_of("org.example.Editor", "") == "org.example.editor"
+}
+
+test "the site comes from a web address only" {
+    assert site_of("https://Meet.google.com/abc-defg?x=1") == .Some("meet.google.com")
+    assert site_of("https://example.com:8080/") == .Some("example.com")
+    assert site_of("file:///Users/a/notes.txt") == .None
+    assert site_of("https://localhost/") == .None
+    assert site_of("") == .None
+}
+
+test "the front application becomes the target" {
+    let target = front_of("412\ncom.google.Chrome\nGoogle Chrome\nWeekly - Google Docs\nhttps://docs.google.com/d/1", 10) ?? moustache.Target { window: 0, executable: "", title: "" }
+    assert target.window == 412
+    assert target.executable == "chrome.exe"
+    assert target.title == "Weekly - Google Docs"
+    assert target.domain == .Some("docs.google.com")
+    // The document of another application is not a site.
+    assert (front_of("5\ncom.apple.TextEdit\nTextEdit\na\nhttps://example.com", 10) ?? target).domain == .None
+    assert front_of("10\ncom.moustache.desktop\nMoustache\n\n", 10) is .None
+    assert front_of("", 10) is .None
+}
+
+test "a call in a browser of the Mac is found" {
+    let users = mac_users_of("77\tcom.google.Chrome.helper\n10\tcom.moustache.desktop\nbad\tx")
+    assert users.len() == 2
+    let windows = mac_windows_of("com.google.Chrome\tMeet - abc\ncom.apple.Safari\tNews")
+    assert windows.len() == 2
+    let user = MicrophoneUser { process: users[0].0, executable: users[0].1.clone(), titles: [windows[0].title.clone()] }
+    assert active_call([user], 10) == .Some("Google Meet")
+}
+
+test "the menu of the menu bar keeps its numbers" {
+    assert menu_text([.Choice { id: 1, text: "Open" }, .Separator, .Choice { id: 4, text: "Quit" }]) == "1\tOpen\n-\n4\tQuit"
+    assert tray_event(0) == .None
+    assert tray_event(1) == .Some(.Open)
+    assert tray_event(2) == .Some(.End)
+    assert tray_event(14) == .Some(.Chosen { id: 4 })
+    assert tray_event(5) == .None
+}
+
+test "the errors of macOS have the same names" {
+    assert mac_http_error(-1_009) == .Offline
+    assert mac_http_error(-1_005) == .Interrupted
+    assert mac_http_error(-1_000) == .Failed { code: -1_000 }
+}
+
+test "Windows and the Mac have their own list of a new version" {
+    assert WINDOWS_LIST == "https://github.com/chillyhtpt/moustache/releases/latest/download/moustache.txt"
+    assert MAC_LIST == "https://github.com/chillyhtpt/moustache/releases/latest/download/moustache-mac.txt"
+    assert UPDATE_ADDRESS == (if std.os.target() is .MacOs { MAC_LIST } else { WINDOWS_LIST })
+    assert is_file_name(MAC_PACKAGE)
+}
+
+@target(os: "linux", os: "windows")
+test "the services of the Mac need a Mac" {
+    provide { std.Unsafe } { provide { NativeMac, std.sys.Clock.Live, DataFolders.Mac, SoundDevices.Mac, Keyboard.Mac, Signature.Mac, Permissions.Mac, moustache.Desktop.Mac, moustache.Microphone.Mac, MeetingSound.Mac, CallProbe.Mac, Startup.Mac, NotificationArea.Mac, MediaFiles.Mac, moustache.Fetch.Mac, moustache.Sha256.Mac } {
+        assert (try DataFolders.find()) is .Err(.Unsupported)
+        assert (try SoundDevices.microphones()) is .Err(.Unsupported)
+        assert (try Keyboard.start(KeyOptions {})) is .Err(.Unsupported)
+        assert (try moustache.Desktop.target()) is .Err(.Unsupported)
+        assert (try moustache.Microphone.start()) is .Err(.Unsupported)
+        assert (try MeetingSound.start(.Online, .On)) is .Err(.Unsupported)
+        assert (try CallProbe.active_call()) is .Err(.Unsupported)
+        assert (try Startup.setting()) is .Err(.Unsupported)
+        assert (try NotificationArea.show(TrayLook { icon: [], tip: "", menu: [] })) is .Err(.Unsupported)
+        assert (try MediaFiles.decode("a.mp3")) is .Err(.NoDecoder)
+        assert (try moustache.Fetch.open("https://example.com/", 0)) is .Err(.Failed { .. })
+        assert Permissions.state() is .None
+        assert !Signature.is_valid([], [])
+        moustache.Sha256.begin()
+        assert moustache.Sha256.finish() == ""
+    } }
+}
+
+@target(os: "macos")
+test "macOS accepts the signature of the release workflow and no other" {
+    provide { std.Unsafe } { provide { NativeMac, Signature.Mac } {
+        assert read_signed(SIGNED)?.version == "3.0.1"
+        assert (try read_signed(SIGNED.replace("3.0.1", "3.0.2"))) == .Err(.NotTrusted)
+        assert (try read_signed(SIGNED.replace("bcff4f", "bcff4e"))) == .Err(.NotTrusted)
+    } }
+}
+
+@target(os: "macos")
+test "macOS makes a correct SHA-256" {
+    provide { std.Unsafe } { provide { NativeMac, moustache.Sha256.Mac } {
+        moustache.Sha256.begin()
+        moustache.Sha256.add(std.bytes.of_str("hel"))
+        moustache.Sha256.add(std.bytes.of_str("lo\n"))
+        assert moustache.Sha256.finish() == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+        assert moustache.Sha256.finish() == ""
+    } }
+}
+
+@target(os: "macos")
+test "macOS gives the folders, the languages and the permissions" {
+    provide { std.Unsafe } { provide { NativeMac, DataFolders.Mac, UserLanguages.Mac, Permissions.Mac } {
+        assert DataFolders.find()?.root.ends_with("/Library/Application Support/com.moustache.desktop")
+        assert !UserLanguages.list().is_empty()
+        assert Permissions.state() is .Some(_)
+        assert mac_processors() > 0
+    } }
+}
+
+@target(os: "macos")
+test "the clipboard of the Mac keeps a text with all kinds of characters" {
+    provide { std.Unsafe } { provide { NativeMac, PasteBoard.Mac } {
+        let before = PasteBoard.number()
+        let number = PasteBoard.write(wide("naïve café 日本 🎉"))?
+        assert number == PasteBoard.number()
+        assert number != before
+        assert text_of(PasteBoard.read()? ?? []) == "naïve café 日本 🎉"
+    } }
+}
+
+@target(os: "macos")
+test "a download that is not HTTPS does not start" {
+    provide { std.Unsafe } { provide { NativeMac, moustache.Fetch.Mac } {
+        assert (try moustache.Fetch.open("http://example.com/", 0)) is .Err(.Failed { .. })
+        assert (try moustache.Fetch.open("https://nothing.invalid/", 0)) == .Err(.Offline)
+    } }
+}

@@ -1,0 +1,275 @@
+/// The microphone and the sound of the computer on the Mac. `sound.m` gives 16 kHz mono, and the rules for gaps, pairs
+/// and echo are the same as on Windows.
+namespace moustache.platform
+
+priv const MAC_RATE: u64 = 16_000
+
+priv fn source_number(source: SoundSource) -> u32 { match source { .Microphone => 0, .Speakers => 1 } }
+
+/// One open stream. `handle` is 0 when the device is gone.
+priv struct MacLine {
+    source: SoundSource
+    gaps: Gaps
+    chosen: str
+    handle: u64
+    device: u32
+    clock: SilenceClock
+    started_ns: u64
+    checked_ns: u64
+    /// The time of the last sound, or of the last error.
+    heard_ns: u64
+}
+
+priv fn open_mac_line(source: SoundSource, gaps: Gaps, chosen: Option<str>) -> MacLine needs { MacSound, std.sys.Clock } fails { SystemError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let id = (chosen ?? "").clone()
+    let device = MacSound.wanted_device(source_number(source), std.bytes.of_str(id))
+    let handle: u64 = 0
+    check_result(MacSound.open(source_number(source), std.bytes.of_str(id), mut handle))?
+    // The question of macOS about the microphone can take a long time, so the clock starts after it.
+    let now = std.sys.Clock.now()
+    MacLine { source, gaps, chosen: id, handle, device, clock: SilenceClock.new(MAC_RATE), started_ns: now, checked_ns: now, heard_ns: now }
+}
+
+priv fn close_mac_line(mut line: MacLine) needs { MacSound } {
+    if !(std.os.target() is .MacOs) { return }
+    MacSound.close(line.handle)
+    line.handle = 0
+}
+
+/// Moves all waiting sound to `out`. The answer is the number of samples.
+priv fn read_mac_stream(handle: u64, mut out: Vec<f32>) -> u64 needs { MacSound } fails { SystemError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let total: u64 = 0
+    let piece = Vec.filled<f32>(16_000, 0.0)
+    loop {
+        let count = MacSound.read(handle, mut piece)
+        if count < 0 { fail .Windows { code: count.to_i32() } }
+        if count == 0 { return total }
+        for i in 0..count.to_u64() { out.push(piece[i]) }
+        total += count.to_u64()
+    }
+}
+
+/// Adds the sound since the last call. The answer is the error that closed the device, if any.
+priv fn read_mac_line(mut line: MacLine, mut out: Vec<f32>) -> Option<SystemError> needs { MacSound, std.sys.Clock } {
+    let failure: Option<SystemError> = .None
+    let samples: u64 = 0
+    if line.handle != 0 {
+        match move (try read_mac_stream(line.handle, mut out)) {
+            .Ok(count) => { samples = count },
+            .Err(e) => { failure = .Some(e) },
+        }
+    }
+    if failure is .Some(_) { close_mac_line(mut line) }
+    let now = std.sys.Clock.now()
+    if samples > 0 || failure is .Some(_) { line.heard_ns = now }
+    let missing = line.clock.fill(line.gaps, samples, std.time.nanos(now - line.started_ns))
+    for _ in 0..missing { out.push(0.0) }
+    if now - line.checked_ns >= DEVICE_CHECK_NS || failure is .Some(_) {
+        line.checked_ns = now
+        follow_mac_device(mut line)
+    }
+    failure
+}
+
+/// Opens the device again when the user or macOS chose another one, or when it went away.
+priv fn follow_mac_device(mut line: MacLine) needs { MacSound } {
+    if !(std.os.target() is .MacOs) { return }
+    let wanted = MacSound.wanted_device(source_number(line.source), std.bytes.of_str(line.chosen))
+    if wanted == 0 || (line.handle != 0 && wanted == line.device) { return }
+    let handle: u64 = 0
+    if MacSound.open(source_number(line.source), std.bytes.of_str(line.chosen), mut handle) < 0 { return }
+    close_mac_line(mut line)
+    line.handle = handle
+    line.device = wanted
+}
+
+/// `line` is empty or has one item.
+priv struct MacMicrophone { line: Vec<MacLine> = [] }
+
+pub layer moustache.Microphone.Mac(): moustache.Microphone needs { MacSound, SoundDevices, std.sys.Clock } {
+    let slot: std.sync.Mutex<MacMicrophone> = std.sync.Mutex.new(MacMicrophone {})
+    defer close_mac_microphone(slot)
+
+    fn start() fails { moustache.AudioError } {
+        close_mac_microphone(slot)
+        let line = open_mac_line(.Microphone, .StayEmpty, SoundDevices.chosen()) catch { e => fail e.audio() }
+        slot.with { mut s => s.line.push(line.clone()) }
+    }
+    fn drain(mut out: Vec<f32>) fails { moustache.AudioError } {
+        let lost: Option<SystemError> = slot.with { mut s =>
+            let answer: Option<SystemError> = .Some(.Windows { code: DEVICE_INVALIDATED })
+            for line in mut s.line {
+                let failure = read_mac_line(mut line, mut out)
+                let quiet = std.time.nanos(std.sys.Clock.now() - line.heard_ns)
+                if line.handle != 0 { if stream_health(quiet) is .Works { answer = .None } } else if failure is .Some(_) { answer = failure }
+            }
+            answer
+        }
+        if lost is .Some(e) { fail e.audio() }
+    }
+    fn stop() fails { moustache.AudioError } { close_mac_microphone(slot) }
+}
+
+priv fn close_mac_microphone(slot: std.sync.Mutex<MacMicrophone>) needs { MacSound } {
+    slot.with { mut s =>
+        for line in mut s.line { close_mac_line(mut line) }
+        s = MacMicrophone {}
+    }
+}
+
+/// Each list is empty or has one item.
+priv struct MacMeeting { microphone: Vec<MacLine> = [], speakers: Vec<MacLine> = [], pairs: StreamPairs = StreamPairs {}, echo: Vec<EchoFilter> = [] }
+
+pub layer MeetingSound.Mac(): MeetingSound needs { MacSound, SoundDevices, std.sys.Clock } {
+    let slot: std.sync.Mutex<MacMeeting> = std.sync.Mutex.new(MacMeeting {})
+    defer close_mac_meeting(slot)
+
+    fn start(place: MeetingPlace, echo: EchoRemoval) fails { moustache.AudioError } {
+        close_mac_meeting(slot)
+        let opened = open_mac_meeting(place, SoundDevices.chosen()) catch { e => fail e.audio() }
+        if place is .Online && echo is .On { opened.echo.push(EchoFilter.new(ECHO_TAIL)) }
+        slot.with { mut s => s = opened.clone() }
+    }
+    fn drain(mut microphone: Vec<f32>, mut speakers: Vec<f32>) { slot.with { mut s => drain_mac_meeting(mut s, mut microphone, mut speakers) } }
+    fn stop() { close_mac_meeting(slot) }
+}
+
+priv fn open_mac_meeting(place: MeetingPlace, chosen: Option<str>) -> MacMeeting needs { MacSound, std.sys.Clock } fails { SystemError } {
+    let line = open_mac_line(.Microphone, .BecomeSilence, chosen)?
+    if place is .InRoom { return MacMeeting { microphone: [line] } }
+    let speakers = open_mac_line(.Speakers, .BecomeSilence, .None) catch { e => {
+        close_mac_line(mut line)
+        fail e
+    } }
+    MacMeeting { microphone: [line], speakers: [speakers] }
+}
+
+priv fn drain_mac_meeting(mut slot: MacMeeting, mut microphone: Vec<f32>, mut speakers: Vec<f32>) needs { MacSound, std.sys.Clock } {
+    let heard: Vec<f32> = []
+    for line in mut slot.microphone { let _ = read_mac_line(mut line, mut heard) }
+    slot.pairs.add_microphone(heard)
+    let played: Vec<f32> = []
+    if slot.speakers.is_empty() { played = Vec.filled<f32>(heard.len(), 0.0) }
+    for line in mut slot.speakers { let _ = read_mac_line(mut line, mut played) }
+    slot.pairs.add_speakers(played)
+    let at = microphone.len()
+    let at_speakers = speakers.len()
+    slot.pairs.take(mut microphone, mut speakers)
+    for filter in mut slot.echo {
+        while at + PAIR <= microphone.len() {
+            filter.clean(speakers[at_speakers..at_speakers + PAIR], mut microphone[at..at + PAIR])
+            at += PAIR
+            at_speakers += PAIR
+        }
+    }
+}
+
+priv fn close_mac_meeting(slot: std.sync.Mutex<MacMeeting>) needs { MacSound } {
+    slot.with { mut s =>
+        for line in mut s.microphone { close_mac_line(mut line) }
+        for line in mut s.speakers { close_mac_line(mut line) }
+        s = MacMeeting {}
+    }
+}
+
+/// `None` follows the choice of macOS.
+@derive(Eq)
+priv struct MacChoice { id: Option<str> = .None }
+
+pub layer SoundDevices.Mac(): SoundDevices needs { MacSound } {
+    let slot: std.sync.Mutex<MacChoice> = std.sync.Mutex.new(MacChoice {})
+
+    fn microphones() -> Vec<SoundDevice> fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let bytes = text_room()
+        let count = MacSound.microphones(mut bytes)
+        let out: Vec<SoundDevice> = []
+        for line in lines_of(given_text(bytes, count)) { if two_parts(line) is .Some((id, name)) { out.push(SoundDevice { id, name }) } }
+        out
+    }
+    fn choose(id: Option<str>) { slot.with { mut s => s = MacChoice { id: id.clone() } } }
+    fn chosen() -> Option<str> { slot.with { s => s.id.clone() } }
+    fn microphone_switch() -> MicrophoneSwitch fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let id = slot.with { s => s.id.clone() } ?? ""
+        let answer = MacSound.muted(std.bytes.of_str(id))
+        check_result(answer)?
+        if answer == 1 { .Muted } else { .On }
+    }
+    fn set_microphone_switch(to: MicrophoneSwitch) fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let id = slot.with { s => s.id.clone() } ?? ""
+        check_result(MacSound.mute(std.bytes.of_str(id), match to { .On => 0, .Muted => 1 }))?
+    }
+}
+
+pub layer CallProbe.Mac(): CallProbe needs { MacSystem, MacSound, MacDesktop } {
+    fn active_call() -> Option<str> fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let users = mac_sound_users(.Microphone)
+        if users.is_empty() { return .None }
+        let windows = mac_call_windows()
+        let bytes = text_room()
+        let count = MacDesktop.front(mut bytes)
+        let own = MacDesktop.own_process()
+        let front = front_of(given_text(bytes, count), own)
+        let out: Vec<MicrophoneUser> = []
+        for user in users {
+            let executable = user.1.clone()
+            let titles = [w.title.clone() for w in windows if w.executable == executable]
+            let domain: Option<str> = if front is .Some(f) && f.executable == executable { f.domain.clone() } else { .None }
+            out.push(MicrophoneUser { process: user.0, executable, titles, domain })
+        }
+        active_call(out, own.to_u32())
+    }
+    fn signs(app: str) -> CallSigns fails { SystemError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let sessions: Vec<SoundSession> = []
+        for user in mac_sound_users(.Microphone) { sessions.push(SoundSession { call_app: call_app_of([user.1.clone()]), direction: .Records }) }
+        for user in mac_sound_users(.Speakers) { sessions.push(SoundSession { call_app: call_app_of([user.1.clone()]), direction: .Plays }) }
+        let titles = [w.title.clone() for w in mac_call_windows() if is_browser(w.executable) || belongs_to(w.executable, app)]
+        let signs = call_signs(app, sessions, titles)
+        // Without the permission macOS gives no titles. That is not the end of a call.
+        if MacSystem.access(MacPermission.OtherApps.number()) != 1 { signs.window = .None }
+        signs
+    }
+}
+
+priv fn mac_sound_users(source: SoundSource) -> Vec<(u32, str)> needs { MacSound } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let bytes = text_room()
+    let count = MacSound.users(source_number(source), mut bytes)
+    mac_users_of(given_text(bytes, count))
+}
+
+priv fn mac_call_windows() -> Vec<OpenWindow> needs { MacDesktop } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let bytes = text_room()
+    let count = MacDesktop.windows(std.bytes.of_str(call_bundles()), mut bytes)
+    mac_windows_of(given_text(bytes, count))
+}
+
+pub layer MediaFiles.Mac(): MediaFiles needs { MacSound } {
+    fn decode(path: str) -> Vec<f32> fails { MediaError } { decode_mac_media(path)? }
+}
+
+/// macOS reads and converts the sound. MP3, M4A, MP4, MOV, WAV and FLAC work.
+priv fn decode_mac_media(path: str) -> Vec<f32> needs { MacSound } fails { MediaError } {
+    if !(std.os.target() is .MacOs) { fail .NoDecoder }
+    let handle: u64 = 0
+    if MacSound.open_media(std.bytes.of_str(path), mut handle) < 0 { fail .NoDecoder }
+    defer MacSound.close_media(handle)
+    let out: Vec<f32> = []
+    let piece = Vec.filled<f32>(16_000, 0.0)
+    loop {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let count = MacSound.read_media(handle, mut piece)
+        if count < 0 { fail .Damaged }
+        if count == 0 { break }
+        for i in 0..count.to_u64() { out.push(piece[i]) }
+    }
+    if out.is_empty() { fail .NoDecoder }
+    out
+}

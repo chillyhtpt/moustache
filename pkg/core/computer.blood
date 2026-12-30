@@ -1,0 +1,16 @@
+/// The words for the computer of the user. Moustache says "Windows" on Windows and "macOS" on a Mac.
+namespace moustache
+
+pub const ON_MAC: bool = std.os.target() is .MacOs
+
+/// For the start of a sentence such as "Windows did not save the file."
+pub const SYSTEM: str = if ON_MAC { "macOS" } else { "Windows" }
+
+/// The keys that paste.
+pub const PASTE_KEYS: str = if ON_MAC { "Cmd+V" } else { "Ctrl+V" }
+
+/// The choice for the microphone that the system uses.
+pub const DEFAULT_MICROPHONE: str = if ON_MAC { "Mac default" } else { "Windows default" }
+
+pub const START_BY_ITSELF: str = if ON_MAC { "Start at login" } else { "Start with Windows" }
+pub const DO_NOT_START_BY_ITSELF: str = if ON_MAC { "Do not start at login" } else { "Do not start with Windows" }
