@@ -1,0 +1,91 @@
+# Makes moustache-ears, the recognizer for TinyASR, and tests it on each system. It publishes nothing.
+# The source is engine/ears.blood and one commit of blood-stt. See engine/build.sh.
+name: Engine
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [tinyasr, macos]
+    paths:
+      - "engine/**"
+      - ".github/workflows/engine.yml"
+      - ".github/scripts/test_ears.py"
+      - ".github/scripts/ears_client.py"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.23
+  BLOOD_LINUX_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+  BLOOD_MACOS_SHA256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+
+jobs:
+  linux:
+    name: Make it for Windows and Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-18 lld-18 llvm-18 gcc-mingw-w64-x86-64
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL/blood-0.0.23-linux-x86_64.tar.gz"
+          echo "$BLOOD_LINUX_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)" >> "$GITHUB_PATH"
+      - run: engine/build.sh linux "$RUNNER_TEMP/linux"
+      - run: engine/build.sh windows "$RUNNER_TEMP/windows"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: ears-linux, path: "${{ runner.temp }}/linux/*", if-no-files-found: error, retention-days: 7 }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: ears-windows, path: "${{ runner.temp }}/windows/*", if-no-files-found: error, retention-days: 7 }
+
+  macos:
+    name: Make it for macOS
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL/blood-0.0.23-macos-arm64.tar.gz"
+          echo "$BLOOD_MACOS_SHA256  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)" >> "$GITHUB_PATH"
+      - run: engine/build.sh macos "$RUNNER_TEMP/macos"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: ears-macos, path: "${{ runner.temp }}/macos/*", if-no-files-found: error, retention-days: 7 }
+
+  test:
+    name: Test on ${{ matrix.system }}
+    needs: [linux, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux, runner: ubuntu-24.04 }
+          - { system: windows, runner: windows-2025 }
+          - { system: macos, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: "ears-${{ matrix.system }}", path: ears }
+      - shell: bash
+        run: |
+          chmod +x ears/moustache-ears* || true
+          PY=$(command -v python3 || command -v python)
+          "$PY" .github/scripts/test_ears.py ears "$RUNNER_TEMP"

@@ -1,0 +1,32 @@
+"""Talks with moustache-ears as Moustache does. See engine/ears.blood for the form of the requests."""
+import json
+import struct
+import subprocess
+
+PACKS = {"nl": "nl-sv-no-da-is-af.tzf.gz", "en": "en-ru-uk.tzf.gz"}
+
+
+class Ears:
+    def __init__(self, program, folder):
+        self.process = subprocess.Popen([str(program), str(folder)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.count = 0
+
+    def hear(self, sound, languages=("nl", "en")):
+        """`sound` is 16 kHz, one channel, 16 bits."""
+        self.count += 1
+        choices = ",".join(f"{code}={PACKS[code]}" for code in languages).encode()
+        body = struct.pack("<IH", self.count, len(choices)) + choices + sound
+        self.process.stdin.write(b"r" + struct.pack("<I", len(body)) + body)
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            raise SystemExit(f"moustache-ears stopped with code {self.process.wait()}")
+        answer = json.loads(line)
+        if answer["id"] != self.count or "wrong" in answer:
+            raise SystemExit(f"moustache-ears: {answer}")
+        answer["text"] = "".join(("" if w["join"] or i == 0 else " ") + w["w"] for i, w in enumerate(answer["words"]))
+        return answer
+
+    def close(self):
+        self.process.stdin.close()
+        return self.process.wait(timeout=20)

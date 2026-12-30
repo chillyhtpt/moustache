@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `moustache-ears FOLDER`: the recognizer of Moustache for TinyASR, as a program of its own. It uses the engine of
+//! blood-stt. `build.sh` puts this file next to that engine.
+//!
+//! Standard input has requests: the letter `r`, the length of the rest in four bytes (little-endian), and then:
+//! the number of the request in four bytes, the length of the languages in two bytes, the languages, and the sound
+//! (16,000 samples a second, one channel, 16 bits). The languages look like `nl=nl-sv-no-da-is-af.tzf.gz,en=en-ru-uk.tzf.gz`:
+//! each language that the user speaks, and its file in FOLDER. With one language there is no detection.
+//!
+//! Standard output has one line of JSON for each request. The program opens the files in FOLDER and nothing else,
+//! and it uses no connection. It ends when its standard input closes.
+namespace moustache_ears
+
+/// The longest request: 30 minutes of sound.
+const MOST: u64 = 30 * 60 * 32_000 + 65_536
+
+/// The detector is sure of a language that the user did not choose.
+const SURE: f32 = 0.9
+/// 2.5 seconds of speech. With less, the detector does not name a language that the user did not choose.
+const ENOUGH: u64 = 40_000
+/// How late the model writes a word after its sound, in seconds.
+const LATE: f64 = 0.32
+
+struct Choice { code: str, file: str }
+
+struct Pack { file: str, models: ears.session.Models }
+
+struct Ear {
+    folder: str,
+    vad: Vec<u8>,
+    guesser: Vec<ears.lid.Guesser>,
+    packs: Vec<Pack>,
+}
+
+struct Request { id: u32, choices: Vec<Choice>, sound: Vec<f32> }
+
+/// What the detector found. `other` is a language that the user did not choose.
+struct Spoken { at: u64, sure: f32, other: str }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    let a = std.os.args()
+    if a.len() != 1 {
+        std.sys.Stdio.eprintln("moustache-ears FOLDER")
+        std.sys.Process.exit(2)
+    }
+    provide { std.tasks.PoolTasks } {
+        let half = std.tasks.Tasks.width() / 2
+        provide { ears.par.Few(if half < 2 { 2 } else if half > 4 { 4 } else { half }) } { serve(a[0]) }
+    }
+}
+
+fn serve(folder: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let ear = Ear { folder: folder.clone(), vad: Vec.new(), guesser: Vec.new(), packs: Vec.new() }
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut b, 1 << 16) catch { _ => 0 }
+        if n == 0 { return }
+        let at: u64 = 0
+        while b.len() - at >= 5 {
+            let long = ears.tensors.u32_at(b, at + 1).to_u64()
+            if b.byte(at) != 114 || long < 6 || long > MOST { return }
+            if b.len() - at < 5 + long { break }
+            answer(mut ear, b.view_range(at + 5, at + 5 + long))
+            at += 5 + long
+        }
+        b.consume(at)
+    }
+}
+
+fn answer(mut ear: Ear, b: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let id = ears.tensors.u32_at(b, 0)
+    let line = try { heard(mut ear, request(id, b)?)? } catch { e => "\"wrong\":${ears.main.quoted(e.why)}" }
+    std.sys.Stdio.write_out_no_sigpipe("{\"id\":$id,$line}\n") catch { _ => std.sys.Process.exit(0) }
+}
+
+fn wrong(why: str) -> ears.tensors.Wrong { ears.tensors.Wrong { why: why.clone() } }
+
+fn request(id: u32, b: [u8]) -> Request fails { ears.tensors.Wrong } {
+    let long = b[4].to_u64() + 256 * b[5].to_u64()
+    if 6 + long > b.len() { fail wrong("the request is too short") }
+    let choices: Vec<Choice> = []
+    for part in std.text.from_utf8_lossy(b[6..6 + long]).split(",") {
+        let pair = [p.clone() for p in part.split("=")]
+        if pair.len() != 2 || !is_file_name(pair[1]) { fail wrong("the request has no language") }
+        choices.push(Choice { code: pair[0].clone(), file: pair[1].clone() })
+    }
+    let start = 6 + long
+    let sound = Vec.with_capacity<f32>((b.len() - start) / 2)
+    for i in 0..(b.len() - start) / 2 { sound.push(ears.voice.sample(b, start + 2 * i)) }
+    Request { id, choices, sound }
+}
+
+/// A name can never point to another folder.
+fn is_file_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return false }
+    for i in 0..name.len() { let c = name.byte(i); if c == 47 || c == 92 || c == 58 { return false } }
+    true
+}
+
+fn heard(mut ear: Ear, r: Request) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    if ear.vad.len() == 0 { ear.vad = ears.voice.read("${ear.folder}/silero_vad.onnx.gz")? }
+    let spoken = if r.choices.len() == 1 { Spoken { at: 0, sure: 1.0, other: "" } } else { language(mut ear, r)? }
+    let choice: view Choice = r.choices[spoken.at]
+    let which = ready_pack(mut ear, choice.file)?
+    let m: view ears.session.Models = ear.packs[which].models
+    let .Some(l) = ears.voice.language_of(m, choice.code) else { fail wrong("no ${choice.code} in ${choice.file}") }
+    let words = words_of(m, r.sound, l)
+    let out = "\"language\":${ears.main.quoted(choice.code)},\"sure\":${std.text.fmt_f32_fixed(spoken.sure, 2)},\"other\":${ears.main.quoted(spoken.other)},\"words\":["
+    for i in 0..words.len() {
+        if i > 0 { out.push(",") }
+        let w: view ears.text.Word = words[i]
+        let from = ms(w.t - LATE)
+        let to = std.num.max(ms(w.tw - LATE) + 120, from + 80)
+        out.push("{\"w\":${ears.main.quoted(ears.text.show_quotes(w.w, m.asr.langs[l]))},\"join\":${if w.join { "true" } else { "false" }},\"from\":$from,\"to\":$to}")
+    }
+    out.push("]")
+    out
+}
+
+fn ms(seconds: f64) -> u64 { if seconds <= 0.0 { 0 } else { (seconds * 1000.0).to_u64() } }
+
+/// The file is read at its first use. Dutch and English stay in the memory together, so a change of language is fast.
+fn ready_pack(mut ear: Ear, file: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    for i in 0..ear.packs.len() { if ear.packs[i].file == file { return i } }
+    let models = ears.voice.models("${ear.folder}/$file", ear.vad)?
+    ear.packs.push(Pack { file: file.clone(), models })
+    ear.packs.len() - 1
+}
+
+/// The language of the user that fits the sound best. The first one wins when there is almost no speech.
+fn language(mut ear: Ear, r: Request) -> Spoken needs { std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    if ear.guesser.len() == 0 {
+        let b = ears.voice.read("${ear.folder}/tinylid.bin.gz")?
+        ear.guesser.push(ears.lid.Guesser.parse(b, ears.vad.Vad.from_onnx(ear.vad)?)?)
+    }
+    let g: view ears.lid.Guesser = ear.guesser[0]
+    let speech = g.speech(r.sound)
+    if speech.len() < 4_800 { return Spoken { at: 0, sure: 0.0, other: "" } }
+    let chances = g.guess(speech)
+    let best: u64 = 0
+    let most: f32 = -1.0
+    let sum: f32 = 0.0
+    for i in 0..r.choices.len() {
+        let c = chance_of(g.langs, chances, r.choices[i].code)
+        sum += c
+        if c > most { most = c; best = i }
+    }
+    let top: u64 = 0
+    for i in 0..chances.len() { if chances[i] > chances[top] { top = i } }
+    let other = if speech.len() >= ENOUGH && chances[top] >= SURE && chances[top] > most { g.langs[top].clone() } else { "" }
+    Spoken { at: best, sure: if sum > 0.0 { most / sum } else { 0.0 }, other }
+}
+
+fn chance_of(langs: [str], chances: [f32], code: str) -> f32 {
+    for i in 0..langs.len() { if langs[i] == code { return chances[i] } }
+    0.0
+}
+
+/// The steps of `ears.whole.words`. That function gives one text, and Moustache also needs the time of each word.
+fn words_of(m: ears.session.Models, x: [f32], lang: u64) -> Vec<ears.text.Word> needs { std.tasks.Tasks } {
+    let speech = ears.whole.voiced(m.vad, m.asr.vad_on, m.asr.vad_off, x)
+    let cuts = ears.whole.pieces(speech, std.tasks.Tasks.width())
+    let found: Vec<Vec<ears.text.Word>> = if cuts.len() < 2 { [ears.whole.piece(m, x, speech, 0, speech.len(), 50, lang, 4)] } else {
+        std.tasks.par_map_dynamic(cuts, 1) { c => ears.whole.piece(m, x, speech, c.0, c.1, 50, lang, 4) }
+    }
+    let l: view ears.langs.Lang = m.asr.langs[lang]
+    let first: Vec<ears.text.Word> = []
+    for ws in found { for w in ws { first.push(w.clone()) } }
+    let holes = ears.whole.skipped(first, speech)
+    let more = std.tasks.par_map_dynamic(holes, 1) { h => ears.whole.piece(m, x, speech, h.1, h.2, 0, lang, 4) }
+    let all = ears.whole.filled(first, holes, more)
+    if all.len() == 0 { return all }
+    all[0].w = ears.text.cap(all[0].w)
+    let n = all.len() - 1
+    if !ears.text.is_end(all[n].w, l) { all[n].w = "${ears.text.trim_trail(all[n].w, l)}${l.full_stop}" }
+    ears.text.balance_quotes(all)
+}
