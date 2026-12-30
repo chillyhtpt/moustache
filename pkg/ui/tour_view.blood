@@ -39,7 +39,8 @@ fn draw_tour(s: State, mut v: ui.View<Msg>, p: Palette) {
     let stop = s.tour
     let (name, help) = stop.title()
     page(mut v, p, "tour", "", "") { mut v =>
-        v.row("tour top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        // The last part has no button here. The fixed height keeps the heading in its place.
+        v.row("tour top", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
             line(mut v, "part", "Part ${stop.number()} of ${TourStop.values().len()}", p.muted, plain(13.5))
             v.space()
             if stop.next() is .Some(_) { button(mut v, p, "skip", "Skip the tour", .Bare, .Go(.Home)) }

@@ -8,7 +8,8 @@ pub struct StartInfo {
     size: u32
     unused: u32 = 0
     names: [u64; 3] = [0; 3]
-    shape: [u32; 8] = [0; 8]
+    /// The place, the size, the size in letters, and the color: 7 numbers. The flags are at byte 60.
+    shape: [u32; 7] = [0; 7]
     /// `STARTF_USESTDHANDLES`
     flags: u32 = 0
     show: u32 = 0

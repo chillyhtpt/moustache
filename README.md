@@ -25,6 +25,7 @@ Your voice stays on your own computer. There is no account and no subscription.
 - **Snippets.** Say "my address", and Moustache types your address.
 - **Meeting notes.** Moustache writes who said what, and makes notes when the meeting ends. It records only after you select "Take notes".
 - **Files.** A recording or a video becomes a transcript with speakers.
+- **Your voice, your model.** The page "Test my voice" shows which speech model makes the fewest errors with your voice.
 - **History.** You can find each dictation again, with the words as heard.
 
 ## The Barber Shop
@@ -43,7 +44,7 @@ See how fast you talk, how much time you save, and which words you say most. Onl
 
 1. Download the file that ends with `setup.exe` from the [newest release](https://github.com/chillyhtpt/moustache/releases/latest).
 2. Run the file. Moustache opens by itself. You do not need administrator rights.
-3. Follow the three steps of the setup.
+3. Follow the four steps of the setup. The first step asks which languages you speak.
 
 The installer has no publisher certificate, so Windows SmartScreen can show a warning.
 Moustache downloads its models at the first start. They need about 3 GB.
@@ -85,4 +86,5 @@ Start the workflow "Release" by hand to publish the version in `pkg/core/version
 
 ## License
 
-MIT. The libraries and the models have their own licenses. The fonts Grandstander and Nunito Sans have the [SIL Open Font License](pkg/app/look/FONTS-LICENSE.txt).
+MIT. The libraries and the models have their own licenses. TinyASR runs in the separate program `moustache-ears`. Its source is in `engine`, and its licenses are in `moustache-ears-licenses.txt` next to the program.
+The test recording `test-en.wav` is a part of the inaugural address of John F. Kennedy in 1961. It is in the public domain. The fonts Grandstander and Nunito Sans have the [SIL Open Font License](pkg/app/look/FONTS-LICENSE.txt).

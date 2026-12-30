@@ -1,3 +1,14 @@
+## Next version (not released)
+
+- Moustache can use TinyASR of Telegram for speech. It is much smaller than Parakeet, and it uses much less memory.
+- Setup asks which languages you speak. It starts with the languages of your Windows, and downloads only their files.
+- When you speak a language that has no file yet, Moustache offers to add it.
+- An update from version 1.0 changes the speech model in a safe way. Moustache deletes the old model only after the new model wrote the words of a test recording on your computer.
+- You can still select Parakeet or Gemma in Settings. Moustache downloads the model again when it is not on your computer.
+- The new page "Test my voice" compares the models. You read a text, and you see the errors of each model. Moustache does not keep this recording.
+- A tour shows the functions after the setup. You can skip it.
+- `moustache-cli bench` reads M4A, MP3 and video files.
+
 ## New in 1.0.1
 
 - The installer shows a small Moustache card. The grey window of the installer is gone.
