@@ -14,7 +14,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             std.sys.Stdio.eprintln("error: Moustache needs macOS and a folder for its data")
             return 1
         }
-        if first == PROBE_ARGUMENT { return provide { moustache.platform.SoundDevices.Mac, moustache.platform.Startup.Mac, moustache.platform.Appearance.Mac, moustache.platform.CallProbe.Mac, moustache.platform.UserLanguages.Mac } { probe() } }
+        if first == PROBE_ARGUMENT { return provide { moustache.platform.SoundDevices.Mac, moustache.platform.Startup.Mac, moustache.platform.Appearance.Mac, moustache.platform.CallProbe.Mac, moustache.platform.UserLanguages.Mac } { if std.sys.Env.arg(1) == .Some("sound") { probe_sound() } else { probe() } } }
         if first == moustache.platform.QUIT_ARGUMENT {
             moustache.platform.SingleInstance.ask_to_end()
             return 0
@@ -81,13 +81,38 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
 
 bundle ProbeTools = { moustache.platform.Permissions, moustache.platform.SoundDevices, moustache.platform.Startup, moustache.platform.Appearance, moustache.platform.CallProbe, moustache.platform.UserLanguages, std.sys.Stdio }
 
+/// Listens for some seconds to the microphone and to the sound of the computer, and tells only how loud they are.
+fn probe_sound() -> u8 needs { moustache.platform.NativeMac, moustache.platform.SoundDevices, std.sys.Clock, std.sys.Stdio } {
+    provide { moustache.platform.MeetingSound.Mac } {
+        if (try moustache.platform.MeetingSound.start(.Online, .Off)) is .Err(e) {
+            std.sys.Stdio.eprintln("sound: ${match e { .NoDevice => "no device", .AccessDenied => "no permission", .DeviceLost => "the device is gone", .Unsupported => "not possible", .Failed { code } => "error $code" }}")
+            return 1
+        }
+        let microphone: Vec<f32> = []
+        let speakers: Vec<f32> = []
+        for _ in 0..60 {
+            std.time.sleep(std.time.millis(100))
+            moustache.platform.MeetingSound.drain(mut microphone, mut speakers)
+        }
+        moustache.platform.MeetingSound.stop()
+        std.sys.Stdio.eprintln("sound: microphone ${loudest(microphone)}, computer ${loudest(speakers)}, samples ${speakers.len()}")
+    }
+    0
+}
+
+fn loudest(samples: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for s in samples { most = std.num.max(most, std.f32.abs(s)) }
+    most
+}
+
 /// The answers have no text of the user: only names of devices, numbers and settings.
 fn probe() -> u8 needs { ProbeTools } {
     if moustache.platform.Permissions.state() is .Some(access) {
         std.sys.Stdio.eprintln("permissions: microphone ${access.microphone}, accessibility ${access.other_apps}, input monitoring ${access.keyboard}")
     }
     match move (try moustache.platform.SoundDevices.microphones()) {
-        .Ok(all) => std.sys.Stdio.eprintln("microphones: ${all.len()}"),
+        .Ok(all) => std.sys.Stdio.eprintln("microphones: ${std.text.join([m.name.clone() for m in all], ", ")}"),
         .Err(e) => std.sys.Stdio.eprintln("microphones: $e"),
     }
     match (try moustache.platform.SoundDevices.microphone_switch()) { .Ok(s) => std.sys.Stdio.eprintln("microphone switch: $s"), .Err(e) => std.sys.Stdio.eprintln("microphone switch: $e") }

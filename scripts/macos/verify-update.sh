@@ -11,6 +11,7 @@ APP=$place/Moustache.app PICTURES=$3
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/desk.sh"
 mkdir -p "$PICTURES" "$place"; touch "$PICTURES/began"
+end_old_copy
 rm -rf "$APP"
 ditto "$1" "$APP"
 
@@ -31,23 +32,6 @@ server=$!
 trap 'kill $server' EXIT
 wait_until 20 "the test server answers" curl -fsS -o "$work/list" https://localhost:8443/moustache-mac.txt
 
-# What macOS says to the program itself about its permissions.
-permissions() {
-    rm -f "$work/probe.txt"
-    open -n -W "$APP" --stderr "$work/probe.txt" --args --probe || true
-    grep "^permissions" "$work/probe.txt" || echo "no answer"
-}
-# The switch in the settings of macOS, for exactly this build. Only the open test computer lets a script do this.
-allow() {
-    codesign -d -r- "$APP" 2> /dev/null | sed -n 's/^.*designated => //p' > "$work/requirement"
-    echo "The requirement of this build: $(cat "$work/requirement")"
-    csreq -r "$work/requirement" -b "$work/requirement.bin"
-    local hex; hex=$(xxd -p "$work/requirement.bin" | tr -d '\n')
-    local row="'com.moustache.desktop',0,2,4,1,X'$hex',NULL,0,'UNUSED',NULL,0,$(date +%s)"
-    local names="service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified"
-    sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access($names) VALUES('kTCCServiceMicrophone',$row)" || return 1
-    sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access($names) VALUES('kTCCServiceAccessibility',$row)" || return 1
-}
 echo "Before a permission: $(permissions)"
 if allow; then echo "With the permissions, before the update: $(permissions)"; else echo "This runner does not let the test give permissions"; fi
 

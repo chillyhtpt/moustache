@@ -21,45 +21,22 @@ wait_until() {
 
 copies() { pgrep -f "^$program" || true; }
 is_running() { [ -n "$(copies)" ]; }
+# A test before this one can leave its copy when it fails.
+end_old_copy() { pkill -f "/Moustache.app/Contents/MacOS/Moustache" && sleep 2 || true; }
 has_ended() { [ -z "$(copies)" ]; }
 
 # Each start goes through `open`, as the Finder does it. Only then macOS sees Moustache as the program that asks.
 start_app() { open -n "$APP" --stderr "$PICTURES/errors.txt" --args "$@"; }
 
-has_window() { [ "$(osascript -e 'tell application "System Events" to count windows of process "Moustache"' 2>> "$PICTURES/osascript.txt")" -ge 1 ] 2> /dev/null; }
+# `look` reads and presses the controls through the accessibility functions of macOS, as a screen reader does.
+tools=${RUNNER_TEMP:-/tmp}/moustache-look
+[ -x "$tools" ] || clang -fobjc-arc -framework AppKit -framework ApplicationServices -o "$tools" "$(dirname "${BASH_SOURCE[0]}")/look.m"
+look() { "$tools" "$@" 2>> "$PICTURES/look.txt"; }
+has_window() { [ "$(look windows)" -ge 1 ] 2> /dev/null; }
 no_window() { ! has_window; }
 
-# on_window show : each text in the window.  on_window press TEXT : the first button with this text in its name.
-on_window() {
-    osascript - "$@" 2>> "$PICTURES/osascript.txt" << 'SCRIPT'
-on run argv
-    set found to ""
-    tell application "System Events" to tell process "Moustache"
-        repeat with one in (entire contents of window 1)
-            set said to ""
-            try
-                set said to (description of one) as text
-            end try
-            try
-                set said to said & " " & (name of one as text)
-            end try
-            try
-                set said to said & " " & (value of one as text)
-            end try
-            if item 1 of argv is "show" then
-                set found to found & said & linefeed
-            else if (role of one is "AXButton") and said contains (item 2 of argv) then
-                perform action "AXPress" of one
-                return "pressed"
-            end if
-        end repeat
-    end tell
-    return found
-end run
-SCRIPT
-}
-shows() { on_window show | grep -q "$1"; }
-press() { [ "$(on_window press "$1")" = pressed ]; }
+shows() { look show | grep -q "$1"; }
+press() { look press "$1"; }
 
 # The first start shows the setup. The other pages come after it.
 skip_setup() {
@@ -69,7 +46,7 @@ skip_setup() {
         press "Skip the test" || press "Finish" || press "Continue" || true
         sleep 1
     done
-    on_window show
+    look show
     fail "The setup does not end"
 }
 
@@ -79,3 +56,28 @@ no_crash() {
     if [ -n "$reports" ]; then head -c 6000 $reports; fail "macOS recorded a crash of Moustache"; fi
     echo "Yes: macOS recorded no crash"
 }
+
+# The switches in the settings of macOS, for exactly this build. Only an open test computer lets a script do this.
+allow() {
+    [ "${GITHUB_ACTIONS:-}" = true ] || { echo "Only on a runner" >&2; return 1; }
+    local work; work=$(mktemp -d)
+    codesign -d -r- "$APP" 2> /dev/null | sed -n 's/^.*designated => //p' > "$work/requirement"
+    echo "The requirement of this build: $(cat "$work/requirement")"
+    csreq -r "$work/requirement" -b "$work/requirement.bin"
+    local hex; hex=$(xxd -p "$work/requirement.bin" | tr -d '\n')
+    local row="'com.moustache.desktop',0,2,4,1,X'$hex',NULL,0,'UNUSED',NULL,0,$(date +%s)"
+    local names="service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified"
+    local service
+    for service in kTCCServiceMicrophone kTCCServiceAudioCapture; do
+        sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access($names) VALUES('$service',$row)" || return 1
+    done
+    sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access($names) VALUES('kTCCServiceAccessibility',$row)" || return 1
+}
+
+# probe [sound] : what macOS says to the program itself.
+probe() {
+    rm -f "$PICTURES/probe.txt"
+    open -n -W "$APP" --stderr "$PICTURES/probe.txt" --args --probe "$@" || true
+    cat "$PICTURES/probe.txt"
+}
+permissions() { probe | grep "^permissions" || echo "no answer"; }

@@ -41,7 +41,7 @@ test "the bar offers one action for each way back" {
 
 test "the bar says copied and not pasted when the words are only on the clipboard" {
     let s = stage(with_bar_state(.Done(.CopiedOnly)), .Bar)
-    assert s.shows("Copied. Press Ctrl+V to paste.")
+    assert s.shows("Copied. Press ${moustache.PASTE_KEYS} to paste.")
     assert !s.shows("Pasted")
 }
 

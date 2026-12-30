@@ -15,9 +15,9 @@ priv fn f32_at(bytes: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u
 /// The number that stands for a C pointer at `at`.
 priv fn pointer_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u64_le(bytes, at) }
 
-/// True when `pointer` is the address of this static C text. Windows can keep more than one copy of a static text, so
-/// there the test compares the pointer with the field only.
-priv fn is_static(pointer: u64, text: std.ffi.CStr) -> bool { std.os.target() is .Windows || pointer == text.as_ptr() }
+/// True when `pointer` is the address of this static C text. Windows and macOS can keep more than one copy of a static
+/// text, so there the test compares the pointer with the field only. The workflows use the real library with a model.
+priv fn is_static(pointer: u64, text: std.ffi.CStr) -> bool { std.os.target() is .Windows | .MacOs || pointer == text.as_ptr() }
 
 test "the structs have the sizes of the C header" {
     assert std.mem.size_of<OfflineModel>() == 504

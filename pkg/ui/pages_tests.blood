@@ -140,7 +140,7 @@ test "a key that Windows does not give has its next step" {
     let state = in_section(.Short)
     let _ = state.update(.KeyIs(.Failed))
     let shown = stage(move state, .Main)
-    assert shown.shows("Windows does not give the key to Moustache.")
+    assert shown.shows("${moustache.SYSTEM} does not give the key to Moustache.")
     assert shown.press("Try again")
     assert shown.host.sent == [.RetryKey]
 }
@@ -466,6 +466,13 @@ test "a connected Claude Code has no button to connect" {
     assert shown.host.sent == [.DisconnectClaude]
 }
 
+@target(os: "macos")
+test "macOS draws the buttons of the window" {
+    let shown = stage(ready([]), .Main)
+    for name in ["Minimize", "Maximize", "Close the window"] { assert !shown.has(name) }
+}
+
+@target(os: "linux", os: "windows")
 test "the window has its own buttons" {
     let shown = stage(ready([]), .Main)
     assert shown.press("Minimize")

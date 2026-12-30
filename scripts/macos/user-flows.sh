@@ -18,6 +18,7 @@ sleep 4
 echo "Yes: a second start uses the first copy"
 skip_setup
 save_screen window
+shows "macOS does not let Moustache work yet" || fail "The window does not tell that a permission is missing"
 start_app --quit
 wait_until 30 "Moustache ends when it is asked" has_ended
 [ ! -f "$marker" ] || fail "The mark stays after a normal end"

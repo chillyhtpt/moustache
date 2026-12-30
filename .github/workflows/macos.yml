@@ -53,8 +53,10 @@ jobs:
           PACKAGES: ${{ matrix.work }}
         run: |
           set -uo pipefail
-          # macOS removes this variable when it starts /bin/bash, so it is set here.
-          export DYLD_LIBRARY_PATH="$PWD/pkg/speech/native/macos"
+          # The test programs are not in an application bundle, so they get the folder of the libraries. The compiler does
+          # not give DYLD_LIBRARY_PATH to them.
+          sed -i.old "s|-Wl,-rpath,@loader_path/../Frameworks|&\", \"-Wl,-rpath,$PWD/pkg/speech/native/macos|" pkg/speech/package.blood
+          grep "macos: Link" pkg/speech/package.blood
           failed=()
           for p in $PACKAGES; do
             echo "== $p"
@@ -124,6 +126,21 @@ jobs:
           "$cli" transcribe --model tinyasr --lang en --mode memo --no-summarize --no-save --format txt pkg/app/look/test-en.wav | tee "$RUNNER_TEMP/words.txt"
           # The recognizer for Linux writes the same words.
           grep -qi "ask what you can do for your country" "$RUNNER_TEMP/words.txt"
+      - name: Parakeet, the speakers and Gemma write the words too
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          cli="$RUNNER_TEMP/out/Moustache.app/Contents/MacOS/moustache-cli"
+          export MOUSTACHE_DATA_DIR="$RUNNER_TEMP/with a space é"
+          failed=0
+          for model in parakeet speakers gemma; do "$cli" --quiet models install $model || failed=1; done
+          afconvert -f m4af -d aac pkg/app/look/test-en.wav "$RUNNER_TEMP/test.m4a"
+          try() { echo "== $*"; "$cli" transcribe --lang en --no-summarize --no-save --format txt "$@" | tee "$RUNNER_TEMP/words.txt"; grep -qi "country" "$RUNNER_TEMP/words.txt" || { echo "::error::No words: $*"; failed=1; }; }
+          try --model parakeet --mode memo pkg/app/look/test-en.wav
+          try --model parakeet --mode meeting pkg/app/look/test-en.wav
+          try --model parakeet --mode memo "$RUNNER_TEMP/test.m4a"
+          try --model gemma --mode memo pkg/app/look/test-en.wav
+          exit $failed
       - name: Pictures of the pages
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |
@@ -137,6 +154,9 @@ jobs:
       - name: Start and end the application as a user does
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: scripts/macos/user-flows.sh "$RUNNER_TEMP/out/Moustache.app" "$RUNNER_TEMP/pictures/flows"
+      - name: Dictate as a user does
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        run: scripts/macos/dictate.sh "$RUNNER_TEMP/out/Moustache.app" "$RUNNER_TEMP/pictures/dictate"
       - name: Update one test build to another one
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |

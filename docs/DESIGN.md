@@ -197,7 +197,7 @@ These files contain no decisions. All rules are in Blood, in `pkg/platform/mac/r
 | Application in front | `GetForegroundWindow` | NSWorkspace and the accessibility interface |
 | Notification area | `Shell_NotifyIcon` | NSStatusItem in the menu bar |
 | Start at login | Registry | Launch agent in the application, through SMAppService |
-| Light and dark, accent color | Registry | Effective appearance of the application |
+| Light and dark | Registry | Setting `AppleInterfaceStyle` |
 | Window buttons | Moustache draws them | macOS draws them at the left |
 | Downloads | WinHTTP | NSURLSession, HTTPS only |
 | SHA-256 and ECDSA P-256 | Windows CNG | CommonCrypto and Security |

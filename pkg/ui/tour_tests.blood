@@ -40,7 +40,7 @@ test "the tour goes back, and starts at its first part again" {
 test "the tour tells the key that the user chose" {
     let s = on_tour(.Talk)
     s.settings.keys.key = .RightCtrl
-    assert stage(move s, .Main).shows("Hold Right Ctrl")
+    assert stage(move s, .Main).shows(if moustache.ON_MAC { "Hold Right Option" } else { "Hold Right Ctrl" })
 }
 
 test "a name from the tour goes to the dictionary, and the field is ready for the next one" {
