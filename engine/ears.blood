@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `moustache-ears FOLDER`: the recognizer of Moustache for TinyASR, as a program of its own. It uses the engine of
+//! `moustache-ears FOLDER`: the recognizer of Moustache for TinyASR and Cohere Transcribe, as a program of its own. It uses the engine of
 //! blood-stt. `build.sh` puts this file next to that engine.
 //!
 //! Standard input has requests: the letter `r`, the length of the rest in four bytes (little-endian), and then:
 //! the number of the request in four bytes, the length of the languages in two bytes, the languages, and the sound
 //! (16,000 samples a second, one channel, 16 bits). The languages look like `nl=nl-sv-no-da-is-af.tzf.gz,en=en-ru-uk.tzf.gz`:
 //! each language that the user speaks, and its file in FOLDER. With one language there is no detection.
+//! With more, the program looks for the pauses where the user changes the language, and hears each part in its own language.
+//! The file of Cohere Transcribe (`.gguf`) has many languages: then each language has the same file. That model does not tell
+//! when it hears a word, so those times are an estimate.
 //!
 //! Standard output has one line of JSON for each request. The program opens the files in FOLDER and nothing else,
 //! and it uses no connection. On Windows, start it in FOLDER with the argument `.`: Windows gives the argument in the
@@ -19,16 +22,28 @@ const MOST: u64 = 30 * 60 * 32_000 + 65_536
 const SURE: f32 = 0.9
 /// 2.5 seconds of speech. With less, the detector does not name a language that the user did not choose.
 const ENOUGH: u64 = 40_000
+/// A pause this long can be a change of language: 0.28 s, in frames of 40 ms.
+const PAUSE: u64 = 7
+/// With less speech than this (0.6 s) a piece stays with its neighbour.
+const SPOKEN: u64 = 15
+/// What a change of language costs, against the logarithm of the chances. A short doubt in one piece is then no change.
+const CHANGE: f32 = 4.0
+/// The least chance of a language in one piece, so that one piece alone can still be another language.
+const LEAST: f32 = 0.002
+const FRAME: u64 = 640
+
 /// How late the model writes a word after its sound, in seconds.
 const LATE: f64 = 0.32
 
 struct Choice { code: str, file: str }
 
-struct Pack { file: str, models: ears.session.Models }
+/// One of the two is there. (A list, so that the model is used where it is and never copied.)
+struct Pack { file: str, tiny: Vec<ears.session.Models>, large: Vec<ears.large.Large> }
 
 struct Ear {
     folder: str,
     vad: Vec<u8>,
+    listener: Vec<ears.vad.Vad>,
     guesser: Vec<ears.lid.Guesser>,
     packs: Vec<Pack>,
 }
@@ -38,6 +53,9 @@ struct Request { id: u32, choices: Vec<Choice>, sound: Vec<f32> }
 /// What the detector found. `other` is a language that the user did not choose.
 struct Spoken { at: u64, sure: f32, other: str }
 
+/// The samples `from..to` have the language `at` of the request.
+struct Part { at: u64, from: u64, to: u64 }
+
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     let a = std.os.args()
     if a.len() != 1 {
@@ -46,12 +64,12 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std
     }
     provide { std.tasks.PoolTasks } {
         let half = std.tasks.Tasks.width() / 2
-        provide { ears.par.Few(if half < 2 { 2 } else if half > 4 { 4 } else { half }) } { serve(a[0]) }
+        provide { ears.par.Few(if half < 2 { 2 } else if half > 4 { 4 } else { half }), ears.card.Cards.No } { serve(a[0]) }
     }
 }
 
-fn serve(folder: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
-    let ear = Ear { folder: folder.clone(), vad: Vec.new(), guesser: Vec.new(), packs: Vec.new() }
+fn serve(folder: str) needs { ears.card.Cards, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let ear = Ear { folder: folder.clone(), vad: Vec.new(), listener: Vec.new(), guesser: Vec.new(), packs: Vec.new() }
     let b = std.bytes.Bytes.new()
     loop {
         let n = std.sys.Stdio.read_in_max(mut b, 1 << 16) catch { _ => 0 }
@@ -68,7 +86,7 @@ fn serve(folder: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.ta
     }
 }
 
-fn answer(mut ear: Ear, b: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+fn answer(mut ear: Ear, b: [u8]) needs { ears.card.Cards, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let id = ears.tensors.u32_at(b, 0)
     let line = try { heard(mut ear, request(id, b)?)? } catch { e => "\"wrong\":${ears.main.quoted(e.why)}" }
     std.sys.Stdio.write_out_no_sigpipe("{\"id\":$id,$line}\n") catch { _ => std.sys.Process.exit(0) }
@@ -98,33 +116,171 @@ fn is_file_name(name: str) -> bool {
     true
 }
 
-fn heard(mut ear: Ear, r: Request) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
-    if ear.vad.len() == 0 { ear.vad = ears.voice.read("${ear.folder}/silero_vad.onnx.gz")? }
-    let spoken = if r.choices.len() == 1 { Spoken { at: 0, sure: 1.0, other: "" } } else { language(mut ear, r)? }
-    let choice: view Choice = r.choices[spoken.at]
-    let which = ready_pack(mut ear, choice.file)?
-    let m: view ears.session.Models = ear.packs[which].models
-    let .Some(l) = ears.voice.language_of(m, choice.code) else { fail wrong("no ${choice.code} in ${choice.file}") }
-    let words = words_of(m, r.sound, l)
-    let out = "\"language\":${ears.main.quoted(choice.code)},\"sure\":${std.text.fmt_f32_fixed(spoken.sure, 2)},\"other\":${ears.main.quoted(spoken.other)},\"words\":["
-    for i in 0..words.len() {
-        if i > 0 { out.push(",") }
-        let w: view ears.text.Word = words[i]
-        let from = ms(w.t - LATE)
-        let to = std.num.max(ms(w.tw - LATE) + 120, from + 80)
-        out.push("{\"w\":${ears.main.quoted(ears.text.show_quotes(w.w, m.asr.langs[l]))},\"join\":${if w.join { "true" } else { "false" }},\"from\":$from,\"to\":$to}")
+fn heard(mut ear: Ear, r: Request) -> str needs { ears.card.Cards, std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    if ear.vad.len() == 0 {
+        ear.vad = ears.voice.read("${ear.folder}/silero_vad.onnx.gz")?
+        ear.listener.push(ears.vad.Vad.from_onnx(ear.vad)?)
+    }
+    let spoken = Spoken { at: 0, sure: 1.0, other: "" }
+    let parts: Vec<Part> = [Part { at: 0, from: 0, to: r.sound.len() }]
+    if r.choices.len() > 1 {
+        let speech = ears.whole.voiced(ear.listener[0], 0.5, 0.35, r.sound)
+        spoken = language(mut ear, r)?
+        parts = parts_of(ear.guesser[0], r, speech, spoken.at)
+    }
+    // The language of the answer is the one with the most sound.
+    let long: Vec<u64> = Vec.filled<u64>(r.choices.len(), 0)
+    for p in parts { long[p.at] += p.to - p.from }
+    let main: u64 = 0
+    for i in 0..long.len() { if long[i] > long[main] { main = i } }
+    let out = "\"language\":${ears.main.quoted(r.choices[main].code)},\"sure\":${std.text.fmt_f32_fixed(spoken.sure, 2)},\"other\":${ears.main.quoted(spoken.other)},\"words\":["
+    let none = true
+    for p in parts {
+        let choice: view Choice = r.choices[p.at]
+        let which = ready_pack(mut ear, choice.file)?
+        let more = if ear.packs[which].large.len() > 0 {
+            ear.packs[which].large[0].language = choice.code.clone()
+            large_words(ear.packs[which].large[0], ear.listener[0], r.sound, p)
+        } else { tiny_words(ear.packs[which].tiny[0], choice, r.sound, p)? }
+        if more == "" { continue }
+        if !none { out.push(",") }
+        out.push(more)
+        none = false
     }
     out.push("]")
     out
 }
 
+fn word_line(text: str, join: bool, from: u64, to: u64) -> str {
+    "{\"w\":${ears.main.quoted(text)},\"join\":${if join { "true" } else { "false" }},\"from\":$from,\"to\":$to}"
+}
+
+fn tiny_words(m: ears.session.Models, choice: Choice, sound: [f32], p: Part) -> str needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let .Some(l) = ears.voice.language_of(m, choice.code) else { fail wrong("no ${choice.code} in ${choice.file}") }
+    let words = words_of(m, sound[p.from..p.to], l)
+    let start = p.from / 16
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(",") }
+        let w: view ears.text.Word = words[i]
+        let from = ms(w.t - LATE)
+        let to = std.num.max(ms(w.tw - LATE) + 120, from + 80)
+        out.push(word_line(ears.text.show_quotes(w.w, m.asr.langs[l]), w.join, start + from, start + to))
+    }
+    out
+}
+
+/// Each word gets a share of the speech, by its number of bytes.
+fn large_words(m: ears.large.Large, listener: ears.vad.Vad, sound: [f32], p: Part) -> str needs { ears.card.Cards, std.tasks.Tasks } {
+    let x = sound[p.from..p.to]
+    let words = [w.clone() for w in m.words(x).split(" ") if w != ""]
+    if words.len() == 0 { return "" }
+    let frames: Vec<u64> = []
+    let speech = ears.whole.voiced(listener, 0.5, 0.35, x)
+    for i in 0..speech.len() { if speech[i] { frames.push(i) } }
+    if frames.len() == 0 { for i in 0..std.num.max(speech.len(), 1) { frames.push(i) } }
+    let all: u64 = 0
+    for w in words { all += w.len() }
+    let start = p.from / 16
+    let before: u64 = 0
+    let out = ""
+    for w in words {
+        if before > 0 { out.push(",") }
+        let from = frames[before * frames.len() / all] * 40
+        before += w.len()
+        let to = frames[(before * frames.len() + all - 1) / all - 1] * 40 + 40
+        out.push(word_line(w, false, start + from, start + std.num.max(to, from + 40)))
+    }
+    out
+}
+
+/// Cuts at the pauses, finds how well each language fits each piece, and takes the row of languages that fits best when each
+/// change has a cost. Neighbours with one language are one part.
+fn parts_of(g: ears.lid.Guesser, r: Request, speech: [bool], whole: u64) -> Vec<Part> needs { std.tasks.Tasks } {
+    let cuts = cuts_at_pauses(speech)
+    let end = r.sound.len()
+    if cuts.len() == 0 { return [Part { at: whole, from: 0, to: end }] }
+    cuts.push(end / FRAME)
+    let n = r.choices.len()
+    let cost = Vec.filled<f32>(n, 0.0)
+    let back: Vec<Vec<u64>> = []
+    let a: u64 = 0
+    for c in cuts {
+        let fit = misfits(g, r, r.sound[a * FRAME..c * FRAME])
+        let now: Vec<f32> = []
+        let from: Vec<u64> = []
+        for i in 0..n {
+            let best = i
+            for j in 0..n { if cost[j] + CHANGE < cost[best] + (if best == i { 0.0 } else { CHANGE }) { best = j } }
+            now.push(cost[best] + (if best == i { 0.0 } else { CHANGE }) + fit[i])
+            from.push(best)
+        }
+        cost = now
+        back.push(from)
+        a = c
+    }
+    let at = whole
+    for i in 0..n { if cost[i] < cost[at] { at = i } }
+    let row: Vec<u64> = Vec.filled<u64>(cuts.len(), at)
+    let k = cuts.len()
+    while k > 0 {
+        k -= 1
+        row[k] = at
+        at = back[k][at]
+    }
+    let out: Vec<Part> = []
+    let from: u64 = 0
+    for i in 0..cuts.len() {
+        let last = i + 1 == cuts.len()
+        if !last && row[i + 1] == row[i] { continue }
+        let to = if last { end } else { cuts[i] * FRAME }
+        out.push(Part { at: row[i], from, to })
+        from = to
+    }
+    out
+}
+
+/// The middle of each pause that has enough speech before it and after it.
+fn cuts_at_pauses(speech: [bool]) -> Vec<u64> {
+    let left: u64 = 0
+    for s in speech { if s { left += 1 } }
+    let out: Vec<u64> = []
+    let said: u64 = 0
+    let quiet: u64 = 0
+    for i in 0..speech.len() {
+        if !speech[i] { quiet += 1; continue }
+        if quiet >= PAUSE && said >= SPOKEN && left >= SPOKEN {
+            out.push(i - quiet / 2)
+            said = 0
+        }
+        quiet = 0
+        said += 1
+        left -= 1
+    }
+    out
+}
+
+/// For each language of the user, how badly it fits this sound.
+fn misfits(g: ears.lid.Guesser, r: Request, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let speech = g.speech(x)
+    if speech.len() < 4_800 { return Vec.filled<f32>(r.choices.len(), 0.0) }
+    let chances = g.guess(speech)
+    let fit = [chance_of(g.langs, chances, c.code) for c in r.choices]
+    let sum: f32 = 0.0
+    for f in fit { sum += f }
+    if sum <= 0.0 { return Vec.filled<f32>(r.choices.len(), 0.0) }
+    [0.0 - std.num.max(f / sum, LEAST).ln() for f in fit]
+}
+
 fn ms(seconds: f64) -> u64 { if seconds <= 0.0 { 0 } else { (seconds * 1000.0).to_u64() } }
 
 /// The file is read at its first use. Dutch and English stay in the memory together, so a change of language is fast.
-fn ready_pack(mut ear: Ear, file: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+fn ready_pack(mut ear: Ear, file: str) -> u64 needs { ears.card.Cards, std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
     for i in 0..ear.packs.len() { if ear.packs[i].file == file { return i } }
-    let models = ears.voice.models("${ear.folder}/$file", ear.vad)?
-    ear.packs.push(Pack { file: file.clone(), models })
+    let path = "${ear.folder}/$file"
+    ear.packs.push(if file.ends_with(".gguf") { Pack { file: file.clone(), tiny: Vec.new(), large: [ears.large.open(path, ear.vad)?] } } else {
+        Pack { file: file.clone(), tiny: [ears.voice.models(path, ear.vad)?], large: Vec.new() }
+    })
     ear.packs.len() - 1
 }
 

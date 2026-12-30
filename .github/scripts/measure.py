@@ -2,6 +2,7 @@
 
 ENGINE is one of these:
   ears         moustache-ears with Dutch and English allowed, so its language detection is in the result
+  ears:NAME    the same with a model from the list below
   cli:NAME     moustache-cli with the model NAME, as a user starts it
   stt:NAME     another model in the program of blood-stt, from the list below. It gets the language
   stt:NAME:auto  the same, but the model finds the language itself
@@ -199,7 +200,11 @@ def main():
             if kind == "ears" or ":detect" in engine or file.startswith("silero"):
                 get(f"{TINY}/{file}", sha256, models / file)
     if kind == "ears":
-        ears, found, wrong_language, seconds = Ears(programs / "moustache-ears", models), [], 0, 0.0
+        large = None
+        if name:
+            path, sha256 = GGUF[name]
+            large = get(f"https://huggingface.co/handy-computer/{path}", sha256, models / path.rsplit("/", 1)[1]).name
+        ears, found, wrong_language, seconds = Ears(programs / "moustache-ears", models, large), [], 0, 0.0
         ears.hear(bytes(32000), ("nl",)), ears.hear(bytes(32000), ("en",))
         for sound, _ in clips:
             with wave.open(str(sound)) as file:
