@@ -10,7 +10,14 @@ $ErrorActionPreference = "Stop"
 $began = Get-Date
 . "$PSScriptRoot/desk.ps1"
 
-function Get-Megabytes($process) { $process.Refresh(); [math]::Round($process.PrivateMemorySize64 / 1MB) }
+function Get-Ears { Get-Process moustache-ears -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$dir\*" } }
+# TinyASR runs in its own program. The other models are in Moustache itself.
+function Get-Megabytes($process) {
+  $process.Refresh()
+  $sum = $process.PrivateMemorySize64
+  foreach ($one in Get-Ears) { $sum += $one.PrivateMemorySize64 }
+  [math]::Round($sum / 1MB)
+}
 
 # A click on the bar starts a dictation, so Moustache loads its models as it does for a user. The keyboard hook ignores
 # simulated keys, and this computer has no microphone, so the dictation itself ends with a message.
@@ -27,7 +34,8 @@ function Start-WithModels {
   while ((Get-Date) -lt $end -and -not $app.HasExited -and $high -lt $before + 600) { Start-Sleep -Milliseconds 500; if (-not $app.HasExited) { $high = [math]::Max($high, (Get-Megabytes $app)) } }
   if ($app.HasExited) { throw "Moustache stopped with code $($app.ExitCode) while it loaded its models" }
   Write-Host "Memory: $before MB before the click, $high MB after it"
-  if ($high -lt $before + 300) { Save-Screen "no-models"; throw "A click on the bar loaded no model" }
+  $needed = if (Get-Ears) { 100 } else { 300 }
+  if ($high -lt $before + $needed) { Save-Screen "no-models"; throw "A click on the bar loaded no model" }
   $app
 }
 
@@ -107,6 +115,7 @@ foreach ($round in 1, 2) {
   Start-Process $exe -ArgumentList "--quit"
   Wait-Until 60 "round ${round}: Moustache ends with its models loaded" { $app.HasExited }
   if ($app.ExitCode -ne 0) { throw "Round ${round}: Moustache ended with code $($app.ExitCode)" }
+  Wait-Until 10 "round ${round}: the recognizer ends with Moustache" { -not (Get-Ears) }
   if (Test-Path $marker) { throw "Round ${round}: the mark stays after a normal end" }
 }
 

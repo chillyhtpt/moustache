@@ -14,7 +14,7 @@ priv fn write_in_posix(child: Child, bytes: [u8]) -> bool needs { Posix } {
     if std.os.target() is .Windows { return false }
     let at: u64 = 0
     while at < bytes.len() {
-        let done = std.os.Libc.write(child.input.to_i32(), bytes[at..bytes.len()]) catch { _ => return false }
+        let done = std.os.Libc.write(child.input.to_i32(), bytes[at..bytes.len()]) catch { std.os.Errno { .. } => return false }
         if done <= 0 { return false }
         at += done.to_u64()
     }
@@ -25,10 +25,10 @@ priv fn read_in_posix(child: Child, mut out: Vec<u8>) -> PipeState needs { Posix
     if std.os.target() is .Windows { return .Closed }
     let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
     batch.items[0] = std.os.PollFd { fd: child.output.to_i32(), events: 1, revents: 0 }
-    let count = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 20) catch { _ => 0 }
+    let count = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 20) catch { std.os.Errno { .. } => 0 }
     if count == 0 { return .Quiet }
     let piece = Vec.filled<u8>(65_536, 0)
-    let got = std.os.Libc.read(child.output.to_i32(), mut piece) catch { _ => 0 }
+    let got = std.os.Libc.read(child.output.to_i32(), mut piece) catch { std.os.Errno { .. } => 0 }
     if got <= 0 { return .Closed }
     piece.truncate(got.to_u64())
     out.append_move(piece)

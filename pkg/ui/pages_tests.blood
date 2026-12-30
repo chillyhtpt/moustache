@@ -127,7 +127,7 @@ test "a switch saves the complete settings" {
 }
 
 test "a list of choices opens, saves the choice, and closes with Escape" {
-    let shown = tall_stage(in_section(.Short))
+    let shown = tall_stage(in_section(.More))
     assert !shown.has("Dutch")
     assert shown.press("Automatic")
     assert shown.press("Dutch")
@@ -407,8 +407,8 @@ priv fn all_states() -> Vec<State> {
         settings.settings_page.voices = [moustache.store.Voice { id: moustache.store.VoiceId { raw: 3 }, name: "Anna", owner: .Other, samples: 1, changed_at: moment(0) }]
         out.push(move settings)
     }
-    for menu in [Setting.Key, Setting.Microphone, Setting.Language, Setting.MeetingLanguage] {
-        let open = in_section(if menu is .MeetingLanguage { .More } else { .Short })
+    for menu in [Setting.Key, Setting.Microphone, Setting.Languages, Setting.Language, Setting.MeetingLanguage] {
+        let open = in_section(if menu is .MeetingLanguage || menu is .Language { .More } else { .Short })
         open.settings_page.menu = .Some(menu)
         out.push(move open)
     }

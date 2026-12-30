@@ -185,7 +185,10 @@ fn State.spoken_choices(s: State, count: u64) -> Vec<Choice> {
     out
 }
 
-fn State.spoken_names(s: State) -> str { std.text.join([moustache.language_name(code) for code in s.settings.speech.languages], ", ") }
+fn State.spoken_names(s: State) -> str {
+    if s.settings.speech.languages.is_empty() { return "Choose" }
+    std.text.join([moustache.language_name(code) for code in s.settings.speech.languages], ", ")
+}
 
 fn language_label(code: Option<str>) -> str {
     let .Some(wanted) = code else { return "Automatic" }

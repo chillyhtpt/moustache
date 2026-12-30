@@ -11,7 +11,7 @@ if ((Get-Item $Installer).Length -gt 12MB) { throw "The installer is too large" 
 $p = Start-Process $Installer -ArgumentList "/S" -Wait -PassThru
 if ($p.ExitCode -ne 0) { throw "The installer stopped with code $($p.ExitCode)" }
 foreach ($name in "Moustache.exe", "moustache-cli.exe", "vcruntime140.dll", "tray.png", "window.png", "NunitoSans-Regular.ttf", "NunitoSans-SemiBold.ttf",
-  "Grandstander-Bold.ttf", "MoustacheMarks.ttf", "FONTS-LICENSE.txt", "uninstall.exe") {
+  "Grandstander-Bold.ttf", "MoustacheMarks.ttf", "FONTS-LICENSE.txt", "moustache-ears.exe", "moustache-ears-licenses.txt", "test-en.wav", "uninstall.exe") {
   if (-not (Test-Path "$dir\$name")) { throw "$name is not installed" }
 }
 if (Get-App) { throw "An installation without questions must not start Moustache" }

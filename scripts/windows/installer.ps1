@@ -4,6 +4,8 @@
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Programs,
+  # The folder with moustache-ears.exe from engine.yml.
+  [Parameter(Mandatory = $true)][string]$Ears,
   [Parameter(Mandatory = $true)][string]$Files,
   [Parameter(Mandatory = $true)][string]$OutFolder
 )
@@ -22,6 +24,7 @@ $makensis = (Get-ChildItem (Join-Path $env:RUNNER_TEMP "nsis") -Recurse -Filter 
 
 New-Item -ItemType Directory -Force -Path $files, $OutFolder | Out-Null
 Copy-Item "$Programs\Moustache.exe", "$Programs\moustache-cli.exe" $files
+Copy-Item "$Ears\moustache-ears.exe", "$Ears\moustache-ears-licenses.txt" $files
 Copy-Item "$root\pkg\app\look\*" $files
 # The C++ runtime from the folder that Microsoft lets programs distribute.
 $runtime = Get-ChildItem (Join-Path $env:VCToolsInstallDir "..\..\..\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll") |

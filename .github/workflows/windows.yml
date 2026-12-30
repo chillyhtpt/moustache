@@ -137,8 +137,14 @@ jobs:
             if ($start -match "litert|sherpa|onnx") { throw "$name does not start without a speech library" }
           }
 
+      - name: Get the recognizer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ears-windows
+          path: ${{ runner.temp }}/ears
+
       - name: Make the installer
-        run: ./scripts/windows/installer.ps1 -Programs $env:RUNNER_TEMP -Files "$env:RUNNER_TEMP\program" -OutFolder "$env:RUNNER_TEMP\setup"
+        run: ./scripts/windows/installer.ps1 -Programs $env:RUNNER_TEMP -Ears "$env:RUNNER_TEMP\ears" -Files "$env:RUNNER_TEMP\program" -OutFolder "$env:RUNNER_TEMP\setup"
 
       # These are downloads for a test. Only release.yml publishes them.
       - name: Keep the installer
@@ -181,6 +187,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "The recognition failed" }
           Write-Host "Words: $words"
           if ($words.Trim().Length -lt 10) { throw "The recognition gave no words" }
+
+      # The programs look for moustache-ears next to themselves, as after an installation.
+      - name: Install TinyASR and write the words of recordings
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item "$env:RUNNER_TEMP\ears\moustache-ears.exe" $env:RUNNER_TEMP
+          $cli = "$env:RUNNER_TEMP\moustache-cli.exe"
+          $data = "$env:RUNNER_TEMP\data"
+          & $cli --data-dir $data models install tinyasr --languages nl,en
+          if ($LASTEXITCODE -ne 0) { throw "The installation of the model failed" }
+          foreach ($lang in "en", "auto") {
+            $words = & $cli --data-dir $data transcribe "pkg\app\look\test-en.wav" --mode memo --model tinyasr --lang $lang --format txt --no-save | Out-String
+            Write-Host "Words (${lang}): $words"
+            if ($LASTEXITCODE -ne 0 -or $words -notmatch "country") { throw "TinyASR did not write the words with --lang $lang" }
+          }
 
       # Windows itself reads these formats. The same words must come out of each file.
       - name: Write the words of an MP3, an M4A and a video
@@ -244,6 +266,10 @@ jobs:
           $setup = (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName
           ./scripts/windows/user-flows.ps1 -Installer $setup -Pictures "$env:RUNNER_TEMP\pictures"
           ./scripts/windows/verify-installer.ps1 -Installer $setup
+
+      # Version 1.0.1 with its model, and then this version: without a connection, and with one.
+      - name: Change the model of version 1.0.1
+        run: ./scripts/windows/verify-models.ps1 -Installer (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName -Pictures "$env:RUNNER_TEMP\pictures"
 
       - name: Update to the newest release with the button
         if: inputs.version != ''
