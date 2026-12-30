@@ -93,7 +93,11 @@ jobs:
           work="$RUNNER_TEMP/work"
           chmod +x "$work"/programs/moustache-* "$work/programs/blood-stt"
           export LD_LIBRARY_PATH="$work/programs/lib"
-          if [[ "$ENGINE" == cli:parakeet ]]; then python3 .github/scripts/native.py parakeet "$work/models"; fi
+          if [[ "$ENGINE" == cli:parakeet ]]; then
+            sudo apt-get update -q; sudo apt-get install -y -q --no-install-recommends llvm-18
+            export PATH="/usr/lib/llvm-18/bin:$PATH"
+            python3 .github/scripts/native.py parakeet "$work/models"
+          fi
           echo "| Engine | Language | Recordings | Word errors | Time | Memory | Wrong language |" >> "$GITHUB_STEP_SUMMARY"
           echo "| --- | --- | --: | --: | --: | --: | --: |" >> "$GITHUB_STEP_SUMMARY"
           python3 .github/scripts/measure.py "$ENGINE" "$LANGUAGE" "$CLIPS" "$work" | tee -a "$GITHUB_STEP_SUMMARY"
