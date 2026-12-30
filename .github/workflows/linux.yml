@@ -65,7 +65,8 @@ jobs:
         run: |
           set -euo pipefail
           blood pkg fetch
-          for p in core text flow platform speech store ui app cli pictures; do blood check "pkg/$p"; blood lint "pkg/$p"; done
+          python3 .github/scripts/test_lists.py
+          for p in core text flow platform speech store ui app cli pictures mac maccli; do blood check "pkg/$p"; blood lint "pkg/$p"; done
 
       - name: Test
         if: matrix.work != 'check'

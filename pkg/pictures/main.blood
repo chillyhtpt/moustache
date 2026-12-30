@@ -148,6 +148,11 @@ priv fn turn_to(mut s: moustache.ui.State, wanted: str) {
         "settings" => { let _ = s.update(.Go(.Settings)) }
         "more" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(.More)) }
         "help" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(.Help)) }
+        // As on a Mac that did not get the permissions yet.
+        "access" | "access-settings" => {
+            let _ = s.update(.AccessIs(.Some(moustache.ui.Access { microphone: .Yes, other_apps: .No, keyboard: .NotAsked })))
+            if wanted == "access-settings" { let _ = s.update(.Go(.Settings)) }
+        }
         "history" => { let _ = s.update(.Go(.History)) }
         "insights" => { let _ = s.update(.Go(.Insights)) }
         "lab" => { let _ = s.update(.Go(.Lab)) }

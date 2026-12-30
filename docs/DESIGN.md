@@ -65,10 +65,12 @@ The user can skip it. Each part has the function itself, such as a field for a n
 | `pkg/flow` | `moustache.flow` | Key gestures, dictation queue, polish checks, meeting segments and notes | No |
 | `pkg/store` | `moustache.store` | Database, and import from the old Moustache | No |
 | `pkg/speech` | `moustache.speech` | LiteRT-LM, sherpa-onnx, model list | Yes |
-| `pkg/platform` | `moustache.platform` | Windows input, audio, paste, call detection, credentials, HTTPS | Yes |
+| `pkg/platform` | `moustache.platform` | Input, audio, paste, call detection, credentials and HTTPS for Windows and for macOS | Yes |
 | `pkg/ui` | `moustache.ui` | Bar and main window | No |
 | `pkg/app` | `moustache.app` | Desktop entry point, worker tasks and Windows installer definition | No |
 | `pkg/cli` | `moustache.cli` | Command line, Model Context Protocol (MCP) server, and the transcript of a file | No |
+| `pkg/mac` | `moustache.mac` | Entry point of the desktop application on a Mac | No |
+| `pkg/maccli` | `moustache.maccli` | Entry point of the command line on a Mac | No |
 | `pkg/pictures` | `moustache.pictures` | Pictures of the pages for a look at the design | No |
 
 ## Engineering rules
@@ -78,7 +80,7 @@ The user can skip it. Each part has the function itself, such as a field for a n
 3. Use an enum for a state. Do not use a group of flags.
 4. Name each failure in `fails`. Do not discard a failure.
 5. Write each test title as a sentence.
-6. Do not use the TLS or cryptography packages of Blood. They have no audit. Use WinHTTP and Windows CNG.
+6. Do not use the TLS or cryptography packages of Blood. They have no audit. Use WinHTTP and Windows CNG, or NSURLSession and Security on a Mac.
 7. Do not log audio, dictated text, window titles or keys.
 
 ## Program structure
@@ -171,6 +173,78 @@ The next start finds the file of a run that did not end in the normal way, and t
 
 Moustache takes the title bar away and draws its own buttons. `pkg/platform/win/frame.blood` gives Windows the parts of the window.
 Windows still does the shadow, the round corners, the change of size and the places at the edges of the screen.
+
+## macOS
+
+Moustache for the Mac uses the same packages as Moustache for Windows. Only the layers of `moustache.platform` are different.
+A Blood program has one `main`, so the Mac has its own entry packages: `pkg/mac` and `pkg/maccli`.
+It needs a Mac with Apple silicon and macOS 14.4 or later. macOS 14.4 is the first version that gives the sound of one other application.
+
+The files in `pkg/platform/mac/*.m` are Objective-C and not Blood. The frameworks AppKit, AVFoundation and ServiceManagement have
+only Objective-C interfaces, and a part of Core Audio needs an Objective-C block. Blood cannot call these.
+These files contain no decisions. All rules are in Blood, in `pkg/platform/mac/rules.blood`, and their tests run on each system.
+
+| Function | Windows | macOS |
+| --- | --- | --- |
+| Data folder | `LOCALAPPDATA` | `~/Library/Application Support/com.moustache.desktop` |
+| One copy, and a second start | Mutex and window message | File lock and distributed notification |
+| Dictation key | Low-level keyboard hook | Event tap. Input Monitoring gives the release of Caps Lock. |
+| Microphone | WASAPI | Core Audio, and AudioConverter to 16 kHz |
+| Sound of a meeting | WASAPI loopback of one process | Core Audio process tap with a private aggregate device |
+| Mute switch of the microphone | Endpoint volume | Mute property of the device |
+| Call detection | Audio sessions and window titles | Audio process objects and window titles |
+| Paste and clipboard | `SendInput` and the clipboard | Keyboard event Command+V and NSPasteboard |
+| Application in front | `GetForegroundWindow` | NSWorkspace and the accessibility interface |
+| Notification area | `Shell_NotifyIcon` | NSStatusItem in the menu bar |
+| Start at login | Registry | Launch agent in the application, through SMAppService |
+| Light and dark, accent color | Registry | Effective appearance of the application |
+| Window buttons | Moustache draws them | macOS draws them at the left |
+| Downloads | WinHTTP | NSURLSession, HTTPS only |
+| SHA-256 and ECDSA P-256 | Windows CNG | CommonCrypto and Security |
+| File windows | `IFileDialog` | NSOpenPanel and NSSavePanel |
+| MP3, M4A and video | Media Foundation | AVAssetReader |
+| Languages of the user | `GetUserPreferredUILanguages` | `NSLocale` |
+| Speech libraries | Download at the first use | In the application, in `Contents/Frameworks` |
+| Record of a crash | Windows event log | Only the file of the last run |
+
+The keys have other names on a Mac, because a MacBook has no right Control, Scroll Lock or Insert.
+Their places are: Right Option, Right Command and F13. Caps Lock is the same.
+
+### Permissions
+
+macOS asks the user for these permissions. Moustache shows a button for each one in the setup, on the pages and in Settings.
+
+| Permission | Why |
+| --- | --- |
+| Microphone | Dictation and meetings. |
+| Accessibility | The dictation key, and the paste in other applications. |
+| Input Monitoring | Only for Caps Lock. Without it, Caps Lock starts and stops with two presses. |
+| System Audio Recording | The voices of the other people in a meeting. macOS does not tell a program if the user allowed this. |
+
+The test version has an ad-hoc signature, because Moustache has no Apple certificate.
+Apple says that such a signature belongs to one version of the code only. macOS cannot connect a permission with the next version:
+[TN3127: Inside Code Signing: Requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+The user thus gives the permissions again after each update. The application tells this.
+A signature with a Developer ID solves this. The code does not need a change.
+
+### Test version
+
+`scripts/macos/bundle.sh` makes the application, and `scripts/macos/dmg.sh` makes the disk image. The workflow is `.github/workflows/macos.yml`.
+macOS blocks the first start of a program without a certificate. The user allows this one program in System Settings, Privacy and Security, with "Open Anyway".
+Do not tell a user to switch off this protection for the complete computer.
+
+### Updates on a Mac
+
+The Mac reads its own list, `moustache-mac.txt`. The list `moustache.txt` for Windows does not change.
+`.github/scripts/test_lists.py` tests the form of both lists. `.github/scripts/sign_mac.py` writes the list for the Mac.
+The list has one file, because the signature belongs to the complete application.
+
+1. Moustache unpacks the new application in its data folder, and checks the signature with `codesign`.
+2. It moves the old application to its data folder, and moves the new application to the old place. After a problem it puts the old one back.
+3. It starts the new application, saves its data and ends.
+4. The new application deletes the old one.
+
+This is not possible when the user starts Moustache from the disk image. Moustache then tells the user to move it to Applications.
 
 ## Updates and releases
 
@@ -271,4 +345,4 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 - The recovery folder keeps the last five recent recordings for seven days. The app has no control to use them.
 - The compiler needs more than 1.3 GB of memory to write the Windows code of the app or of the command line. The Linux server stopped both builds at this limit. Only the smaller programs `moustache.platform.probe.main` and `moustache.speech.check.main` gave Windows code there.
 - `blood test` for `pkg/store`, `pkg/app` and `pkg/core` also exceeds this limit. Test each file of `pkg/store` and `pkg/app` separately. `pkg/core` has no tests of its own.
-- Moustache runs on Windows only.
+- The version for the Mac is a test version. See "macOS".

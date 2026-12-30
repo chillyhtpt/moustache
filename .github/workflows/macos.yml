@@ -1,0 +1,160 @@
+# Builds and tests Moustache on a Mac with Apple silicon, and makes a test version. It publishes nothing.
+name: macOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [macos]
+    paths:
+      - "pkg/**"
+      - "engine/**"
+      - "scripts/macos/**"
+      - "workspace.blood"
+      - "package.lock"
+      - ".github/scripts/**"
+      - ".github/workflows/macos.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+  BLOOD_SHA256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+
+jobs:
+  test:
+    name: Test ${{ matrix.work }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        work: ["core text flow platform speech", "store ui app cli"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Blood and the libraries
+        run: &tools |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          tools=$(dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)")
+          echo "$tools" >> "$GITHUB_PATH"
+          python3 .github/scripts/native.py
+          "$tools/blood" pkg fetch
+      - name: Test
+        env:
+          PACKAGES: ${{ matrix.work }}
+        run: |
+          set -uo pipefail
+          # macOS removes this variable when it starts /bin/bash, so it is set here.
+          export DYLD_LIBRARY_PATH="$PWD/pkg/speech/native/macos"
+          failed=()
+          for p in $PACKAGES; do
+            echo "== $p"
+            blood check "pkg/$p" && blood test "pkg/$p" || failed+=("$p")
+          done
+          if [ ${#failed[@]} -gt 0 ]; then echo "::error::Failed: ${failed[*]}"; exit 1; fi
+
+  app:
+    name: Build and try the application
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Blood and the libraries
+        run: *tools
+      - name: Build the programs
+        run: |
+          set -euo pipefail
+          sw_vers; uname -m
+          mkdir -p "$RUNNER_TEMP/programs" "$RUNNER_TEMP/pictures"
+          for p in mac maccli; do blood check "pkg/$p"; done
+          blood build moustache.mac.main -o "$RUNNER_TEMP/programs/Moustache"
+          blood build moustache.maccli.main -o "$RUNNER_TEMP/programs/moustache-cli"
+          blood build moustache.pictures.main -o "$RUNNER_TEMP/look"
+      - name: Build the recognizer for TinyASR
+        run: engine/build.sh macos "$RUNNER_TEMP/ears"
+      - name: Make the application and the disk image
+        run: |
+          set -euo pipefail
+          scripts/macos/bundle.sh "$RUNNER_TEMP/programs" "$RUNNER_TEMP/ears" "$RUNNER_TEMP/out"
+          app="$RUNNER_TEMP/out/Moustache.app"
+          for file in "$app/Contents/MacOS/"*; do echo "$file"; lipo -archs "$file"; otool -L "$file" | tail -n +2; done
+          codesign -dv "$app"
+          mkdir -p "$RUNNER_TEMP/dmg"
+          version=$(sed -n 's/.*VERSION: str = "\(.*\)".*/\1/p' pkg/core/version.blood)
+          scripts/macos/dmg.sh "$app" "$RUNNER_TEMP/dmg/Moustache-$version-test-arm64.dmg"
+          shasum -a 256 "$RUNNER_TEMP/dmg/"*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: moustache-macos-test, path: "${{ runner.temp }}/dmg/*", if-no-files-found: error, retention-days: 14 }
+
+      - name: Ask each service of macOS
+        run: |
+          set -euo pipefail
+          open -n -W "$RUNNER_TEMP/out/Moustache.app" --stderr "$RUNNER_TEMP/probe.txt" --args --probe || true
+          cat "$RUNNER_TEMP/probe.txt"
+          grep -q "^permissions" "$RUNNER_TEMP/probe.txt"
+      - name: TinyASR writes the words of the test recording
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cli="$RUNNER_TEMP/out/Moustache.app/Contents/MacOS/moustache-cli"
+          export MOUSTACHE_DATA_DIR="$RUNNER_TEMP/with a space é"
+          "$cli" --version
+          "$cli" models install tinyasr --languages en
+          "$cli" models
+          "$cli" transcribe --model tinyasr --lang en --mode memo --no-summarize --no-save --format txt pkg/app/look/test-en.wav | tee "$RUNNER_TEMP/words.txt"
+          # The recognizer for Linux writes the same words.
+          grep -qi "ask what you can do for your country" "$RUNNER_TEMP/words.txt"
+      - name: Pictures of the pages
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for page in home settings more help history insights lab busy notes transcript dictionary access access-settings; do
+            for theme in light dark; do
+              "$RUNNER_TEMP/look" $page $theme --headless-render "$RUNNER_TEMP/pictures/$page-$theme.png" --frames 20
+            done
+          done
+          ls -l "$RUNNER_TEMP/pictures"
+      - name: Start and end the application as a user does
+        if: ${{ !cancelled() }}
+        run: scripts/macos/user-flows.sh "$RUNNER_TEMP/out/Moustache.app" "$RUNNER_TEMP/pictures/flows"
+      - name: Update one test build to another one
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/test-key.pem"
+          openssl ecparam -name prime256v1 -genkey -noout -out "$key"
+          public=$(openssl ec -in "$key" -pubout -outform DER 2> /dev/null | tail -c 64 | xxd -p | tr -d '\n')
+          [ ${#public} = 128 ]
+          python3 - "$public" <<'PYTHON'
+          import pathlib, re, sys
+          file = pathlib.Path("pkg/platform/updates.blood")
+          text, keys = re.subn(r'(UPDATE_KEY: str = ")[0-9a-f]{128}"', rf'\g<1>{sys.argv[1]}"', file.read_text())
+          text, lists = re.subn(r'(MAC_LIST: str = ")[^"]*"', r'\g<1>https://localhost:8443/moustache-mac.txt"', text)
+          assert (keys, lists) == (1, 1)
+          file.write_text(text)
+          PYTHON
+          work="$RUNNER_TEMP/update"
+          for version in 0.9.1 0.9.2; do
+            sed -i.old "s/VERSION: str = \".*\"/VERSION: str = \"$version\"/" pkg/core/version.blood
+            mkdir -p "$work/$version"
+            blood build moustache.mac.main -o "$work/$version/Moustache"
+            blood build moustache.maccli.main -o "$work/$version/moustache-cli"
+            scripts/macos/bundle.sh "$work/$version" "$RUNNER_TEMP/ears" "$work/$version/out"
+          done
+          python3 .github/scripts/sign_mac.py "$key" 0.9.2 https://localhost:8443 "$work/0.9.2/out/Moustache.app" "$work/release"
+          cat "$work/release/moustache-mac.txt"
+          scripts/macos/verify-update.sh "$work/0.9.1/out/Moustache.app" "$work/release" "$RUNNER_TEMP/pictures/update"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with: { name: macos-pictures, path: "${{ runner.temp }}/pictures", if-no-files-found: warn, retention-days: 7 }
