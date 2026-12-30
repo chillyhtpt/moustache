@@ -6,6 +6,7 @@ ENGINE is one of these:
   stt:NAME     another model in the program of blood-stt, from the list below. It gets the language
   stt:NAME:auto  the same, but the model finds the language itself
   stt:NAME:split  as auto, and each piece between two pauses is a request of its own
+  stt:NAME:detect  moustache-ears finds the language of each piece. Neighbours with one language are one request
 
 "mix" has a Dutch and an English sentence in each recording, in turn with Dutch first and with English first.
 
@@ -101,6 +102,27 @@ def pieces(sound):
     return out
 
 
+def by_language(sound, ears):
+    """The parts of a recording with one language each, as arguments for blood-stt. The second value is the number of parts."""
+    parts = []
+    for path in pieces(sound):
+        with wave.open(str(path)) as file:
+            data = file.readframes(file.getnframes())
+        language = ears.hear(data)["language"]
+        if parts and (parts[-1][0] == language or not language):
+            parts[-1][1] += data
+        else:
+            parts.append([language, bytearray(data)])
+    out = []
+    for i, (language, data) in enumerate(parts):
+        path = sound.with_name(f"{sound.stem}-part{i}.wav")
+        with wave.open(str(path), "wb") as file:
+            file.setparams((1, 2, 16000, 0, "NONE", ""))
+            file.writeframes(bytes(data))
+        out += [f"language={language or ''}", path]
+    return out, len(parts)
+
+
 def recordings(code, count, work):
     return mixed(count, work) if code == "mix" else single(code, count, work / code)
 
@@ -161,7 +183,7 @@ def main():
     result = {"engine": engine, "language": code, "clips": len(clips)}
     if kind in ("ears", "stt"):
         for file, sha256 in TINY_FILES.items():
-            if kind == "ears" or file.startswith("silero"):
+            if kind == "ears" or engine.endswith(":detect") or file.startswith("silero"):
                 get(f"{TINY}/{file}", sha256, models / file)
     if kind == "ears":
         ears, found, wrong_language, seconds = Ears(programs / "moustache-ears", models), [], 0, 0.0
@@ -182,11 +204,17 @@ def main():
         model = get(f"https://huggingface.co/handy-computer/{path}", sha256, models / path.rsplit("/", 1)[1])
         start = [programs / "blood-stt", "file", model, models / "silero_vad.onnx.gz", *([] if how else [f"language={code}"])]
         _, load, _ = timed([*start, clips[0][0]])
-        parts = [pieces(sound) if how == "split" else [sound] for sound, _ in clips]
-        text, seconds, memory = timed([*start, *(one for part in parts for one in part)])
+        if how == "detect":
+            ears = Ears(programs / "moustache-ears", models)
+            ears.hear(bytes(32000), ("nl",)), ears.hear(bytes(32000), ("en",))
+            parts = [by_language(sound, ears) for sound, _ in clips]
+            ears.close()
+        else:
+            parts = [(part, len(part)) for part in (pieces(sound) if how == "split" else [sound] for sound, _ in clips)]
+        text, seconds, memory = timed([*start, *(one for part, _ in parts for one in part)])
         lines = iter(text.split("\n"))
-        found = [" ".join(next(lines) for _ in part) for part in parts]
-        result["requests"] = sum(map(len, parts))
+        found = [" ".join(next(lines) for _ in range(number)) for _, number in parts]
+        result["requests"] = sum(number for _, number in parts)
         result |= {"seconds": round(max(0.0, seconds - load), 1), "memory_mb": memory}
     else:
         found, total, most = [], 0.0, 0
