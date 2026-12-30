@@ -1,4 +1,4 @@
-"""Measures one recognizer on public recordings (FLEURS, CC BY 4.0): measure.py ENGINE nl|en|mix COUNT WORK
+"""Measures one recognizer on public recordings (FLEURS, CC BY 4.0): measure.py ENGINE nl|en|mix|mix2 COUNT WORK
 
 ENGINE is one of these:
   ears         moustache-ears with Dutch and English allowed, so its language detection is in the result
@@ -6,15 +6,18 @@ ENGINE is one of these:
   stt:NAME     another model in the program of blood-stt, from the list below. It gets the language
   stt:NAME:auto  the same, but the model finds the language itself
   stt:NAME:split  as auto, and each piece between two pauses is a request of its own
-  stt:NAME:detect  moustache-ears finds the language of each piece. Neighbours with one language are one request
+  stt:NAME:detect  moustache-ears finds the language of each piece. Neighbours with one language are one request.
+               detect-S-P: a piece has S seconds or more, and a change of language costs P (more is fewer changes)
 
 "mix" has a Dutch and an English sentence in each recording, in turn with Dutch first and with English first.
+"mix2" is the same with other sentences: use it to check a setting that was chosen with "mix".
 
 Each recording is a request of its own. The result is WORK/result.json, and one line for the summary.
 """
 import csv
 import hashlib
 import json
+import math
 import pathlib
 import re
 import subprocess
@@ -80,14 +83,14 @@ def timed(command):
     return done.stdout, float(seconds), int(kilobytes) // 1024
 
 
-def pieces(sound):
-    """Cuts at each pause of 0.4 seconds. A piece under 4 seconds stays with the next one, because its language is not sure."""
-    said = subprocess.run(["ffmpeg", "-i", str(sound), "-af", "silencedetect=noise=-35dB:d=0.4", "-f", "null", "-"], capture_output=True, text=True).stderr
+def pieces(sound, least=4.0, pause=0.4):
+    """Cuts at each pause. A piece that is too short stays with the next one, because its language is not sure."""
+    said = subprocess.run(["ffmpeg", "-i", str(sound), "-af", f"silencedetect=noise=-35dB:d={pause}", "-f", "null", "-"], capture_output=True, text=True).stderr
     starts, ends = ([float(x) for x in re.findall(rf"silence_{side}: ([\d.]+)", said)] for side in ("start", "end"))
     total, cuts = seconds_of(sound), [0.0]
     for start, end in zip(starts, ends):
         middle = (start + end) / 2
-        if middle - cuts[-1] >= 4 and total - middle >= 4:
+        if middle - cuts[-1] >= least and total - middle >= least:
             cuts.append(middle)
     cuts.append(total)
     out = []
@@ -102,14 +105,20 @@ def pieces(sound):
     return out
 
 
-def by_language(sound, ears):
+def by_language(sound, ears, least, cost):
     """The parts of a recording with one language each, as arguments for blood-stt. The second value is the number of parts."""
-    parts = []
-    for path in pieces(sound):
+    sounds, best = [], {"nl": (0.0, []), "en": (0.0, [])}
+    for path in pieces(sound, least, 0.3):
         with wave.open(str(path)) as file:
             data = file.readframes(file.getnframes())
-        language = ears.hear(data)["language"]
-        if parts and (parts[-1][0] == language or not language):
+        sounds.append(data)
+        answer = ears.hear(data)
+        # The most probable row of languages for the whole recording, when each change has a cost.
+        chance = {code: answer["sure"] if code == answer["language"] else 1 - answer["sure"] for code in best} if answer["sure"] else {"nl": 0.5, "en": 0.5}
+        best = {code: min((best[old][0] + cost * (old != code) - math.log(max(0.002, chance[code])), best[old][1] + [code]) for old in best) for code in best}
+    parts = []
+    for language, data in zip(min(best.values())[1], sounds):
+        if parts and parts[-1][0] == language:
             parts[-1][1] += data
         else:
             parts.append([language, bytearray(data)])
@@ -119,12 +128,12 @@ def by_language(sound, ears):
         with wave.open(str(path), "wb") as file:
             file.setparams((1, 2, 16000, 0, "NONE", ""))
             file.writeframes(bytes(data))
-        out += [f"language={language or ''}", path]
+        out += [f"language={language}", path]
     return out, len(parts)
 
 
 def recordings(code, count, work):
-    return mixed(count, work) if code == "mix" else single(code, count, work / code)
+    return mixed(count, work, code == "mix2") if code.startswith("mix") else single(code, count, work / code)
 
 
 def seconds_of(sound):
@@ -132,9 +141,9 @@ def seconds_of(sound):
         return file.getnframes() / file.getframerate()
 
 
-def mixed(count, work):
+def mixed(count, work, others):
     """Two sentences with half a second between them. At most 28 seconds, so each model hears them in one piece."""
-    dutch, english = single("nl", count * 2, work / "nl"), single("en", count * 2, work / "en")
+    dutch, english = (single(code, count * 2, work / code, others) for code in ("nl", "en"))
     chosen = []
     for pair in zip(dutch, english):
         if len(chosen) == count:
@@ -154,7 +163,8 @@ def mixed(count, work):
     return chosen
 
 
-def single(code, count, work):
+def single(code, count, work, others=False):
+    """`others` gives the recordings that the same call without it does not give."""
     name, sha256 = SOUND[code]
     archive = get(f"{FLEURS}/{name}/audio/test.tar.gz", sha256, work / "sound" / "test.tar.gz")
     subprocess.run(["tar", "-xzf", archive, "-C", work / "sound"], check=True)
@@ -163,8 +173,11 @@ def single(code, count, work):
         rows = list(csv.reader(file, delimiter="\t", quoting=csv.QUOTE_NONE))
     count = max(1, min(count, len(rows)))
     chosen = []
-    for i in range(count):
-        row = rows[i * len(rows) // count]
+    places = [i * len(rows) // count for i in range(count)]
+    if others:
+        places = sorted(set(range(len(rows))) - set(places))[:count]
+    for i, place in enumerate(places):
+        row = rows[place]
         sound = work / "sound" / f"{i:04}.wav"
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", next((work / "sound" / "test").rglob(row[1])), "-ac", "1", "-ar", "16000",
                         "-c:a", "pcm_s16le", "-bitexact", sound], check=True)
@@ -176,14 +189,14 @@ def main():
     engine, code, count, work = sys.argv[1], sys.argv[2], int(sys.argv[3]), pathlib.Path(sys.argv[4])
     kind, _, name = engine.partition(":")
     name, _, how = name.partition(":")
-    if kind == "stt" and code == "mix" and not how:
+    if kind == "stt" and code.startswith("mix") and not how:
         raise SystemExit("A mixed recording has no single language: use :auto")
     clips = recordings(code, count, work)
     programs, models = work / "programs", work / "models"
     result = {"engine": engine, "language": code, "clips": len(clips)}
     if kind in ("ears", "stt"):
         for file, sha256 in TINY_FILES.items():
-            if kind == "ears" or engine.endswith(":detect") or file.startswith("silero"):
+            if kind == "ears" or ":detect" in engine or file.startswith("silero"):
                 get(f"{TINY}/{file}", sha256, models / file)
     if kind == "ears":
         ears, found, wrong_language, seconds = Ears(programs / "moustache-ears", models), [], 0, 0.0
@@ -194,7 +207,7 @@ def main():
             began = time.monotonic()
             answer = ears.hear(data)
             seconds += time.monotonic() - began
-            wrong_language += code != "mix" and answer["language"] != code
+            wrong_language += not code.startswith("mix") and answer["language"] != code
             found.append(answer["text"])
         status = pathlib.Path(f"/proc/{ears.process.pid}/status").read_text()
         result |= {"seconds": round(seconds, 1), "memory_mb": int(re.search(r"VmHWM:\s+(\d+)", status)[1]) // 1024, "wrong_language": wrong_language}
@@ -204,10 +217,11 @@ def main():
         model = get(f"https://huggingface.co/handy-computer/{path}", sha256, models / path.rsplit("/", 1)[1])
         start = [programs / "blood-stt", "file", model, models / "silero_vad.onnx.gz", *([] if how else [f"language={code}"])]
         _, load, _ = timed([*start, clips[0][0]])
-        if how == "detect":
+        if how.startswith("detect"):
+            least, cost = map(float, how.split("-")[1:])
             ears = Ears(programs / "moustache-ears", models)
             ears.hear(bytes(32000), ("nl",)), ears.hear(bytes(32000), ("en",))
-            parts = [by_language(sound, ears) for sound, _ in clips]
+            parts = [by_language(sound, ears, least, cost) for sound, _ in clips]
             ears.close()
         else:
             parts = [(part, len(part)) for part in (pieces(sound) if how == "split" else [sound] for sound, _ in clips)]
