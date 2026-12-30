@@ -41,6 +41,7 @@ pub struct App {
     priv tiny: TinyTest = .NotDone
     /// The language of the page "Test my voice", while it works.
     priv reads: Option<str> = .None
+    priv knows_models: bool = false
     /// Moustache gets a new standard model without a question, one time for each start.
     priv asked_for_models: bool = false
     /// The test recording that comes with Moustache.
@@ -350,6 +351,8 @@ priv fn App.use_settings(mut a: App, move settings: moustache.store.Settings, mu
         out.push(.Speech(.Speak(a.settings.speech.languages.clone())))
         a.tiny = .NotDone
     }
+    // The user wants to try it again.
+    if other_engine && a.settings.speech.engine is .TinyAsr && a.tiny is .Failed { a.tiny = .NotDone }
     // In the setup the user still chooses. The last step asks for all models.
     if a.is_setup() || !(other_languages || other_engine) { return }
     out.push(.FindModels(a.wanted()))
@@ -369,12 +372,15 @@ priv fn App.wanted_engine(a: App) -> Wanted {
 priv fn App.has_wanted_engine(a: App) -> bool { a.models.have(a.wanted_engine()) }
 
 priv fn App.take_models(mut a: App, models: Models, mut out: Vec<Work>) {
+    // A start with a model that worked before needs no test. The test keeps the model in the memory for some minutes.
+    let needs_test = (a.knows_models && !a.models.tiny) || a.settings.speech.old_model is .DeleteAfterTest
+    a.knows_models = true
     a.models = models
     // A model that failed its test must not get work.
     if a.tiny is .Failed { a.models.tiny = false }
     out.push(.Tell(.InstalledAre(moustache.ui.Installed { tiny: models.tiny, gemma: models.gemma, parakeet: models.parakeet, speakers: models.speakers })))
     if a.models.have(a.wanted()) { out.push(.Tell(.DownloadIs(.Ready))) }
-    if models.tiny && a.tiny is .NotDone {
+    if models.tiny && a.tiny is .NotDone && needs_test {
         a.tiny = .Running
         out.push(.Speech(.TestTiny { sound: a.test_sound.clone(), languages: a.settings.speech.languages.clone() }))
     }
@@ -390,6 +396,11 @@ priv fn App.end_test(mut a: App, works: bool, mut out: Vec<Work>) {
     if !works {
         a.tiny = .Failed
         a.models.tiny = false
+        // The next start must not try it again. The user can still select TinyASR.
+        a.settings.speech.old_model = .Keep
+        if a.settings.speech.engine is .TinyAsr { a.settings.speech.engine = .Parakeet }
+        out.push(.Data(.Ask(.SaveSettings(a.settings.clone()))))
+        out.push(.Tell(.SettingsAre(a.settings.clone())))
         out.push(.Tell(.Said("TinyASR does not work on this computer. Moustache uses Parakeet.")))
         if !a.models.parakeet { out.push(.InstallModels(a.wanted_engine())) }
         return

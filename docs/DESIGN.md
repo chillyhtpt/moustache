@@ -147,7 +147,9 @@ An update from version 1.0 has these steps:
 2. It downloads TinyASR, and compares the size and the SHA-256 of each file. The old model does the work during this time.
 3. It writes the words of the recording `test-en.wav` with TinyASR.
 4. After a good result it deletes Parakeet, when no dictation, meeting or import runs. It never deletes Gemma.
-5. After a bad result it keeps Parakeet, or downloads it when it is not there.
+5. After a bad result it selects Parakeet in the settings, and downloads it when it is not there. The user can select TinyASR again.
+
+A new installation and a new language get the same test. A normal start does not, because the test keeps the model in the memory.
 
 `scripts/windows/verify-models.ps1` does this with the real version 1.0.1 on Windows: first without a connection, and then with one.
 The accuracy of the models is in [BENCHMARK.md](BENCHMARK.md).
