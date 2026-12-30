@@ -120,6 +120,8 @@ pub enum Msg {
 
     // The settings page and setup.
     Settings(moustache.store.Settings)
+    /// The app changed the settings itself.
+    SettingsAre(moustache.store.Settings)
     OpenSection(moustache.ui.Section)
     ToggleMenu(Setting)
     StartWithWindows
@@ -261,6 +263,7 @@ pub enum Request {
     StartWithWindows
     RetryKey
     DeleteModel(ModelPart)
+    AddLanguage(str)
     ConnectClaude
     DisconnectClaude
     /// The buttons of the main window.

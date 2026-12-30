@@ -16,7 +16,8 @@ pub fn State.start(mut s: State) -> Vec<Request> {
     let out: Vec<Request> = [.LoadMicrophones, .LoadVoices, .LoadWords]
     s.load_lists(mut out)
     if s.is_setup() {
-        out.push(.Download)
+        // The first step chooses the languages, so the download starts after it.
+        if !(s.settings.setup is .Languages) { out.push(.Download) }
         if s.settings.setup is .Microphone { out.push(.TestMicrophone) }
     }
     out
@@ -173,6 +174,7 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         },
         .WordsFailed(error) => { s.words.loading = .Failed(error) },
 
+        .SettingsAre(settings) => { s.settings = move settings },
         .Settings(settings) => { s.settings = settings.clone(); out.push(.SaveSettings(move settings)) },
         .OpenSection(section) => {
             s.stop_test(mut out)
@@ -233,7 +235,12 @@ pub fn State.update(mut s: State, move msg: Msg) -> Vec<Request> {
         .DownloadIs(download) => { s.download = download },
         .RunSetup => { s.stop_test(mut out); s.trial = Trial {}; s.go_setup(.Microphone, mut out) },
         .SetupNext => {
+            let had_languages = s.settings.setup is .Languages
             s.go_setup(step_after(s.settings.setup), mut out)
+            if had_languages {
+                s.settings_page.menu = .None
+                out.push(.Download)
+            }
             // The options come after the first dictation.
             if s.settings.setup is .Finished { s.start_tour(mut out) }
         },
@@ -454,6 +461,7 @@ fn State.accept_banner(mut s: State, mut out: Vec<Request>) {
         .SavedAudio => out.push(.RecoverSavedAudio),
         .CallOffer { .. } => out.push(.StartMeeting(.OnlineCall)),
         .Update { .. } => out.push(.InstallUpdate),
+        .NewLanguage { code } => out.push(.AddLanguage(code)),
     }
 }
 
@@ -467,11 +475,11 @@ fn State.go_setup(mut s: State, step: moustache.store.SetupStep, mut out: Vec<Re
 }
 
 fn step_after(step: moustache.store.SetupStep) -> moustache.store.SetupStep {
-    match step { .Microphone => .Key, .Key => .FirstDictation, .FirstDictation | .Finished => .Finished }
+    match step { .Languages => .Microphone, .Microphone => .Key, .Key => .FirstDictation, .FirstDictation | .Finished => .Finished }
 }
 
 fn step_before(step: moustache.store.SetupStep) -> moustache.store.SetupStep {
-    match step { .Microphone | .Key => .Microphone, .FirstDictation => .Key, .Finished => .Finished }
+    match step { .Languages | .Microphone => .Languages, .Key => .Microphone, .FirstDictation => .Key, .Finished => .Finished }
 }
 
 /// What the user can do about a store error.

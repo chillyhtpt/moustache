@@ -16,7 +16,7 @@ Package {
             "UnhookWindowsHookEx", "CallNextHookEx", "KillTimer", "Register*", "CreateWindowExW", "Destroy*", "DefWindowProcW",
             "DispatchMessageW", "Post*", "RemovePropW", "CallWindowProcW", "TerminateProcess", "Sleep", "CreateIconFromResourceEx", "LoadIconW", "CreatePopupMenu", "AppendMenuW",
             "TrackPopupMenu", "Co*", "PropVariantClear", "Shell_NotifyIconW", "ShellExecuteW", "SHGetKnownFolderPath", "WTS*", "Cred*", "Reg*",
-            "CreatePipe", "CreateProcessW", "WriteFile", "ReadFile", "PeekNamedPipe", "WinHttp*", "BCrypt*", "LoadLibraryExW", "CommDlgExtendedError",
+            "LCIDToLocaleName", "CreatePipe", "CreateProcessW", "WriteFile", "ReadFile", "PeekNamedPipe", "WinHttp*", "BCrypt*", "LoadLibraryExW", "CommDlgExtendedError",
         ]
         windows: Link { libs: ["user32", "kernel32", "ole32", "advapi32", "winhttp", "bcrypt", "shell32", "wtsapi32", "comdlg32"] }
     }

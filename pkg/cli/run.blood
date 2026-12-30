@@ -30,10 +30,18 @@ priv fn run_command(chosen: Command, home: Home) needs { Tools } fails { Fault }
             let models = model_states()
             print(if json { pretty(models) } else { models_text(models) })?
         },
-        .Models { command: .Install { model } } => install_models(model, home.models())?,
+        .Models { command: .Install { model, languages } } => install_models(model, home.models(), tiny_languages(home, languages))?,
         .Bench { options } => run_bench(options, home)?,
         .Mcp => serve(home)?,
     }
+}
+
+/// The languages of the command, and otherwise those of the settings.
+priv fn tiny_languages(home: Home, list: str) -> Vec<str> needs { std.sys.Fs } {
+    let named = [part.trim() for part in list.split(",") if !part.trim().is_empty()]
+    if !named.is_empty() { return moustache.speech.languages_for(named) }
+    let speech = match move (try read_profile(home)) { .Ok(p) => p.speech, .Err(_) => moustache.store.SpeechSettings {} }
+    moustache.speech.languages_for(speech.languages)
 }
 
 priv fn run_transcribe(o: TranscribeOptions, home: Home) needs { Tools } fails { Fault } {
@@ -70,7 +78,7 @@ priv fn run_bench(o: BenchOptions, home: Home) needs { Tools } fails { Fault } {
         print(summary_markdown(o, rows))?
         return
     }
-    let result = measure_engine(o, match engine { .Gemma => .Gemma, .Parakeet => .Parakeet })?
+    let result = measure_engine(o, match engine { .Gemma => .Gemma, .Parakeet => .Parakeet, .Tinyasr => .TinyAsr })?
     write_result(pretty(result), o.out)?
 }
 

@@ -1,17 +1,18 @@
-/// Setup: the microphone, the key and the first dictation. The models load meanwhile.
+/// Setup: the languages, the microphone, the key and the first dictation. The models load meanwhile.
 namespace moustache.ui
 
 fn draw_setup(s: State, mut v: ui.View<Msg>, p: Palette) {
     let step = s.settings.setup
-    let number: u64 = match step { .Microphone => 1, .Key => 2, .FirstDictation | .Finished => 3 }
+    let number: u64 = match step { .Languages => 1, .Microphone => 2, .Key => 3, .FirstDictation | .Finished => 4 }
     let style = v.style(ui.Style { pad: ui.Insets.xy(32.0, 26.0), radius: 26.0, ..card(p) })
     // The moustache listens from the first moment.
     let frame = if step is .Microphone { loud_frame(s.trial.level) } else if s.trial.key_seen || s.trial.words.is_some() { 12 } else { 3 }
     logo(mut v, "logo", 104.0, VIOLET, LIME, LOUD[frame])
     v.spacer("under logo", .Fixed(1.0), .Fixed(14.0))
     v.col("setup", ui.Box { w: .Fixed(560.0), gap: 14.0, style }) { mut v =>
-        line(mut v, "step", "Step $number of 3", p.muted, plain(13.5))
+        line(mut v, "step", "Step $number of 4", p.muted, plain(13.5))
         match step {
+            .Languages => draw_languages_step(s, mut v, p)
             .Microphone => draw_microphone_step(s, mut v, p)
             .Key => draw_key_step(s, mut v, p)
             .FirstDictation | .Finished => draw_first_step(s, mut v, p)
@@ -30,6 +31,7 @@ const HEARD_LEVEL: f32 = 0.05
 /// The next step is always open. The label says when the user skips something.
 fn State.next_label(s: State) -> str {
     match s.settings.setup {
+        .Languages => "Continue"
         .Microphone => if s.trial.loudest >= HEARD_LEVEL { "Continue" } else { "Skip the test" }
         .Key => if s.trial.key_seen { "Continue" } else { "Skip the test" }
         .FirstDictation | .Finished => if s.trial.words.is_some() { "Finish" } else { "Finish without a test" }
@@ -39,6 +41,16 @@ fn State.next_label(s: State) -> str {
 fn title(mut v: ui.View<Msg>, p: Palette, text: str, help: str) {
     para(mut v, "title", text, p.text, display(27.0))
     para(mut v, "help", help, p.muted, plain(15.0))
+}
+
+/// How many languages show before "More languages".
+const FIRST_LANGUAGES: u64 = 12
+
+fn draw_languages_step(s: State, mut v: ui.View<Msg>, p: Palette) {
+    title(mut v, p, "Which languages do you speak?", "These are the languages of your computer. Moustache downloads only what they need.")
+    let is_open = s.settings_page.menu == .Some(Setting.Languages)
+    choices(mut v, p, "languages", s.spoken_choices(if is_open { moustache.LANGUAGES.len() } else { FIRST_LANGUAGES }), 4)
+    button(mut v, p, "more", if is_open { "Fewer languages" } else { "More languages" }, .Bare, .ToggleMenu(.Languages))
 }
 
 fn draw_microphone_step(s: State, mut v: ui.View<Msg>, p: Palette) {

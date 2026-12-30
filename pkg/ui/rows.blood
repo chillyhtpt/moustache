@@ -25,7 +25,7 @@ pub const STYLES: [moustache.text.Style; 4] = [.Natural, .Formal, .Casual, .Conc
 @derive(Copy, Eq, Show, std.Variants)
 pub enum Setting {
     StartWithWindows, BarStays, BarEdge, BarPlace, SetupAgain, TourAgain
-    Key, ShortPress, Hold, DoublePress, Microphone, Language, Engine, Fillers, PasteInto, RestoreClipboard, RestoreDelay
+    Key, ShortPress, Hold, DoublePress, Microphone, Languages, Language, Engine, Fillers, PasteInto, RestoreClipboard, RestoreDelay
     OfferOnCall, StopWithCall, StopAfterSilence, MeetingLanguage, Echo, CheckAgain, CorrectTerms
     MyVoice, Voices
     Models
@@ -39,13 +39,13 @@ pub struct SettingGroup { pub title: str, pub settings: Vec<Setting> }
 pub fn Section.groups(s: Section) -> Vec<SettingGroup> {
     match s {
         .Short => [
-            SettingGroup { title: "Talk", settings: [.Key, .Microphone, .Language] },
+            SettingGroup { title: "Talk", settings: [.Key, .Microphone, .Languages] },
             SettingGroup { title: "Meetings", settings: [.OfferOnCall, .MyVoice, .Voices] },
             SettingGroup { title: "On this computer", settings: [.StartWithWindows, .BarStays, .ClaudeCode, .Updates] },
         ],
         .More => [
             SettingGroup { title: "Key", settings: [.ShortPress, .Hold, .DoublePress] },
-            SettingGroup { title: "Speech", settings: [.Engine, .Fillers] },
+            SettingGroup { title: "Speech", settings: [.Language, .Engine, .Fillers] },
             SettingGroup { title: "Paste", settings: [.PasteInto, .RestoreClipboard, .RestoreDelay] },
             SettingGroup { title: "Floating bar", settings: [.BarEdge, .BarPlace] },
             SettingGroup { title: "Meetings", settings: [.StopWithCall, .StopAfterSilence, .MeetingLanguage, .Echo, .CheckAgain, .CorrectTerms] },

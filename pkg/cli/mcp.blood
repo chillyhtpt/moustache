@@ -14,7 +14,7 @@ priv const TOOLS: str = """
     {"name":"transcribe_file","description":"Transcribe a local WAV or FLAC file offline with Moustache. mode=meeting finds the speakers (names of enrolled voices) and can write notes. mode=memo is faster for one speaker. Returns the transcript with times and speakers.",
     "inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to the file."},
     "mode":{"type":"string","enum":["meeting","memo"],"default":"meeting"},
-    "model":{"type":"string","enum":["auto","parakeet","gemma"],"default":"auto"},
+    "model":{"type":"string","enum":["auto","tinyasr","parakeet","gemma"],"default":"auto"},
     "language":{"type":"string","description":"auto, or a code such as en, nl, pt, de, zh.","default":"auto"},
     "title":{"type":"string"},
     "save":{"type":"boolean","default":true,"description":"Save in Moustache Meetings."},

@@ -40,6 +40,7 @@ layer Speakers.Scripted(turns_of_file: Vec<moustache.speech.SpeakerTurn>): moust
 layer Engines.Ready: Engines {
     fn prepare(_engine: moustache.Engine) fails { moustache.SpeechError } {}
     fn processor(_engine: moustache.Engine) -> str { "cpu" }
+    fn speak(_languages: [str]) {}
     fn release() {}
 }
 

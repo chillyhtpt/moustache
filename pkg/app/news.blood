@@ -20,6 +20,8 @@ pub enum News {
     SettingsAre(moustache.store.Settings)
     VocabularyIs(Vocabulary)
     ModelsAre(Models)
+    /// The answer of the test recording. `false` when TinyASR does not work here.
+    TinyTested(bool)
     UpdateReady(ReadyUpdate)
     KeysFailed
     /// The words of an entry that the user wants again.
@@ -84,9 +86,31 @@ pub struct MeetingLevels {
 
 /// Which models are on this computer.
 @derive(Copy, Eq)
-pub struct Models { pub gemma: bool = false, pub parakeet: bool = false, pub speakers: bool = false }
+pub struct Models {
+    pub gemma: bool = false
+    pub parakeet: bool = false
+    pub speakers: bool = false
+    /// TinyASR with the files of all languages of the user.
+    pub tiny: bool = false
+}
 
-pub fn Models.complete(m: Models) -> bool { m.gemma && m.parakeet && m.speakers }
+pub fn Models.can_hear(m: Models) -> bool { m.tiny || m.parakeet || m.gemma }
+
+/// The models that Moustache must have.
+@derive(Eq)
+pub struct Wanted {
+    pub languages: Vec<str>
+    pub tiny: bool = false
+    pub parakeet: bool = false
+    pub gemma: bool = false
+    pub speakers: bool = false
+}
+
+pub fn Models.have(m: Models, w: Wanted) -> bool { (m.tiny || !w.tiny) && (m.parakeet || !w.parakeet) && (m.gemma || !w.gemma) && (m.speakers || !w.speakers) }
+
+/// Whether TinyASR wrote the words of the test recording on this computer.
+@derive(Copy, Eq, Show)
+pub enum TinyTest { NotDone, Running, Passed, Failed }
 
 pub enum Work {
     Tell(moustache.ui.Msg)
@@ -99,8 +123,9 @@ pub enum Work {
     Scribe(ScribeJob)
     File(FileJob)
     Import(ImportJob)
-    InstallModels
-    DeleteModel(moustache.ui.ModelPart)
+    FindModels(Wanted)
+    InstallModels(Wanted)
+    DeleteModel { part: moustache.ui.ModelPart, languages: Vec<str> }
     LookForUpdate
     /// Puts these new files in their place, starts the new version, and ends this copy.
     PutUpdate(Vec<str>)

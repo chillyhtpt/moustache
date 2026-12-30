@@ -16,8 +16,7 @@ pub struct Lines {
     imports: std.sync.Channel<ImportJob>
 }
 
-@derive(Copy, Eq, Show)
-priv enum ModelsJob { Find, Install, Delete(moustache.ui.ModelPart), LookForUpdate }
+priv enum ModelsJob { Find(Wanted), Install(Wanted), Delete { part: moustache.ui.ModelPart, languages: Vec<str> }, LookForUpdate }
 
 pub fn Lines.open() -> Lines {
     Lines {
@@ -54,8 +53,9 @@ pub fn Lines.hand_out(lines: Lines, move work: Work) -> Option<Work> needs { Swi
         .Scribe(job) => { let _ = lines.scribe.try_send(job); .None },
         .File(job) => { let _ = lines.files.try_send(job); .None },
         .Import(job) => { let _ = lines.imports.try_send(job); .None },
-        .DeleteModel(part) => { let _ = lines.models.try_send(.Delete(part)); .None },
-        .InstallModels => { let _ = lines.models.try_send(.Install); .None },
+        .FindModels(wanted) => { let _ = lines.models.try_send(.Find(wanted)); .None },
+        .DeleteModel { part, languages } => { let _ = lines.models.try_send(.Delete { part, languages }); .None },
+        .InstallModels(wanted) => { let _ = lines.models.try_send(.Install(wanted)); .None },
         .LookForUpdate => { let _ = lines.models.try_send(.LookForUpdate); .None },
         .Stop(ticket) => { Switch.stop(ticket); .None },
         mine => .Some(move mine),
@@ -93,7 +93,6 @@ pub fn with_workers(lines: Lines, places: Places, body: || -> () from { body }) 
             let models = fork { models_worker(lines, places) }
             let files = fork { files_worker(lines) }
             let imports = fork { import_worker(lines, places.models) }
-            let _ = lines.models.try_send(.Find)
             body()
             Switch.close()
             std.sync.Channel.close(lines.sound)
@@ -240,8 +239,8 @@ priv fn write_up(mut scribe: Scribe, move job: ScribeJob) -> Vec<News> needs { T
     news
 }
 
-priv fn install(lines: Lines, root: str) needs { Tools } {
-    stoppable(.None) { install_models(root) { move news => lines.report([news]) } }
+priv fn install(lines: Lines, root: str, wanted: Wanted) needs { Tools } {
+    stoppable(.None) { install_models(root, wanted) { move news => lines.report([news]) } }
 }
 
 priv fn look(lines: Lines, places: Places) needs { Tools } {
@@ -251,13 +250,13 @@ priv fn look(lines: Lines, places: Places) needs { Tools } {
 /// The network does one download at a time, so a look for an update waits for the models.
 priv fn models_worker(lines: Lines, places: Places) needs { Tools } {
     loop {
-        match lines.models.recv_timeout(IDLE_NS) {
-            .Ok(.Find) => {
-                lines.report([.ModelsAre(find_models(places.models))])
-                if needs_libraries(places.models) { install(lines, places.models) }
+        match move lines.models.recv_timeout(IDLE_NS) {
+            .Ok(.Find(wanted)) => {
+                lines.report([.ModelsAre(find_models(places.models, wanted.languages))])
+                if missing_libraries(places.models, wanted.languages) is .Some(libraries) { install(lines, places.models, libraries) }
             },
-            .Ok(.Delete(part)) => lines.report(delete_model(part, places.models)),
-            .Ok(.Install) => install(lines, places.models),
+            .Ok(.Delete { part, languages }) => lines.report(delete_model(part, places.models, languages)),
+            .Ok(.Install(wanted)) => install(lines, places.models, wanted),
             .Ok(.LookForUpdate) => look(lines, places),
             .Err(e) => if e is .Closed { return },
         }

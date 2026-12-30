@@ -18,6 +18,7 @@ pub enum Mode {
 pub enum EngineChoice {
     /// The engine from the settings, or the other engine when the first cannot do the work.
     Auto
+    Tinyasr
     Parakeet
     Gemma
 }
@@ -29,7 +30,7 @@ pub enum Format { Md, Json, Srt, Txt }
 pub enum DocumentFormat { Md, Json }
 
 @derive(Copy, Eq, Show, cli.Value)
-pub enum ModelKey { Gemma, Parakeet, Speakers }
+pub enum ModelKey { Tinyasr, Gemma, Parakeet, Speakers }
 
 @derive(Copy, Eq, Show, cli.Value)
 pub enum NotesChoice { On, Off }
@@ -64,7 +65,7 @@ pub enum Command {
     }
     @cli.Command(help: "Show or install the models")
     Models { command: ModelsCommand }
-    @cli.Command(help: "Compare Parakeet and Gemma on one recording")
+    @cli.Command(help: "Compare the speech engines on one recording")
     Bench { options: BenchOptions }
     @cli.Command(help: "Start the Model Context Protocol server on standard input and output")
     Mcp
@@ -123,7 +124,7 @@ pub enum MeetingsCommand {
     }
 }
 
-@derive(Copy, cli.Command)
+@derive(cli.Command)
 pub enum ModelsCommand {
     @cli.Command(root: true, help: "Show the models")
     List {
@@ -134,6 +135,8 @@ pub enum ModelsCommand {
     Install {
         @cli.Command(positional: true, help: "The model")
         model: ModelKey
+        @cli.Command(last_wins: true, default: "", value_name: "LIST", help: "For tinyasr: the languages, such as nl,en. The default is the languages in the settings")
+        languages: str
     }
 }
 
@@ -157,12 +160,12 @@ pub struct BenchOptions {
     pub out: Option<str>
     @cli.Command(last_wins: true, value_name: "FILE", help: "With --engine: write the transcript to this file")
     pub transcript_out: Option<str>
-    @cli.Command(positional: true, help: "WAV or FLAC file, or a folder with mic.pcm and remote.pcm")
+    @cli.Command(positional: true, help: "A sound file, or a folder with mic.pcm and remote.pcm")
     pub recording: str
 }
 
 @derive(Copy, Eq, Show, cli.Value)
-pub enum BenchEngine { Parakeet, Gemma }
+pub enum BenchEngine { Tinyasr, Parakeet, Gemma }
 
 pub fn parse_line(args: Vec<str>) -> CommandLine fails { cli.Usage } {
     cli.parse_versioned<CommandLine>("moustache-cli", VERSION, args)?

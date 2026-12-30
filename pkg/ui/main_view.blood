@@ -213,6 +213,7 @@ pub fn Banner.text(b: Banner) -> str {
         .SavedAudio => "Moustache saved audio that has no words yet."
         .CallOffer { app } => "$app uses the microphone. Do you want notes of this call?"
         .Update { version } => "Version $version is ready."
+        .NewLanguage { code } => "That sounded like ${moustache.language_name(code)}. Do you want to add this language?"
     }
 }
 
@@ -222,6 +223,7 @@ pub fn Banner.action(b: Banner) -> str {
         .SavedAudio => "Write the words"
         .CallOffer { .. } => "Take notes"
         .Update { .. } => "Update now"
+        .NewLanguage { code } => "Add ${moustache.language_name(code)}"
     }
 }
 

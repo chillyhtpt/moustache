@@ -12,15 +12,25 @@ pub struct Vocabulary {
 @derive(Copy, Eq)
 pub struct Engines.Plan { pub first: moustache.Engine, pub spare: Option<moustache.Engine> = .None }
 
-/// The choice of the user when its model is here, and otherwise the other engine. Parakeet can replace Gemma during the
-/// work, and not the reverse: a part for Parakeet can be too long for Gemma.
+/// The choice of the user when its model is here, and otherwise the best of the others. The spare continues when the first
+/// fails during the work. Gemma is the spare only for TinyASR: Parakeet does not fail for one part and work for the next.
 pub fn plan_engines(wanted: moustache.Engine, models: Models, language: Option<str>) -> Engines.Plan {
-    let fast = models.parakeet && moustache.speech.parakeet_knows(language)
-    match wanted {
-        .Gemma => if models.gemma { Engines.Plan { first: .Gemma, spare: if fast { .Some(.Parakeet) } else { .None } } }
-            else if fast { Engines.Plan { first: .Parakeet } }
-            else { Engines.Plan { first: .Gemma } },
-        .Parakeet => if !fast && models.gemma { Engines.Plan { first: .Gemma } } else { Engines.Plan { first: .Parakeet } },
+    let order: Vec<moustache.Engine> = match wanted {
+        .TinyAsr => [.TinyAsr, .Parakeet, .Gemma],
+        .Parakeet => [.Parakeet, .TinyAsr, .Gemma],
+        .Gemma => [.Gemma, .Parakeet, .TinyAsr],
+    }
+    let able = [e for e in order if models.can(e, language)]
+    if able.is_empty() { return Engines.Plan { first: wanted } }
+    let spare = if able.len() < 2 || (able[0] is .Parakeet && able[1] is .Gemma) { Option<moustache.Engine>.None } else { Option<moustache.Engine>.Some(able[1]) }
+    Engines.Plan { first: able[0], spare }
+}
+
+priv fn Models.can(m: Models, engine: moustache.Engine, language: Option<str>) -> bool {
+    match engine {
+        .TinyAsr => m.tiny && (if language is .Some(code) { moustache.speech.tiny_knows(code) } else { true }),
+        .Parakeet => m.parakeet && moustache.speech.parakeet_knows(language),
+        .Gemma => m.gemma,
     }
 }
 

@@ -1,0 +1,7 @@
+namespace moustache.platform
+
+test "a list of Windows gives its texts" {
+    let list = std.utf16.utf8_to_utf16("nl-NL\0en-US\0\0")
+    assert texts_of(list) == ["nl-NL", "en-US"]
+    assert texts_of([0, 0]).is_empty()
+}

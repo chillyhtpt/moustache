@@ -57,7 +57,7 @@ test "one engine is measured against the reference" {
 }
 
 test "the folder of an online meeting has two sides" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, moustache.platform.MediaFiles.None } {
         std.sys.Fs.make_dir_all("/m")?
         std.sys.Fs.write("/m/mic.pcm", [0, 64, 0, 192])?
         std.sys.Fs.write("/m/remote.pcm", [])?
@@ -69,7 +69,7 @@ test "an engine that is not installed is skipped and the summary has all runs" {
     provide { std.sys.MemFs, Process.Exits(3), std.sys.Clock.Test, std.sys.Stdio.Capture, Progress.Lines(.Quiet), moustache.platform.MediaFiles.None } {
         write_bench_files()?
         let rows = compare(bench_options([])?, test_home())?
-        assert [r.setup.clone() for r in rows] == ["1-parakeet", "2-parakeet-dict", "3-gemma", "4-gemma-dict"]
+        assert [r.setup.clone() for r in rows] == ["1-parakeet", "2-parakeet-dict", "3-gemma", "4-gemma-dict", "5-tinyasr", "6-tinyasr-dict"]
         let csv = std.text.from_utf8(std.sys.Fs.read("/out/summary.csv")?)?
         assert csv.starts_with("\"setup\",\"status\",\"models\",\"wall_s\",\"live_stt_s\",\"diarize_s\",\"postcall_s\",\"stop_to_transcript_s\",\"wer\"")
         assert csv.contains("\"3-gemma\",\"skipped\",\"\",\"1.5\"")

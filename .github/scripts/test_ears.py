@@ -69,7 +69,8 @@ assert ears.hear(english * 20)["words"][-1]["to"] > 70_000, "A long recording is
 assert ears.close() == 0
 # A file that is not there is an answer and not a crash.
 body = struct.pack("<IH", 9, 9) + b"nl=x.tzf." [:9] + bytes(3200)
-done = subprocess.run([program, folder], input=b"r" + struct.pack("<I", len(body)) + body, capture_output=True, timeout=60)
-print(done.stdout.decode().strip())
+where, argument = (folder, ".") if sys.platform == "win32" else (None, folder)
+done = subprocess.run([program, argument], cwd=where, input=b"r" + struct.pack("<I", len(body)) + body, capture_output=True, timeout=60)
+print(ascii(done.stdout.decode(errors="replace").strip()))
 assert done.returncode == 0 and b'"wrong"' in done.stdout
 print("ok")

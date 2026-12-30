@@ -23,6 +23,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         moustache.platform.Native
         moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(models, gemma_cache))
         moustache.speech.Parakeet.Live(moustache.speech.ParakeetConfig.from_root(models, processors))
+        std.sys.ProcSys
+        std.os.Libc
+        moustache.platform.Pipes.Live
+        moustache.Companion.Live
+        moustache.speech.TinyAsr.Live(moustache.speech.TinyConfig.from_root(models, ears_program()))
         moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(models, processors))
         moustache.Recognizer.Live
         moustache.Polisher.Live
@@ -37,6 +42,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         moustache.platform.Programs.use_libraries("$models/${moustache.speech.LIBRARY_FOLDER}")
         run(line, home)
     } }
+}
+
+/// The program that runs TinyASR, next to this one.
+fn ears_program() -> str needs { std.sys.Process } {
+    let own = (try std.sys.Process.self_path()).ok() ?? ""
+    let end: u64 = 0
+    for i in 0..own.len() { if own.byte(i) == 47 || own.byte(i) == 92 { end = i + 1 } }
+    "${own[..end]}${if std.os.target() is .Windows { "moustache-ears.exe" } else { "moustache-ears" }}"
 }
 
 /// Windows gives the number of logical processors. More than 8 threads do not make the small models faster.

@@ -23,6 +23,19 @@ pub fn wav_bytes(samples: [f32]) -> Vec<u8> {
     out
 }
 
+/// The samples of a file that `wav_bytes` can write. Nothing for another form.
+pub fn samples_of_wav(bytes: [u8]) -> Option<Vec<f32>> {
+    if bytes.len() < HEADER_BYTES || bytes[0..HEADER_BYTES] != wav_bytes([0.0 for _ in 0..(bytes.len() - HEADER_BYTES) / 2])[0..HEADER_BYTES] { return .None }
+    let out: Vec<f32> = Vec.with_capacity((bytes.len() - HEADER_BYTES) / 2)
+    let at = HEADER_BYTES
+    while at + 1 < bytes.len() {
+        let bits = bytes[at].to_i32() | bytes[at + 1].to_i32() << 8
+        out.push((if bits >= 32_768 { bits - 65_536 } else { bits }).to_f32() / 32_768.0)
+        at += 2
+    }
+    .Some(out)
+}
+
 /// Two's complement bits of one sample.
 priv fn pcm16(s: f32) -> u64 {
     let scaled = (s.max(-1.0).min(1.0) * 32767.0).round().to_i64()

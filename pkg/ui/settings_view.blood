@@ -3,12 +3,6 @@ namespace moustache.ui
 
 pub fn Section.label(s: Section) -> str { match s { .Short => "Settings", .More => "More settings", .Help => "Help and data" } }
 
-/// The languages of the menus. The recognizer finds the language itself when none is set.
-pub const LANGUAGES: [(str, str); 8] = [
-    ("en", "English"), ("nl", "Dutch"), ("de", "German"), ("fr", "French"), ("es", "Spanish"), ("pt", "Portuguese"),
-    ("zh", "Chinese"), ("ja", "Japanese"),
-]
-
 fn draw_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
     let section = s.settings_page.section
     // Each part has its own scroll place.
@@ -102,7 +96,7 @@ fn draw_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     match one {
         .StartWithWindows | .BarStays | .BarEdge | .BarPlace | .SetupAgain | .TourAgain => draw_general(s, mut v, p, one)
         .Key | .ShortPress | .Hold | .DoublePress => draw_key_setting(s, mut v, p, one)
-        .Microphone | .Language | .Engine | .Fillers => draw_speech_setting(s, mut v, p, one)
+        .Microphone | .Languages | .Language | .Engine | .Fillers => draw_speech_setting(s, mut v, p, one)
         .PasteInto | .RestoreClipboard | .RestoreDelay => draw_paste_setting(s, mut v, p, one)
         .OfferOnCall | .StopWithCall | .StopAfterSilence | .MeetingLanguage | .Echo | .CheckAgain | .CorrectTerms => draw_meeting_setting(s, mut v, p, one)
         .MyVoice | .Voices => draw_voices(s, mut v, p, one)
@@ -168,17 +162,38 @@ fn draw_key_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
 /// "Automatic" and the languages of the menus.
 fn language_choices(chosen: Option<str>, with: |Option<str>| -> moustache.store.Settings) -> Vec<Choice> {
     let out: Vec<Choice> = [Choice { key: "automatic", label: "Automatic", is_chosen: chosen is .None, msg: .Settings(with(.None)) }]
-    for one in LANGUAGES {
+    for one in moustache.LANGUAGES {
         out.push(Choice { key: one.0.clone(), label: one.1.clone(), is_chosen: chosen == .Some(one.0.clone()), msg: .Settings(with(.Some(one.0.clone()))) })
     }
     out
 }
 
+/// Each language that Moustache knows. The user can choose more than one, and at least one stays.
+fn State.spoken_choices(s: State, count: u64) -> Vec<Choice> {
+    let mine = s.settings.speech.languages.clone()
+    let out: Vec<Choice> = []
+    for i in 0..moustache.LANGUAGES.len() {
+        let code = moustache.LANGUAGES[i].0.clone()
+        let has = mine.contains(code)
+        if i >= count && !has { continue }
+        let next = [c.clone() for c in mine if c != code]
+        if !has { next.push(code.clone()) }
+        let languages = if next.is_empty() { mine.clone() } else { next }
+        let speech = moustache.store.SpeechSettings { languages, ..s.settings.speech.clone() }
+        out.push(Choice { key: code, label: moustache.LANGUAGES[i].1.clone(), is_chosen: has, msg: .Settings(s.with_speech(speech)) })
+    }
+    out
+}
+
+fn State.spoken_names(s: State) -> str { std.text.join([moustache.language_name(code) for code in s.settings.speech.languages], ", ") }
+
 fn language_label(code: Option<str>) -> str {
     let .Some(wanted) = code else { return "Automatic" }
-    for one in LANGUAGES { if one.0 == wanted { return one.1.clone() } }
-    wanted.clone()
+    moustache.language_name(wanted)
 }
+
+/// The numbers are from the benchmark in docs/BENCHMARK.md.
+const ENGINE_HELP: str = "TinyASR is small and fast. Parakeet makes fewer errors in Dutch and in English, and needs 670 MB. Gemma knows more languages."
 
 fn draw_speech_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     let speech = s.settings.speech.clone()
@@ -197,12 +212,14 @@ fn draw_speech_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) 
                 }
             }
         }
+        .Languages => menu_row(s, mut v, p, one, "Languages that you speak", "Moustache downloads one small file for them and hears which one you use.", s.spoken_names(), s.spoken_choices(moustache.LANGUAGES.len()), 4)
         .Language => {
             let all = language_choices(speech.language) { language => s.with_speech(moustache.store.SpeechSettings { language: language.clone(), ..speech.clone() }) }
             menu_row(s, mut v, p, one, "Language", "\"Automatic\" finds the language of each dictation.", language_label(speech.language), all, 4)
         }
-        .Engine => setting(mut v, p, "Recognizer", "Parakeet is the fastest and knows 25 languages. Gemma knows more languages.") { mut v =>
-            option(mut v, p, "parakeet", "Parakeet", speech.engine is .Parakeet, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Parakeet, ..speech.clone() })))
+        .Engine => setting(mut v, p, "Recognizer", ENGINE_HELP) { mut v =>
+            option(mut v, p, "tinyasr", "TinyASR", speech.engine is .TinyAsr, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .TinyAsr, ..speech.clone() })))
+            option(mut v, p, "parakeet", "Parakeet", speech.engine is .Parakeet, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Parakeet, old_model: .Keep, ..speech.clone() })))
             option(mut v, p, "gemma", "Gemma", speech.engine is .Gemma, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Gemma, ..speech.clone() })))
         }
         _ => toggle_row(mut v, p, "Remove filler words", "Removes words such as \"um\" and \"uh\", also when the AI is off.", speech.remove_fillers,
@@ -272,14 +289,14 @@ fn draw_voices(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
 }
 
 pub fn ModelPart.label(m: ModelPart) -> str {
-    match m { .Gemma => "Gemma 4 E2B", .Parakeet => "Parakeet TDT 0.6B v3", .Speakers => "Speaker models" }
+    match m { .TinyAsr => "TinyASR", .Gemma => "Gemma 4 E2B", .Parakeet => "Parakeet TDT 0.6B v3", .Speakers => "Speaker models" }
 }
 
 fn draw_models(s: State, mut v: ui.View<Msg>, p: Palette) {
     let have = s.settings_page.installed
     let is_busy = s.download is .Running { .. }
     for part in ModelPart.values() {
-        let help = match part { .Gemma => "Recognizes speech, polishes the text and writes the notes.", .Parakeet => "Recognizes speech fast.", .Speakers => "Find who speaks in a meeting." }
+        let help = match part { .TinyAsr => "Recognizes speech in the languages that you speak.", .Gemma => "Recognizes speech, polishes the text and writes the notes.", .Parakeet => "Recognizes speech fast.", .Speakers => "Find who speaks in a meeting." }
         v.col("$part", ui.Box { w: .Fill }) { mut v =>
             setting(mut v, p, part.label(), help) { mut v =>
                 line(mut v, "state", if have.has(part) { "Installed" } else { "Not installed" }, if have.has(part) { p.good } else { p.muted }, plain(14.5))
@@ -287,7 +304,7 @@ fn draw_models(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
         }
     }
-    if !is_busy && !(have.gemma && have.parakeet && have.speakers) { button(mut v, p, "get", "Download the missing models", .Primary, .Download) }
+    if !is_busy && !(have.gemma && (have.tiny || have.parakeet) && have.speakers) { button(mut v, p, "get", "Download the missing models", .Primary, .Download) }
     draw_download(s, mut v, p, 320.0)
 }
 

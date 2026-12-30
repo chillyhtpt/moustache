@@ -11,7 +11,7 @@ pub struct Finished {
 }
 
 pub fn finish_transcription(home: Home, request: Request, keep: Keep) -> Finished
-    needs { SpeechWork, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    needs { SpeechWork, Engines, std.sys.Fs, std.sys.Clock } fails { Fault } {
     let warnings: Vec<str> = []
     let profile = match move (try read_profile(home)) {
         .Ok(p) => p,
@@ -22,6 +22,7 @@ pub fn finish_transcription(home: Home, request: Request, keep: Keep) -> Finishe
             Profile {}
         },
     }
+    Engines.speak(moustache.speech.languages_for(profile.speech.languages))
     let done = transcribe(request, profile)?
     let id: Option<i64> = .None
     let unsaved: Option<moustache.store.Error> = .None

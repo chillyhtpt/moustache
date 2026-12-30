@@ -81,6 +81,13 @@ pub fn tiny_files(languages: [str]) -> Vec<ModelFile> {
     out
 }
 
+/// Whether TinyASR can work with one language or more.
+pub fn has_tiny_pack(root: str) -> bool needs { std.sys.Fs } {
+    if !is_installed(ModelId.TinyAsr.own_files(), root) { return false }
+    for p in PACKS { if is_installed([p.file()], root) { return true } }
+    false
+}
+
 /// The files of all languages, for the removal of the model.
 pub fn every_tiny_file() -> Vec<ModelFile> {
     let out = ModelId.TinyAsr.own_files()

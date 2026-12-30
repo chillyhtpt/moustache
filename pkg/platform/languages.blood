@@ -1,0 +1,37 @@
+/// The languages of the display and of the keyboards, as "nl-NL". The first one is the most important.
+namespace moustache.platform
+
+pub shareable service UserLanguages { fn list() -> Vec<str> }
+
+/// The texts of a list that ends with an empty text.
+priv fn texts_of(units: [u16]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < units.len() && units[at] != 0 {
+        let text = text_of(units[at..units.len()])
+        at += std.utf16.utf8_to_utf16(text).len() + 1
+        out.push(text)
+    }
+    out
+}
+
+pub layer UserLanguages.Live(): UserLanguages needs { Native } {
+    fn list() -> Vec<str> {
+        if !(std.os.target() is .Windows) { return [] }
+        let units = Vec.filled<u16>(1_024, 0)
+        let count: u32 = 0
+        let size: u32 = 1_024
+        let out = if Kernel32.display_languages(LANGUAGE_NAMES, mut count, mut units, mut size) != 0 { texts_of(units) } else { [] }
+        let keyboards = Vec.filled<u64>(32, 0)
+        let found = User32.keyboards(32, mut keyboards)
+        for i in 0..std.num.clamp(found, 0, 32).to_u64() {
+            let name = Vec.filled<u16>(85, 0)
+            // The low half of the number is the language.
+            if Kernel32.language_name((keyboards[i] & 0xFFFF).to_u32(), mut name, 85, 0) > 0 { out.push(text_of(name)) }
+        }
+        out
+    }
+}
+
+/// `MUI_LANGUAGE_NAME`
+priv const LANGUAGE_NAMES: u32 = 8

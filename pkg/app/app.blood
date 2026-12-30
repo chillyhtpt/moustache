@@ -38,6 +38,11 @@ pub struct App {
     priv settings: moustache.store.Settings
     priv vocabulary: Vocabulary = Vocabulary {}
     priv models: Models = Models {}
+    priv tiny: TinyTest = .NotDone
+    /// Moustache gets a new standard model without a question, one time for each start.
+    priv asked_for_models: bool = false
+    /// The test recording that comes with Moustache.
+    priv test_sound: str = ""
     priv clock: moustache.ui.Clock = moustache.ui.Clock {}
     priv folders: moustache.platform.Folders
     priv talks: Vec<Talk> = []
@@ -69,6 +74,9 @@ pub fn App.new(move settings: moustache.store.Settings, move folders: moustache.
     App { session: moustache.flow.Session.new(gestures_of(settings.keys), 1), settings, folders }
 }
 
+/// `folder` is the folder of the program, with its last separator.
+pub fn App.set_program(mut a: App, folder: str) { a.test_sound = "${folder}test-en.wav" }
+
 pub fn gestures_of(keys: moustache.store.KeySettings) -> moustache.flow.GestureOptions {
     moustache.flow.GestureOptions {
         hold: std.time.millis(keys.hold_ms.to_i64()), double_press: std.time.millis(keys.double_press_ms.to_i64()),
@@ -84,7 +92,7 @@ pub fn key_options(keys: moustache.store.KeySettings) -> moustache.platform.KeyO
 
 /// The first work of a start.
 pub fn App.start(a: App) -> Vec<Work> {
-    [.Keys(key_options(a.settings.keys)), .Sound(.Choose(a.settings.speech.microphone.clone())), .Data(.LoadBasics), .Sound(.FindLost), .File(.LookForCrash { folder: a.folders.data.clone() }), .File(.FindClaude { settings: claude_settings(a.folders.root) })]
+    [.Speech(.Speak(a.settings.speech.languages.clone())), .FindModels(a.wanted()), .Keys(key_options(a.settings.keys)), .Sound(.Choose(a.settings.speech.microphone.clone())), .Data(.LoadBasics), .Sound(.FindLost), .File(.LookForCrash { folder: a.folders.data.clone() }), .File(.FindClaude { settings: claude_settings(a.folders.root) })]
 }
 
 pub fn App.set_clock(mut a: App, clock: moustache.ui.Clock) { a.clock = clock }
@@ -95,6 +103,8 @@ pub fn App.tick(mut a: App, now: std.time.Instant) -> Vec<Work> {
     a.alarms.retain { alarm => alarm.due.ns > now.ns }
     let out: Vec<Work> = []
     for timer in due { a.step(now, .Elapsed(timer), mut out) }
+    // It had to wait for a dictation or a meeting.
+    a.delete_old_model(mut out)
     match a.look_at {
         .None => a.look_at = .Some(std.time.Instant { ns: now.ns + FIRST_LOOK.ns.to_u64() }),
         .Some(at) => if now.ns >= at.ns {
@@ -120,11 +130,8 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
         .Tell(msg) => out.push(.Tell(move msg)),
         .SettingsAre(settings) => a.use_settings(move settings, mut out),
         .VocabularyIs(vocabulary) => a.vocabulary = move vocabulary,
-        .ModelsAre(models) => {
-            a.models = models
-            out.push(.Tell(.InstalledAre(moustache.ui.Installed { gemma: models.gemma, parakeet: models.parakeet, speakers: models.speakers })))
-            if models.complete() { out.push(.Tell(.DownloadIs(.Ready))) }
-        },
+        .ModelsAre(models) => a.take_models(models, mut out),
+        .TinyTested(works) => a.end_test(works, mut out),
         .UpdateReady(ready) => {
             out.push(.Tell(.UpdateIs(.Ready { version: ready.version.clone() })))
             // The user closed the banner of this version, or still sees it.
@@ -161,7 +168,7 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
         },
         .ImportEnded { ticket, problem } => a.end_import(ticket, problem, mut out),
         .TermsChosen(terms) => out.push(.Data(.AddTerms(terms))),
-        .ModelUnloaded(part) => out.push(.DeleteModel(part)),
+        .ModelUnloaded(part) => out.push(.DeleteModel { part, languages: a.settings.speech.languages.clone() }),
         .CallSeen(call) => {
             if call is .Some(app) && a.settings.meetings.offer_on_call && a.meeting is .None { out.push(.Tell(.Banner(.CallOffer { app: app.clone() }))) }
             a.call = move call
@@ -252,7 +259,8 @@ priv fn App.answer(mut a: App, move request: moustache.ui.Request, now: std.time
         .TestMicrophone => out.push(.Sound(.Test(.On))),
         .StopMicrophoneTest => out.push(.Sound(.Test(.Off))),
         .EnrollVoice => out.push(.Sound(.Enroll)),
-        .Download => out.push(.InstallModels),
+        .Download => out.push(.InstallModels(a.wanted())),
+        .AddLanguage(code) => a.add_language(code, mut out),
         .RecoverSavedAudio => if std.mem.take(mut a.lost) is .Some(recording) {
             // The note has the language of that dictation.
             let language: Option<str> = if recording.note.language.is_empty() { .None } else { .Some(recording.note.language.clone()) }
@@ -310,10 +318,10 @@ priv fn App.help(a: App, action: moustache.ui.HelpAction, mut out: Vec<Work>) {
 
 /// Facts about the program. No audio, dictated text, window title or key.
 pub fn App.diagnostics(a: App) -> str {
-    let engine = match a.settings.speech.engine { .Gemma => "Gemma", .Parakeet => "Parakeet" }
+    let engine = match a.settings.speech.engine { .TinyAsr => "TinyASR", .Gemma => "Gemma", .Parakeet => "Parakeet" }
     let crash = match a.crash { .Some(c) => c.line(), .None => "Last crash: none in the last 14 days" }
     let lines: Vec<str> = [
-        "Moustache $VERSION", "Recognizer: $engine", "Gemma: ${installed(a.models.gemma)}", "Parakeet: ${installed(a.models.parakeet)}",
+        "Moustache $VERSION", "Recognizer: $engine", "TinyASR: ${installed(a.models.tiny)}, test ${a.tiny}, languages ${std.text.join(a.settings.speech.languages.clone(), " ")}", "Gemma: ${installed(a.models.gemma)}", "Parakeet: ${installed(a.models.parakeet)}",
         "Speaker models: ${installed(a.models.speakers)}", "AI polish: ${if a.settings.polish.enabled { "on" } else { "off" }}", crash, "",
     ]
     std.text.join(lines, "\n")
@@ -329,7 +337,78 @@ priv fn App.use_settings(mut a: App, move settings: moustache.store.Settings, mu
         out.push(.Keys(key_options(settings.keys)))
     }
     if settings.speech.microphone != a.settings.speech.microphone { out.push(.Sound(.Choose(settings.speech.microphone.clone()))) }
+    let other_languages = settings.speech.languages != a.settings.speech.languages
+    let other_engine = settings.speech.engine != a.settings.speech.engine
     a.settings = move settings
+    if other_languages {
+        out.push(.Speech(.Speak(a.settings.speech.languages.clone())))
+        a.tiny = .NotDone
+    }
+    // In the setup the user still chooses. The last step asks for all models.
+    if a.is_setup() || !(other_languages || other_engine) { return }
+    out.push(.FindModels(a.wanted()))
+    if !a.has_wanted_engine() || other_languages { out.push(.InstallModels(a.wanted_engine())) }
+}
+
+// Models.
+
+/// All models for the settings of the user. Parakeet comes also when TinyASR does not work on this computer.
+priv fn App.wanted(a: App) -> Wanted { Wanted { gemma: true, speakers: true, ..a.wanted_engine() } }
+
+priv fn App.wanted_engine(a: App) -> Wanted {
+    let tiny = !(a.settings.speech.engine is .Parakeet) && !(a.tiny is .Failed)
+    Wanted { languages: a.settings.speech.languages.clone(), tiny, parakeet: !tiny }
+}
+
+priv fn App.has_wanted_engine(a: App) -> bool { a.models.have(a.wanted_engine()) }
+
+priv fn App.take_models(mut a: App, models: Models, mut out: Vec<Work>) {
+    a.models = models
+    // A model that failed its test must not get work.
+    if a.tiny is .Failed { a.models.tiny = false }
+    out.push(.Tell(.InstalledAre(moustache.ui.Installed { tiny: models.tiny, gemma: models.gemma, parakeet: models.parakeet, speakers: models.speakers })))
+    if a.models.have(a.wanted()) { out.push(.Tell(.DownloadIs(.Ready))) }
+    if models.tiny && a.tiny is .NotDone {
+        a.tiny = .Running
+        out.push(.Speech(.TestTiny { sound: a.test_sound.clone(), languages: a.settings.speech.languages.clone() }))
+    }
+    // An update from version 1.0: the old model works until the new one is here.
+    if !a.is_setup() && !a.asked_for_models && !a.has_wanted_engine() {
+        a.asked_for_models = true
+        out.push(.InstallModels(a.wanted_engine()))
+    }
+}
+
+/// Only a good test deletes the old model. After a bad test the old model does the work.
+priv fn App.end_test(mut a: App, works: bool, mut out: Vec<Work>) {
+    if !works {
+        a.tiny = .Failed
+        a.models.tiny = false
+        out.push(.Tell(.Said("TinyASR does not work on this computer. Moustache uses Parakeet.")))
+        if !a.models.parakeet { out.push(.InstallModels(a.wanted_engine())) }
+        return
+    }
+    a.tiny = .Passed
+    a.delete_old_model(mut out)
+}
+
+priv fn App.delete_old_model(mut a: App, mut out: Vec<Work>) {
+    if !(a.tiny is .Passed) || !(a.settings.speech.old_model is .DeleteAfterTest) || a.uses_models() { return }
+    a.settings.speech.old_model = .Keep
+    out.push(.Data(.Ask(.SaveSettings(a.settings.clone()))))
+    out.push(.Tell(.SettingsAre(a.settings.clone())))
+    if a.models.parakeet { a.delete_model(.Parakeet, mut out) }
+}
+
+priv fn App.uses_models(a: App) -> bool { !(a.meeting is .None) || !a.talks.is_empty() || a.importing is .Some(_) || a.recovering is .Some(_) }
+
+priv fn App.add_language(mut a: App, code: str, mut out: Vec<Work>) {
+    if a.settings.speech.languages.contains(code) { return }
+    let settings = a.settings.clone()
+    settings.speech.languages.push(code.clone())
+    out.push(.Data(.Ask(.SaveSettings(settings.clone()))))
+    out.push(.Tell(.SettingsAre(settings.clone())))
+    a.use_settings(settings, mut out)
 }
 
 priv fn App.is_setup(a: App) -> bool { !(a.settings.setup is .Finished) }
@@ -354,6 +433,9 @@ priv fn App.take_words(mut a: App, move words: HeardWords, now: std.time.Instant
     if a.talk(id) is .Some(i) {
         a.talks[i].engine = engine
         a.talks[i].recognize_ms = took_ms
+    }
+    if heard.other_language is .Some(code) && engine is .TinyAsr && moustache.speech.tiny_knows(code) && !a.settings.speech.languages.contains(code) {
+        out.push(.Tell(.Banner(.NewLanguage { code: code.clone() })))
     }
     a.step(now, .Recognized { id, heard, text, polish }, mut out)
 }
@@ -479,7 +561,7 @@ pub fn earlier_clipboard(paste: moustache.store.PasteSettings) -> moustache.Earl
 priv fn App.can_import(a: App, mut out: Vec<Work>) -> bool {
     let problem = if !(a.meeting is .None) { "Stop the recording first. Then import the file." }
         else if a.importing is .Some(_) { "Moustache still writes the transcript of another file." }
-        else if !a.models.speakers || !(a.models.gemma || a.models.parakeet) { "Download the models first. They are in Settings." }
+        else if !a.models.speakers || !a.models.can_hear() { "Download the models first. They are in Settings." }
         else { return true }
     out.push(.Tell(.Said(problem)))
     false
@@ -508,12 +590,12 @@ priv fn App.end_import(mut a: App, ticket: Ticket, problem: Option<str>, mut out
 }
 
 priv fn App.delete_model(mut a: App, part: moustache.ui.ModelPart, mut out: Vec<Work>) {
-    if !(a.meeting is .None) || !a.talks.is_empty() || a.importing is .Some(_) || a.recovering is .Some(_) {
+    if a.uses_models() {
         out.push(.Tell(.Said("Moustache uses the models now. Try again later.")))
         return
     }
     // No new work gets this model while its files go away.
-    match part { .Gemma => { a.models.gemma = false }, .Parakeet => { a.models.parakeet = false }, .Speakers => { a.models.speakers = false } }
+    match part { .TinyAsr => { a.models.tiny = false; a.asked_for_models = true }, .Gemma => { a.models.gemma = false }, .Parakeet => { a.models.parakeet = false }, .Speakers => { a.models.speakers = false } }
     out.push(.Speech(.Unload(part)))
 }
 
@@ -521,7 +603,7 @@ priv fn App.delete_model(mut a: App, part: moustache.ui.ModelPart, mut out: Vec<
 
 priv fn App.start_meeting(mut a: App, mode: moustache.store.MeetingMode, mut out: Vec<Work>) {
     if !(a.meeting is .None) { return }
-    if !a.models.gemma && !a.models.parakeet { out.push(.Tell(.Said("Download the models first."))); return }
+    if !a.models.can_hear() { out.push(.Tell(.Said("Download the models first."))); return }
     if mode is .InPerson && !a.models.speakers { out.push(.Tell(.Said("Notes of a meeting in one room need the models for voices. Download the models first."))); return }
     let settings = a.settings.meetings.clone()
     let recipe = a.recipe_for(plan_engines(a.settings.speech.engine, a.models, settings.language), NO_TARGET, settings.language)

@@ -1,0 +1,99 @@
+/// Which engine works, and what happens with the old model after an update from version 1.0.
+namespace moustache.app
+
+priv const OLD: Models = Models { gemma: true, parakeet: true, speakers: true }
+
+/// Starts Moustache with the settings that version 1.0 leaves after an update.
+fn open_updated(models: Models) -> Rig needs { World } fails { moustache.store.Error } {
+    moustache.store.Store.save_settings(moustache.store.Settings {
+        setup: .Finished, speech: moustache.store.SpeechSettings { languages: ["nl", "en"], old_model: .DeleteAfterTest },
+    })?
+    let settings = moustache.store.Store.settings()?
+    let rig = Rig {
+        app: App.new(settings.clone(), test_folders()), state: moustache.ui.State.new(settings, VERSION),
+        recorder: Recorder.new("/m/recovery"), listener: Listener.new("/m/recovery/meeting"),
+    }
+    rig.todo.append_move(rig.app.start())
+    rig.take(.ModelsAre(models))
+    rig.finish_work()
+    rig
+}
+
+test "TinyASR is first, and the other models are its spares" {
+    assert plan_engines(.TinyAsr, EVERY_MODEL, .None) == Engines.Plan { first: .TinyAsr, spare: .Some(.Parakeet) }
+    assert plan_engines(.TinyAsr, Models { tiny: true, gemma: true }, .None) == Engines.Plan { first: .TinyAsr, spare: .Some(.Gemma) }
+    assert plan_engines(.TinyAsr, OLD, .None) == Engines.Plan { first: .Parakeet }
+    assert plan_engines(.TinyAsr, Models {}, .None) == Engines.Plan { first: .TinyAsr }
+}
+
+test "a language that Parakeet does not know goes to another engine" {
+    assert plan_engines(.Parakeet, EVERY_MODEL, .Some("ja")).first == .TinyAsr
+    assert plan_engines(.Parakeet, OLD, .Some("ja")).first == .Gemma
+}
+
+test "an update gets TinyASR without a question, and the old model stays until the test" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_updated(OLD)?
+        assert r.installs == [Wanted { languages: ["nl", "en"], tiny: true }]
+        assert r.deleted_models.is_empty()
+        // The download failed. The old model still works, and Moustache does not ask again and again.
+        r.send(.ModelsAre(OLD))
+        assert r.installs.len() == 1 && r.deleted_models.is_empty()
+        r.send(.ModelsAre(EVERY_MODEL))
+        assert r.deleted_models == [.Parakeet]
+        let speech = moustache.store.Store.settings()?.speech
+        assert speech.old_model == .Keep && speech.engine == .TinyAsr
+    }
+}
+
+test "after a bad test the old model stays and does the work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.change(.Break(.TinyAsr))
+        let r = open_updated(EVERY_MODEL)?
+        assert r.deleted_models.is_empty()
+        assert r.app.models.tiny == false && r.app.models.parakeet
+        assert moustache.store.Store.settings()?.speech.old_model == .DeleteAfterTest
+    }
+}
+
+test "without the old model a bad test gets Parakeet" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        Computer.change(.Break(.TinyAsr))
+        let r = open_updated(Models { tiny: true, gemma: true, speakers: true })?
+        assert r.installs == [Wanted { languages: ["nl", "en"], parakeet: true }]
+    }
+}
+
+test "Gemma is never deleted by an update" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_updated(EVERY_MODEL)?
+        assert !r.deleted_models.contains(.Gemma) && !r.deleted_models.contains(.Speakers)
+    }
+}
+
+test "a choice of Parakeet gets its model again, and it stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig_with(.TinyAsr, Models { tiny: true, gemma: true, speakers: true })?
+        let settings = r.state.settings.clone()
+        settings.speech.engine = .Parakeet
+        r.press(.Settings(settings))
+        assert r.installs == [Wanted { languages: [], parakeet: true }]
+        r.send(.ModelsAre(EVERY_MODEL))
+        assert r.deleted_models.is_empty()
+    }
+}
+
+test "a new language gets its file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_rig_with(.TinyAsr, EVERY_MODEL)?
+        r.send(.Ask(.AddLanguage("de")))
+        assert r.state.settings.speech.languages == ["de"]
+        assert r.installs == [Wanted { languages: ["de"], tiny: true }]
+        assert moustache.store.Store.settings()?.speech.languages == ["de"]
+    }
+}
+
+test "the first languages are the choice of the user and then those of the computer" {
+    assert first_languages(.Some("en"), ["nl-NL", "en-US"]) == ["en", "nl"]
+    assert first_languages(.None, ["nl-NL", "en-US"]) == ["nl", "en"]
+}

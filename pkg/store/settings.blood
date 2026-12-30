@@ -23,7 +23,15 @@ pub enum PasteInto {
 }
 
 @derive(Copy, Eq, Show, std.Variants)
-pub enum SetupStep { Microphone, Key, FirstDictation, Finished }
+pub enum SetupStep { Languages, Microphone, Key, FirstDictation, Finished }
+
+/// What happens with the speech model that Moustache used before TinyASR.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum OldModel {
+    Keep
+    /// Delete it after TinyASR wrote the words of a test recording on this computer.
+    DeleteAfterTest
+}
 
 @derive(Copy, Eq)
 pub struct KeySettings {
@@ -39,7 +47,10 @@ pub struct SpeechSettings {
     pub microphone: Option<str> = .None
     /// `.None` lets the recognizer find the language.
     pub language: Option<str> = .None
-    pub engine: moustache.Engine = .Parakeet
+    /// The languages that the user speaks. Empty until Moustache asks the computer.
+    pub languages: Vec<str> = []
+    pub engine: moustache.Engine = .TinyAsr
+    pub old_model: OldModel = .Keep
     pub remove_fillers: bool = true
 }
 
@@ -82,7 +93,7 @@ pub struct MeetingSettings {
 
 @derive(Eq)
 pub struct Settings {
-    pub setup: SetupStep = .Microphone
+    pub setup: SetupStep = .Languages
     pub keys: KeySettings = KeySettings {}
     pub speech: SpeechSettings = SpeechSettings {}
     pub polish: PolishSettings = PolishSettings {}
@@ -115,6 +126,15 @@ priv fn Fields.text(f: Fields, name: str) -> Option<str> {
     if stored.is_empty() { .None } else { .Some(stored) }
 }
 
+/// Version 1.0 stored the recognizer as `speech.recognizer`, also when the user never chose one.
+priv fn Fields.is_from_1_0(f: Fields) -> bool { f.values.get_view("speech.recognizer") is .Some(_) && f.values.get_view("speech.model") is .None }
+
+/// Parakeet was the standard of version 1.0, so that value is not a choice of the user. Gemma is.
+priv fn Fields.engine(f: Fields) -> moustache.Engine {
+    if f.is_from_1_0() { return if f.values.get_cloned("speech.recognizer") == .Some("Gemma") { .Gemma } else { .TinyAsr } }
+    f.one_of("speech.model", moustache.Engine.values(), .TinyAsr)
+}
+
 priv fn load_settings(mut c: Connection) -> Settings needs { std.sys.Fs } fails { Error } {
     let f = Fields { values: Map.new() }
     for row in query(mut c, "SELECT name, value FROM settings", [])? {
@@ -139,8 +159,9 @@ priv fn settings_of(f: Fields) -> Settings {
         speech: SpeechSettings {
             microphone: f.text("speech.microphone")
             language: f.text("speech.language")
-            // The preview 3.0.0 stored its default, Gemma, as `speech.engine`. The new name ignores that value.
-            engine: f.one_of("speech.recognizer", moustache.Engine.values(), d.speech.engine)
+            languages: [code.clone() for code in (f.text("speech.languages") ?? "").split(",") if !code.is_empty()]
+            engine: f.engine()
+            old_model: f.one_of("speech.old_model", OldModel.values(), if f.is_from_1_0() { .DeleteAfterTest } else { .Keep })
             remove_fillers: f.flag("speech.remove_fillers", d.speech.remove_fillers)
         }
         polish: PolishSettings {
@@ -189,7 +210,9 @@ priv fn setting_rows(s: Settings) -> Vec<(str, str)> {
         ("keys.short_press", name_of(s.keys.short_press)),
         ("speech.microphone", s.speech.microphone.clone() ?? ""),
         ("speech.language", s.speech.language.clone() ?? ""),
-        ("speech.recognizer", name_of(s.speech.engine)),
+        ("speech.languages", std.text.join(s.speech.languages.clone(), ",")),
+        ("speech.model", name_of(s.speech.engine)),
+        ("speech.old_model", name_of(s.speech.old_model)),
         ("speech.remove_fillers", "${s.speech.remove_fillers}"),
         ("polish.enabled", "${s.polish.enabled}"),
         ("polish.work_chat", name_of(styles.work_chat)),

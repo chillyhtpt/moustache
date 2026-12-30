@@ -37,11 +37,13 @@ pub struct BenchRow { pub setup: str, pub wall_ms: u64, pub outcome: Outcome }
 @derive(Eq)
 priv struct Setup { name: str, engine: BenchEngine, dictionary: bool }
 
-priv const SETUPS: [Setup; 4] = [
+priv const SETUPS: [Setup; 6] = [
     Setup { name: "1-parakeet", engine: .Parakeet, dictionary: false },
     Setup { name: "2-parakeet-dict", engine: .Parakeet, dictionary: true },
     Setup { name: "3-gemma", engine: .Gemma, dictionary: false },
     Setup { name: "4-gemma-dict", engine: .Gemma, dictionary: true },
+    Setup { name: "5-tinyasr", engine: .Tinyasr, dictionary: false },
+    Setup { name: "6-tinyasr-dict", engine: .Tinyasr, dictionary: true },
 ]
 
 /// Removes the times and the speaker names of a transcript.
@@ -123,8 +125,8 @@ pub fn language_switches(texts: [str], main: str) -> Vec<str> {
 }
 
 /// The sounds of the recording: one file, or the two sides of an online meeting from the folder of the app.
-priv fn read_tracks(path: str) -> Vec<Vec<f32>> needs { std.sys.Fs } fails { Fault } {
-    if !(std.sys.Fs.exists("$path/mic.pcm") ?? false) { return [read_sound(path)?.for_speech()] }
+priv fn read_tracks(path: str) -> Vec<Vec<f32>> needs { moustache.platform.MediaFiles, std.sys.Fs } fails { Fault } {
+    if !(std.sys.Fs.exists("$path/mic.pcm") ?? false) { return [speech_of(path, look_at_sound(path)?)?] }
     [pcm_samples(read_file("$path/mic.pcm")?), pcm_samples(read_file("$path/remote.pcm")?)]
 }
 
@@ -167,6 +169,9 @@ pub fn measure_engine(o: BenchOptions, engine: moustache.Engine) -> BenchResult
         dictionary: moustache.text.Dictionary.new(used.clone()), remove_fillers: false,
     }
     let timer = std.time.Timer.start()
+    // Without a language, TinyASR chooses between Dutch and English, as `models install tinyasr` does for a new user.
+    let spoken: Vec<str> = if language is .Some(code) { [code.clone()] } else { ["nl", "en"] }
+    Engines.speak(spoken)
     Engines.prepare(engine) catch { e => fail .Speech(e) }
     let load_ms = timer.elapsed_ms()
 
@@ -229,7 +234,7 @@ priv fn setup_arguments(setup: Setup, o: BenchOptions, home: Home) -> Vec<str> {
     let file = "${o.out_dir}/${setup.name}"
     let args = [
         "--data-dir", home.root.clone(), "bench", "--reference", o.reference.clone(), "--lang", o.lang.clone(),
-        "--engine", if setup.engine is .Gemma { "gemma" } else { "parakeet" }, "--out", "$file.json", "--transcript-out", "$file.transcript.md",
+        "--engine", match setup.engine { .Gemma => "gemma", .Parakeet => "parakeet", .Tinyasr => "tinyasr" }, "--out", "$file.json", "--transcript-out", "$file.transcript.md",
     ]
     if o.dict is .Some(path) { args.append_move(["--dict", path.clone()]) }
     if o.terms is .Some(list) { args.append_move(["--terms", list.clone()]) }

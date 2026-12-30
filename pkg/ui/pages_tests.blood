@@ -2,17 +2,35 @@ namespace moustache.ui
 
 priv fn at_step(step: moustache.store.SetupStep) -> State { State { settings: moustache.store.Settings { setup: step } } }
 
-test "setup has three steps and starts the download at once" {
+test "the other steps of setup follow each other" {
     let s = at_step(.Microphone)
     assert s.start().contains(.Download)
     let shown = stage(move s, .Main)
-    assert shown.shows("Step 1 of 3")
+    assert shown.shows("Step 2 of 4")
     assert shown.press("Skip the test")
-    assert shown.shows("Step 2 of 3")
+    assert shown.shows("Step 3 of 4")
     assert shown.press("Skip the test")
-    assert shown.shows("Step 3 of 3")
+    assert shown.shows("Step 4 of 4")
     assert shown.press("Finish without a test")
     assert shown.host.state.settings.setup is .Finished
+}
+
+test "setup first asks for the languages, and the download starts after that" {
+    let s = at_step(.Languages)
+    s.settings.speech.languages = ["nl", "en"]
+    assert !s.start().contains(.Download)
+    let shown = stage(move s, .Main)
+    assert shown.shows("Step 1 of 4") && shown.shows("Which languages do you speak?")
+    assert shown.press("German")
+    assert shown.host.state.settings.speech.languages == ["nl", "en", "de"]
+    assert shown.press("English")
+    assert shown.press("Dutch")
+    // One language always stays.
+    assert shown.press("German")
+    assert shown.host.state.settings.speech.languages == ["de"]
+    assert !shown.host.sent.contains(.Download)
+    assert shown.press("Continue")
+    assert shown.shows("Step 2 of 4") && shown.host.sent.contains(.Download)
 }
 
 test "setup never waits for the download" {

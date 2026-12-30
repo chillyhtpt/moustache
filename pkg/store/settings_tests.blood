@@ -5,7 +5,7 @@ priv fn unusual_settings() -> Settings {
     Settings {
         setup: .FirstDictation
         keys: KeySettings { key: .Insert, hold_ms: 300, double_press_ms: 500, short_press: .PassToWindows }
-        speech: SpeechSettings { microphone: .Some("Mic 1"), language: .Some("nl"), engine: .Gemma, remove_fillers: false }
+        speech: SpeechSettings { microphone: .Some("Mic 1"), language: .Some("nl"), languages: ["nl", "en"], engine: .Gemma, old_model: .DeleteAfterTest, remove_fillers: false }
         polish: PolishSettings {
             enabled: false
             styles: moustache.text.Styles { work_chat: .Formal, email: .Casual, notes: .Concise, code: .Formal, other: .Casual }
@@ -36,7 +36,28 @@ test "every setting survives the file" {
 test "the default recognizer of the preview 3.0.0 does not stay" {
     let rows: Map<str, str> = Map.new()
     rows.insert("speech.engine", "Gemma")
-    assert settings_of(Fields { values: rows }).speech.engine == .Parakeet
+    assert settings_of(Fields { values: rows }).speech.engine == .TinyAsr
+}
+
+test "version 1.0 moves to TinyASR, and its old model goes away only after a test" {
+    let rows: Map<str, str> = Map.new()
+    rows.insert("speech.recognizer", "Parakeet")
+    let speech = settings_of(Fields { values: rows }).speech
+    assert speech.engine == .TinyAsr && speech.old_model == .DeleteAfterTest
+}
+
+test "a user of version 1.0 who chose Gemma keeps Gemma" {
+    let rows: Map<str, str> = Map.new()
+    rows.insert("speech.recognizer", "Gemma")
+    assert settings_of(Fields { values: rows }).speech.engine == .Gemma
+}
+
+test "a later choice of Parakeet stays, and its model stays" {
+    let rows: Map<str, str> = Map.new()
+    rows.insert("speech.recognizer", "Parakeet")
+    for (name, value) in setting_rows(Settings { speech: SpeechSettings { engine: .Parakeet } }) { rows.insert(name.clone(), value.clone()) }
+    let speech = settings_of(Fields { values: rows }).speech
+    assert speech.engine == .Parakeet && speech.old_model == .Keep
 }
 
 test "every field of the unusual settings is unusual" {

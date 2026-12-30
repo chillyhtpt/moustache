@@ -44,6 +44,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             moustache.speech.Sherpa
             moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(folders.models, gemma_cache))
             moustache.speech.Parakeet.Live(moustache.speech.ParakeetConfig.from_root(folders.models, processors))
+            std.sys.ProcSys
+            std.os.Libc
+            moustache.platform.Pipes.Live
+            moustache.Companion.Live
+            moustache.speech.TinyAsr.Live(moustache.speech.TinyConfig.from_root(folders.models, ears_program(program_folder() ?? "")))
+            moustache.platform.UserLanguages.Live
             moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(folders.models, processors))
             moustache.Recognizer.Live
             moustache.Polisher.Live
@@ -88,7 +94,7 @@ pub fn open_store(folders: moustache.platform.Folders) -> Option<str> needs { mo
 }
 
 priv bundle OwnerTools = {
-    Tools, moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.Startup, moustache.platform.Appearance, moustache.platform.Programs, ui.WindowHost
+    Tools, moustache.platform.Keyboard, moustache.platform.NotificationArea, moustache.platform.Startup, moustache.platform.Appearance, moustache.platform.Programs, moustache.platform.UserLanguages, ui.WindowHost
 }
 
 /// The owner thread: the windows, the keys, the timers and the one `App`.
@@ -110,6 +116,10 @@ priv const CLOCK_TIME: std.time.Duration = std.time.seconds(5)
 
 priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Option<str>) needs { OwnerTools } {
     let settings = moustache.store.Store.settings() ?? moustache.store.Settings {}
+    if settings.speech.languages.is_empty() {
+        settings.speech.languages = first_languages(settings.speech.language, moustache.platform.UserLanguages.list())
+        let _ = try moustache.store.Store.save_settings(settings)
+    }
     let lines = Lines.open()
     defer Lines.release(move lines)
     let state = moustache.ui.State.new(settings, VERSION)
@@ -119,6 +129,7 @@ priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Opti
         app: App.new(settings, folders.clone()), desk: moustache.ui.Desk { state, requests: [] },
         runner: ui.app.Runner.open<moustache.ui.Window, moustache.ui.Msg>(), icon: picture_of("tray.png"), window_icon: picture_of("window.png"),
     }
+    owner.app.set_program(program_folder() ?? "")
     defer owner.runner.close()
     owner.runner.set_quit_policy(.Explicit)
     owner.runner.set_idle_wait_ms(16)
@@ -139,6 +150,16 @@ priv fn run(folders: moustache.platform.Folders, start: StartMode, problem: Opti
     }
     mark_running(folders.data, std.sys.Clock.wall(), "closes its windows")
 }
+
+/// The language that the user chose in version 1.0 comes before the languages of the computer.
+pub fn first_languages(chosen: Option<str>, computer: [str]) -> Vec<str> {
+    let all: Vec<str> = if chosen is .Some(code) { [code.clone()] } else { [] }
+    for one in computer { all.push(one.clone()) }
+    moustache.speech.languages_for(all)
+}
+
+/// The program that runs TinyASR, next to Moustache.
+priv fn ears_program(folder: str) -> str { if std.os.target() is .Windows { "${folder}moustache-ears.exe" } else { "${folder}moustache-ears" } }
 
 /// The installer puts the pictures next to the program. Without them Windows shows its standard icon.
 priv fn picture_of(name: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } {
