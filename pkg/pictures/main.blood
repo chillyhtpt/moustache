@@ -181,7 +181,7 @@ priv fn turn_to(mut s: moustache.ui.State, wanted: str) {
             ] }
         }
         "engine" => { let _ = s.update(.Go(.Settings)); let _ = s.update(.OpenSection(.More)); let _ = s.update(.ToggleMenu(.Language)) }
-        "setup" => { let _ = s.update(.RunSetup) }
+        "setup" => { s.settings.speech.languages = ["nl", "en"]; let _ = s.update(.RunSetup) }
         "tour-talk" => { let _ = s.update(.StartTour) }
         "tour-text" => { let _ = s.update(.StartTour); let _ = s.update(.ShowStop(.Text)) }
         "tour-names" => { let _ = s.update(.StartTour); let _ = s.update(.ShowStop(.Names)) }
