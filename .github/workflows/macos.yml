@@ -72,6 +72,14 @@ jobs:
           persist-credentials: false
       - name: Install Blood and the libraries
         run: *tools
+      # The compiler of Blood stops at the first file with an error.
+      - name: Check the Objective-C files
+        run: |
+          failed=0
+          for file in pkg/platform/mac/*.m; do
+            clang -fsyntax-only -fobjc-arc -Wall -Wextra -Wunguarded-availability -mmacosx-version-min=14.4 -Ipkg/platform/mac "$file" || failed=1
+          done
+          exit $failed
       - name: Build the programs
         run: |
           set -euo pipefail
@@ -84,6 +92,7 @@ jobs:
       - name: Build the recognizer for TinyASR
         run: engine/build.sh macos "$RUNNER_TEMP/ears"
       - name: Make the application and the disk image
+        id: bundle
         run: |
           set -euo pipefail
           scripts/macos/bundle.sh "$RUNNER_TEMP/programs" "$RUNNER_TEMP/ears" "$RUNNER_TEMP/out"
@@ -104,7 +113,7 @@ jobs:
           cat "$RUNNER_TEMP/probe.txt"
           grep -q "^permissions" "$RUNNER_TEMP/probe.txt"
       - name: TinyASR writes the words of the test recording
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |
           set -euo pipefail
           cli="$RUNNER_TEMP/out/Moustache.app/Contents/MacOS/moustache-cli"
@@ -116,7 +125,7 @@ jobs:
           # The recognizer for Linux writes the same words.
           grep -qi "ask what you can do for your country" "$RUNNER_TEMP/words.txt"
       - name: Pictures of the pages
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |
           set -euo pipefail
           for page in home settings more help history insights lab busy notes transcript dictionary access access-settings; do
@@ -126,10 +135,10 @@ jobs:
           done
           ls -l "$RUNNER_TEMP/pictures"
       - name: Start and end the application as a user does
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: scripts/macos/user-flows.sh "$RUNNER_TEMP/out/Moustache.app" "$RUNNER_TEMP/pictures/flows"
       - name: Update one test build to another one
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |
           set -euo pipefail
           key="$RUNNER_TEMP/test-key.pem"

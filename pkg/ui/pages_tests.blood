@@ -480,25 +480,28 @@ test "a computer that asks for no permission shows none" {
     assert !shown.shows("Permissions of macOS")
 }
 
+/// Whether a screen reader finds the button for this permission.
+fn Stage.offers(s: Stage, what: Permission) -> bool { s.spoken().any({ said => said.starts_with("Allow, ") && said.contains(what.label()) }) }
+
 test "a missing permission has a button on each page and in the settings" {
     let state = in_section(.Short)
     let _ = state.update(.AccessIs(.Some(Access { microphone: .Yes, other_apps: .No, keyboard: .Yes })))
     let home = state.clone()
     let shown = tall_stage(move state)
     assert shown.shows("Permissions of macOS")
-    assert shown.press("Allow Accessibility")
+    assert shown.offers(.OtherApps) && !shown.offers(.Microphone)
+    assert shown.press("Allow")
     assert shown.host.sent == [.Allow(.OtherApps)]
     home.page = .Home
     let page = stage(move home, .Main)
     assert page.shows("macOS does not let Moustache work yet.")
-    assert !page.has("Allow Microphone")
-    assert page.press("Allow Accessibility")
+    assert page.offers(.OtherApps) && !page.offers(.Microphone)
 }
 
 test "another key than Caps Lock needs no permission for the keyboard" {
     let state = at_step(.Key)
     let _ = state.update(.AccessIs(.Some(Access { microphone: .Yes, other_apps: .Yes, keyboard: .No })))
-    assert stage(state.clone(), .Main).has("Allow Input Monitoring")
+    assert stage(state.clone(), .Main).offers(.Keyboard)
     state.settings.keys.key = .RightCtrl
-    assert !stage(move state, .Main).has("Allow Input Monitoring")
+    assert !stage(move state, .Main).offers(.Keyboard)
 }

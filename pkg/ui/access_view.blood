@@ -49,7 +49,8 @@ fn draw_permission(s: State, mut v: ui.View<Msg>, p: Palette, what: Permission) 
         setting(mut v, p, what.label(), what.reason()) { mut v =>
             if answer is .Some(.Yes) { line(mut v, "state", "Allowed", p.good, strong(14.5)) } else {
                 button(mut v, p, "allow", if what is .SystemSound { "Open" } else { "Allow" }, .Quiet, .Allow(what))
-                v.describe(0, "Allow ${what.label()}")
+                // A screen reader says which of the permissions it is.
+                v.describe(0, what.label())
             }
         }
     }

@@ -1,4 +1,5 @@
 // Permissions, the start at login, the window, the colors, other programs, and the checks of an update.
+#import <IOKit/hidsystem/IOHIDLib.h>
 #import "moustache_mac.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
