@@ -178,7 +178,7 @@ Windows still does the shadow, the round corners, the change of size and the pla
 
 Moustache for the Mac uses the same packages as Moustache for Windows. Only the layers of `moustache.platform` are different.
 A Blood program has one `main`, so the Mac has its own entry packages: `pkg/mac` and `pkg/maccli`.
-It needs a Mac with Apple silicon and macOS 14.4 or later. macOS 14.4 is the first version that gives the sound of one other application.
+It needs a Mac with Apple silicon and macOS 14.4 or later. The meeting sound uses the process taps of Core Audio, and older versions of macOS do not have all parts of them.
 
 The files in `pkg/platform/mac/*.m` are Objective-C and not Blood. The frameworks AppKit, AVFoundation and ServiceManagement have
 only Objective-C interfaces, and a part of Core Audio needs an Objective-C block. Blood cannot call these.
@@ -190,7 +190,7 @@ These files contain no decisions. All rules are in Blood, in `pkg/platform/mac/r
 | One copy, and a second start | Mutex and window message | File lock and distributed notification |
 | Dictation key | Low-level keyboard hook | Event tap. Input Monitoring gives the release of Caps Lock. |
 | Microphone | WASAPI | Core Audio, and AudioConverter to 16 kHz |
-| Sound of a meeting | WASAPI loopback of one process | Core Audio process tap with a private aggregate device |
+| Sound of a meeting | WASAPI loopback of the speakers | Core Audio process tap of all programs except Moustache, with a private aggregate device |
 | Mute switch of the microphone | Endpoint volume | Mute property of the device |
 | Call detection | Audio sessions and window titles | Audio process objects and window titles |
 | Paste and clipboard | `SendInput` and the clipboard | Keyboard event Command+V and NSPasteboard |
@@ -201,7 +201,7 @@ These files contain no decisions. All rules are in Blood, in `pkg/platform/mac/r
 | Window buttons | Moustache draws them | macOS draws them at the left |
 | Downloads | WinHTTP | NSURLSession, HTTPS only |
 | SHA-256 and ECDSA P-256 | Windows CNG | CommonCrypto and Security |
-| File windows | `IFileDialog` | NSOpenPanel and NSSavePanel |
+| File windows | `GetOpenFileNameW` and `GetSaveFileNameW` | NSOpenPanel and NSSavePanel |
 | MP3, M4A and video | Media Foundation | AVAssetReader |
 | Languages of the user | `GetUserPreferredUILanguages` | `NSLocale` |
 | Speech libraries | Download at the first use | In the application, in `Contents/Frameworks` |
@@ -218,7 +218,7 @@ macOS asks the user for these permissions. Moustache shows a button for each one
 | --- | --- |
 | Microphone | Dictation and meetings. |
 | Accessibility | The dictation key, and the paste in other applications. |
-| Input Monitoring | Only for Caps Lock. Without it, Caps Lock starts and stops with two presses. |
+| Input Monitoring | Only for Caps Lock. Without it, macOS does not tell the release of the key, so hold does not work and two presses do. On the test computer, macOS gave this permission together with Accessibility. |
 | System Audio Recording | The voices of the other people in a meeting. macOS does not tell a program if the user allowed this. |
 
 The test version has an ad-hoc signature, because Moustache has no Apple certificate.
@@ -234,6 +234,18 @@ A signature with a Developer ID solves this. The code does not need a change.
 `scripts/macos/bundle.sh` makes the application, and `scripts/macos/dmg.sh` makes the disk image. The workflow is `.github/workflows/macos.yml`.
 macOS blocks the first start of a program without a certificate. The user allows this one program in System Settings, Privacy and Security, with "Open Anyway".
 Do not tell a user to switch off this protection for the complete computer.
+
+### Tests on a Mac
+
+The workflow does these steps on a Mac with macOS 15, with the application from the bundle:
+
+- `scripts/macos/user-flows.sh`: first start, setup, second start, start without a window, and a normal end.
+- `scripts/macos/dictate.sh`: the dictation key, the microphone, and a dictation into TextEdit. A test device gives the recording as the voice.
+- `scripts/macos/verify-update.sh`: an update with the button, from a local server with a test key.
+- The command line writes the words of the test recording with TinyASR, Parakeet and Gemma, and finds the speaker.
+- `Moustache --probe` tells the answer of each service, and `--probe sound` tells how loud the microphone and the computer are.
+
+These things need a person with a Mac: the real Caps Lock key, sleep, the questions of macOS, a real call, and the start at login after a restart.
 
 ### Updates on a Mac
 

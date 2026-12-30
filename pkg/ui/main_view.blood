@@ -264,7 +264,7 @@ pub fn DownloadError.text(e: DownloadError) -> str {
     match e {
         .Network => "The download stopped. Check the internet connection."
         .DiskFull => "The disk is full. The models need more space."
-        .Disk => "Windows cannot write the models to the disk."
+        .Disk => "${moustache.SYSTEM} cannot write the models to the disk."
         .WrongContent => "The downloaded file is damaged. Moustache deleted it."
         .Cancelled => "The download was cancelled."
     }
