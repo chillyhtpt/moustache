@@ -54,8 +54,9 @@ int32_t moustache_platform_mac_lock(const uint8_t *path, size_t count) {
         int file = open(moustache_text(path, count).fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (file < 0) return MOUSTACHE_FAILED;
         if (flock(file, LOCK_EX | LOCK_NB) != 0) {
+            int reason = errno;
             close(file);
-            return errno == EWOULDBLOCK ? 0 : MOUSTACHE_FAILED;
+            return reason == EWOULDBLOCK ? 0 : MOUSTACHE_FAILED;
         }
         g_lock = file;
         return 1;
