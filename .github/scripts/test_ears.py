@@ -12,6 +12,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from ears_client import Ears
 
 TINY = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models"
+COHERE = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11"
+COHERE_FILE = "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
 SHERPA = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/test_wavs"
 
 
@@ -19,7 +21,7 @@ def get(url, path):
     if not path.exists():
         for attempt in range(3):
             try:
-                path.write_bytes(urllib.request.urlopen(url, timeout=120).read())
+                path.write_bytes(urllib.request.urlopen(url, timeout=600).read())
                 break
             except OSError:
                 if attempt == 2:
@@ -66,6 +68,21 @@ assert ears.hear(bytes(64000))["text"] == "", "Silence has words"
 assert ears.hear(b"")["text"] == "", "No sound has words"
 assert ears.hear(english, ("nl",))["language"] == "nl"
 assert ears.hear(english * 20)["words"][-1]["to"] > 70_000, "A long recording is not complete"  # 76 seconds
+assert ears.close() == 0
+
+# Cohere, and two languages in one recording. Each half must have the words that it has alone.
+get(f"{COHERE}/{COHERE_FILE}", folder / COHERE_FILE)
+ears, both = Ears(program, folder, COHERE_FILE), ("en", "de")
+alone = [ears.hear(one, (code,))["text"] for one, code in ((english, "en"), (german, "de"))]
+began = time.monotonic()
+mixed = ears.hear(english + bytes(16000) + german, both)
+print(f"Cohere: {time.monotonic() - began:.2f} s for {(len(english) + len(german)) / 32000:.1f} s of sound: {ascii(mixed['text'])}")
+assert mixed["text"].lower().split()[:4] == alone[0].lower().split()[:4], alone
+assert mixed["text"].lower().split()[-4:] == alone[1].lower().split()[-4:], alone
+assert ears.hear(german + bytes(16000) + english, both)["text"].lower().split()[-4:] == alone[0].lower().split()[-4:]
+times = [(w["from"], w["to"]) for w in mixed["words"]]
+assert all(a < b for a, b in times) and times == sorted(times) and times[-1][1] <= (len(english) + len(german) + 16000) / 32 + 500, times
+assert ears.hear(bytes(64000), both)["text"] == "", "Silence has words"
 assert ears.close() == 0
 # A file that is not there is an answer and not a crash.
 body = struct.pack("<IH", 9, 9) + b"nl=x.tzf." [:9] + bytes(3200)

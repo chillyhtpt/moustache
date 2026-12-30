@@ -18,6 +18,7 @@ pub enum Mode {
 pub enum EngineChoice {
     /// The engine from the settings, or the other engine when the first cannot do the work.
     Auto
+    Cohere
     Tinyasr
     Parakeet
     Gemma
@@ -30,7 +31,7 @@ pub enum Format { Md, Json, Srt, Txt }
 pub enum DocumentFormat { Md, Json }
 
 @derive(Copy, Eq, Show, cli.Value)
-pub enum ModelKey { Tinyasr, Gemma, Parakeet, Speakers }
+pub enum ModelKey { Cohere, Tinyasr, Gemma, Parakeet, Speakers }
 
 @derive(Copy, Eq, Show, cli.Value)
 pub enum NotesChoice { On, Off }
@@ -165,7 +166,7 @@ pub struct BenchOptions {
 }
 
 @derive(Copy, Eq, Show, cli.Value)
-pub enum BenchEngine { Tinyasr, Parakeet, Gemma }
+pub enum BenchEngine { Cohere, Tinyasr, Parakeet, Gemma }
 
 pub fn parse_line(args: Vec<str>) -> CommandLine fails { cli.Usage } {
     cli.parse_versioned<CommandLine>("moustache-cli", VERSION, args)?

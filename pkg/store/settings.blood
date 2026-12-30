@@ -25,11 +25,11 @@ pub enum PasteInto {
 @derive(Copy, Eq, Show, std.Variants)
 pub enum SetupStep { Languages, Microphone, Key, FirstDictation, Finished }
 
-/// What happens with the speech model that Moustache used before TinyASR.
+/// What happens with the speech model that Moustache used before version 1.1.
 @derive(Copy, Eq, Show, std.Variants)
 pub enum OldModel {
     Keep
-    /// Delete it after TinyASR wrote the words of a test recording on this computer.
+    /// Delete it after the new model wrote the words of a test recording on this computer.
     DeleteAfterTest
 }
 
@@ -49,7 +49,7 @@ pub struct SpeechSettings {
     pub language: Option<str> = .None
     /// The languages that the user speaks. Empty until Moustache asks the computer.
     pub languages: Vec<str> = []
-    pub engine: moustache.Engine = .TinyAsr
+    pub engine: moustache.Engine = .Cohere
     pub old_model: OldModel = .Keep
     pub remove_fillers: bool = true
 }
@@ -131,8 +131,8 @@ priv fn Fields.is_from_1_0(f: Fields) -> bool { f.values.get_view("speech.recogn
 
 /// Parakeet was the standard of version 1.0, so that value is not a choice of the user. Gemma is.
 priv fn Fields.engine(f: Fields) -> moustache.Engine {
-    if f.is_from_1_0() { return if f.values.get_cloned("speech.recognizer") == .Some("Gemma") { .Gemma } else { .TinyAsr } }
-    f.one_of("speech.model", moustache.Engine.values(), .TinyAsr)
+    if f.is_from_1_0() { return if f.values.get_cloned("speech.recognizer") == .Some("Gemma") { .Gemma } else { .Cohere } }
+    f.one_of("speech.model", moustache.Engine.values(), .Cohere)
 }
 
 priv fn load_settings(mut c: Connection) -> Settings needs { std.sys.Fs } fails { Error } {

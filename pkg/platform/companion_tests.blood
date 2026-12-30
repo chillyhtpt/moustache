@@ -8,6 +8,9 @@ test "a program of the system gives its answer through the pipes" {
         assert moustache.Companion.ask("/bin/cat", "-", std.bytes.of_str("hello\n"), 5_000)? == "hello"
         assert moustache.Companion.is_running()
         assert moustache.Companion.ask("/bin/cat", "-", std.bytes.of_str("again\n"), 5_000)? == "again"
+        // Another folder starts the program again. This one is not there, so `cat` ends without an answer.
+        assert (try moustache.Companion.ask("/bin/cat", "/no/such/file", std.bytes.of_str("hello\n"), 5_000)) is .Err(.Ended)
+        assert moustache.Companion.ask("/bin/cat", "-", std.bytes.of_str("back\n"), 5_000)? == "back"
         moustache.Companion.stop()
         assert !moustache.Companion.is_running()
     } } } }

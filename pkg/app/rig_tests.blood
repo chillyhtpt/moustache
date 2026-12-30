@@ -2,7 +2,7 @@
 /// decides when time passes and when the engines answer.
 namespace moustache.app
 
-const EVERY_MODEL: Models = Models { gemma: true, parakeet: true, speakers: true, tiny: true }
+const EVERY_MODEL: Models = Models { gemma: true, parakeet: true, speakers: true, cohere: true }
 const STEP_MS: u64 = 50
 
 struct Rig {
@@ -91,7 +91,7 @@ fn Rig.carry(mut r: Rig, move work: Work) needs { World } {
         .Quit => r.has_quit = true,
         .File(job) => r.take_all(do_file(move job)),
         .Import(job) => r.import(move job),
-        .DeleteModel { part, .. } => { r.deleted_models.push(part); r.take(.ModelsAre(Models { gemma: !(part is .Gemma), parakeet: !(part is .Parakeet), speakers: !(part is .Speakers), tiny: !(part is .TinyAsr) })) },
+        .DeleteModel { part, .. } => { r.deleted_models.push(part); r.take(.ModelsAre(Models { gemma: !(part is .Gemma), parakeet: !(part is .Parakeet), speakers: !(part is .Speakers), tiny: !(part is .TinyAsr), cohere: !(part is .Cohere) })) },
         .LookForUpdate => r.looks_for_updates += 1,
         .InstallModels(wanted) => r.installs.push(wanted),
         .FindModels(_) | .PutUpdate(_) | .Frame(_) | .SaveReport { .. } | .Keys(_) | .ToggleStart => (),

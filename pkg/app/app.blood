@@ -38,7 +38,8 @@ pub struct App {
     priv settings: moustache.store.Settings
     priv vocabulary: Vocabulary = Vocabulary {}
     priv models: Models = Models {}
-    priv tiny: TinyTest = .NotDone
+    /// The test of `ears_engine`.
+    priv trial: ModelTest = .NotDone
     /// The language of the page "Test my voice", while it works.
     priv reads: Option<str> = .None
     priv knows_models: bool = false
@@ -136,7 +137,7 @@ pub fn App.take(mut a: App, now: std.time.Instant, move news: News) -> Vec<Work>
         .SettingsAre(settings) => a.use_settings(move settings, mut out),
         .VocabularyIs(vocabulary) => a.vocabulary = move vocabulary,
         .ModelsAre(models) => a.take_models(models, mut out),
-        .TinyTested(works) => a.end_test(works, mut out),
+        .ModelTested { engine, works } => a.end_test(engine, works, mut out),
         .UpdateReady(ready) => {
             out.push(.Tell(.UpdateIs(.Ready { version: ready.version.clone() })))
             // The user closed the banner of this version, or still sees it.
@@ -327,10 +328,10 @@ priv fn App.help(a: App, action: moustache.ui.HelpAction, mut out: Vec<Work>) {
 
 /// Facts about the program. No audio, dictated text, window title or key.
 pub fn App.diagnostics(a: App) -> str {
-    let engine = match a.settings.speech.engine { .TinyAsr => "TinyASR", .Gemma => "Gemma", .Parakeet => "Parakeet" }
+    let engine = moustache.ui.engine_label(a.settings.speech.engine)
     let crash = match a.crash { .Some(c) => c.line(), .None => "Last crash: none in the last 14 days" }
     let lines: Vec<str> = [
-        "Moustache $VERSION", "Recognizer: $engine", "TinyASR: ${installed(a.models.tiny)}, test ${a.tiny}, languages ${std.text.join(a.settings.speech.languages.clone(), " ")}", "Gemma: ${installed(a.models.gemma)}", "Parakeet: ${installed(a.models.parakeet)}",
+        "Moustache $VERSION", "Recognizer: $engine", "Cohere: ${installed(a.models.cohere)}", "TinyASR: ${installed(a.models.tiny)}", "Test: ${a.trial}, languages ${std.text.join(a.settings.speech.languages.clone(), " ")}", "Gemma: ${installed(a.models.gemma)}", "Parakeet: ${installed(a.models.parakeet)}",
         "Speaker models: ${installed(a.models.speakers)}", "AI polish: ${if a.settings.polish.enabled { "on" } else { "off" }}", crash, "",
     ]
     std.text.join(lines, "\n")
@@ -351,10 +352,10 @@ priv fn App.use_settings(mut a: App, move settings: moustache.store.Settings, mu
     a.settings = move settings
     if other_languages {
         out.push(.Speech(.Speak(a.settings.speech.languages.clone())))
-        a.tiny = .NotDone
+        a.trial = .NotDone
     }
     // The user wants to try it again.
-    if other_engine && a.settings.speech.engine is .TinyAsr && a.tiny is .Failed { a.tiny = .NotDone }
+    if other_engine && !(a.settings.speech.engine is .Parakeet) { a.trial = .NotDone }
     // In the setup the user still chooses. The last step asks for all models.
     if a.is_setup() || !(other_languages || other_engine) { return }
     out.push(.FindModels(a.wanted()))
@@ -363,12 +364,16 @@ priv fn App.use_settings(mut a: App, move settings: moustache.store.Settings, mu
 
 // Models.
 
-/// All models for the settings of the user. Parakeet comes also when TinyASR does not work on this computer.
+/// All models for the settings of the user. Parakeet comes when the chosen model does not work on this computer.
 priv fn App.wanted(a: App) -> Wanted { Wanted { gemma: true, speakers: true, ..a.wanted_engine() } }
 
+/// The model in `moustache-ears` that the user has. Cohere is the standard.
+priv fn App.ears_engine(a: App) -> moustache.Engine { if a.settings.speech.engine is .TinyAsr { .TinyAsr } else { .Cohere } }
+
 priv fn App.wanted_engine(a: App) -> Wanted {
-    let tiny = !(a.settings.speech.engine is .Parakeet) && !(a.tiny is .Failed)
-    Wanted { languages: a.settings.speech.languages.clone(), tiny, parakeet: !tiny }
+    let languages = a.settings.speech.languages.clone()
+    if a.settings.speech.engine is .Parakeet || a.trial == .Failed(a.ears_engine()) { return Wanted { languages, parakeet: true } }
+    if a.ears_engine() is .TinyAsr { Wanted { languages, tiny: true } } else { Wanted { languages, cohere: true } }
 }
 
 priv fn App.install(mut a: App, move wanted: Wanted, mut out: Vec<Work>) {
@@ -380,20 +385,21 @@ priv fn App.has_wanted_engine(a: App) -> bool { a.models.have(a.wanted_engine())
 
 priv fn App.take_models(mut a: App, models: Models, mut out: Vec<Work>) {
     // A start with a model that worked before needs no test. The test keeps the model in the memory for some minutes.
-    let needs_test = (a.knows_models && !a.models.tiny) || a.settings.speech.old_model is .DeleteAfterTest
+    let needs_test = (a.knows_models && !a.models.has(a.ears_engine())) || a.settings.speech.old_model is .DeleteAfterTest
     a.knows_models = true
     a.models = models
     // A model that failed its test must not get work.
-    if a.tiny is .Failed { a.models.tiny = false }
-    out.push(.Tell(.InstalledAre(moustache.ui.Installed { tiny: models.tiny, gemma: models.gemma, parakeet: models.parakeet, speakers: models.speakers })))
+    if a.trial is .Failed(bad) { a.models.lose(bad) }
+    out.push(.Tell(.InstalledAre(moustache.ui.Installed { cohere: models.cohere, tiny: models.tiny, gemma: models.gemma, parakeet: models.parakeet, speakers: models.speakers })))
     let has_order = if a.ordered is .Some(order) { models.have(order) } else { false }
     if has_order || a.models.have(a.wanted()) {
         a.ordered = .None
         out.push(.Tell(.DownloadIs(.Ready)))
     }
-    if models.tiny && a.tiny is .NotDone && needs_test {
-        a.tiny = .Running
-        out.push(.Speech(.TestTiny { sound: a.test_sound.clone(), languages: a.settings.speech.languages.clone() }))
+    let engine = a.ears_engine()
+    if models.has(engine) && a.trial is .NotDone && needs_test {
+        a.trial = .Running
+        out.push(.Speech(.TestModel { engine, sound: a.test_sound.clone(), languages: a.settings.speech.languages.clone() }))
     }
     // An update from version 1.0: the old model works until the new one is here.
     if !a.is_setup() && !a.asked_for_models && !a.has_wanted_engine() {
@@ -403,25 +409,27 @@ priv fn App.take_models(mut a: App, models: Models, mut out: Vec<Work>) {
 }
 
 /// Only a good test deletes the old model. After a bad test the old model does the work.
-priv fn App.end_test(mut a: App, works: bool, mut out: Vec<Work>) {
+priv fn App.end_test(mut a: App, engine: moustache.Engine, works: bool, mut out: Vec<Work>) {
+    // The user selected another model during the test.
+    if engine != a.ears_engine() { return }
     if !works {
-        a.tiny = .Failed
-        a.models.tiny = false
-        // The next start must not try it again. The user can still select TinyASR.
+        a.trial = .Failed(engine)
+        a.models.lose(engine)
+        // The next start must not try it again. The user can still select it.
         a.settings.speech.old_model = .Keep
-        if a.settings.speech.engine is .TinyAsr { a.settings.speech.engine = .Parakeet }
+        if a.settings.speech.engine == engine { a.settings.speech.engine = .Parakeet }
         out.push(.Data(.Ask(.SaveSettings(a.settings.clone()))))
         out.push(.Tell(.SettingsAre(a.settings.clone())))
-        out.push(.Tell(.Said("TinyASR does not work on this computer. Moustache uses Parakeet.")))
+        out.push(.Tell(.Said("${moustache.ui.engine_label(engine)} does not work on this computer. Moustache uses Parakeet.")))
         if !a.models.parakeet { a.install(a.wanted_engine(), mut out) }
         return
     }
-    a.tiny = .Passed
+    a.trial = .Passed
     a.delete_old_model(mut out)
 }
 
 priv fn App.delete_old_model(mut a: App, mut out: Vec<Work>) {
-    if !(a.tiny is .Passed) || !(a.settings.speech.old_model is .DeleteAfterTest) || a.uses_models() { return }
+    if !(a.trial is .Passed) || !(a.settings.speech.old_model is .DeleteAfterTest) || a.uses_models() { return }
     a.settings.speech.old_model = .Keep
     out.push(.Data(.Ask(.SaveSettings(a.settings.clone()))))
     out.push(.Tell(.SettingsAre(a.settings.clone())))
@@ -474,7 +482,7 @@ priv fn App.take_words(mut a: App, move words: HeardWords, now: std.time.Instant
         a.talks[i].engine = engine
         a.talks[i].recognize_ms = took_ms
     }
-    if heard.other_language is .Some(code) && engine is .TinyAsr && moustache.speech.tiny_knows(code) && !a.settings.speech.languages.contains(code) {
+    if heard.other_language is .Some(code) && engine is .Cohere | .TinyAsr && moustache.speech.tiny_knows(code) && !a.settings.speech.languages.contains(code) {
         out.push(.Tell(.Banner(.NewLanguage { code: code.clone() })))
     }
     a.step(now, .Recognized { id, heard, text, polish }, mut out)
@@ -635,7 +643,7 @@ priv fn App.delete_model(mut a: App, part: moustache.ui.ModelPart, mut out: Vec<
         return
     }
     // No new work gets this model while its files go away.
-    match part { .TinyAsr => { a.models.tiny = false; a.asked_for_models = true }, .Gemma => { a.models.gemma = false }, .Parakeet => { a.models.parakeet = false }, .Speakers => { a.models.speakers = false } }
+    match part { .Cohere => { a.models.cohere = false; a.asked_for_models = true }, .TinyAsr => { a.models.tiny = false; a.asked_for_models = true }, .Gemma => { a.models.gemma = false }, .Parakeet => { a.models.parakeet = false }, .Speakers => { a.models.speakers = false } }
     out.push(.Speech(.Unload(part)))
 }
 

@@ -10,7 +10,7 @@ PACKS = {"nl": "nl-sv-no-da-is-af.tzf.gz", "en": "en-ru-uk.tzf.gz"}
 class Ears:
     def __init__(self, program, folder, large=None):
         """`large` is a file with all languages, such as Cohere Transcribe. Without it, each language has its TinyASR file."""
-        self.packs = dict.fromkeys(PACKS, large) if large else PACKS
+        self.packs = dict.fromkeys((*PACKS, "de"), large) if large else PACKS
         # As pkg/platform/win/pipes.blood: Windows starts it in the folder, because its argument has the old code page.
         where, argument = (folder, ".") if sys.platform == "win32" else (None, str(folder))
         self.process = subprocess.Popen([str(program), argument], cwd=where, stdin=subprocess.PIPE, stdout=subprocess.PIPE)

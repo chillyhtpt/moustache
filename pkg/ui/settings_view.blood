@@ -196,7 +196,7 @@ fn language_label(code: Option<str>) -> str {
 }
 
 /// The numbers are from the benchmark in docs/BENCHMARK.md.
-const ENGINE_HELP: str = "TinyASR is small and fast. Parakeet makes fewer errors in Dutch and in English, and needs 670 MB. Gemma knows more languages."
+const ENGINE_HELP: str = "Cohere makes the fewest errors in Dutch and in English. TinyASR is smaller and faster. Parakeet was the standard of version 1.0. Gemma knows more languages."
 
 fn draw_speech_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
     let speech = s.settings.speech.clone()
@@ -215,13 +215,14 @@ fn draw_speech_setting(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) 
                 }
             }
         }
-        .Languages => menu_row(s, mut v, p, one, "Languages that you speak", "Moustache downloads one small file for them and hears which one you use.", s.spoken_names(), s.spoken_choices(moustache.LANGUAGES.len()), 4)
+        .Languages => menu_row(s, mut v, p, one, "Languages that you speak", "Moustache hears which one you use, also when you change the language in one dictation.", s.spoken_names(), s.spoken_choices(moustache.LANGUAGES.len()), 4)
         .Language => {
             let all = language_choices(speech.language) { language => s.with_speech(moustache.store.SpeechSettings { language: language.clone(), ..speech.clone() }) }
             menu_row(s, mut v, p, one, "Language", "\"Automatic\" finds the language of each dictation.", language_label(speech.language), all, 4)
         }
         .Engine => {
         setting(mut v, p, "Recognizer", ENGINE_HELP) { mut v =>
+            option(mut v, p, "cohere", "Cohere", speech.engine is .Cohere, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Cohere, ..speech.clone() })))
             option(mut v, p, "tinyasr", "TinyASR", speech.engine is .TinyAsr, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .TinyAsr, ..speech.clone() })))
             option(mut v, p, "parakeet", "Parakeet", speech.engine is .Parakeet, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Parakeet, old_model: .Keep, ..speech.clone() })))
             option(mut v, p, "gemma", "Gemma", speech.engine is .Gemma, .Settings(s.with_speech(moustache.store.SpeechSettings { engine: .Gemma, ..speech.clone() })))
@@ -295,14 +296,14 @@ fn draw_voices(s: State, mut v: ui.View<Msg>, p: Palette, one: Setting) {
 }
 
 pub fn ModelPart.label(m: ModelPart) -> str {
-    match m { .TinyAsr => "TinyASR", .Gemma => "Gemma 4 E2B", .Parakeet => "Parakeet TDT 0.6B v3", .Speakers => "Speaker models" }
+    match m { .Cohere => "Cohere Transcribe 2 Nano", .TinyAsr => "TinyASR", .Gemma => "Gemma 4 E2B", .Parakeet => "Parakeet TDT 0.6B v3", .Speakers => "Speaker models" }
 }
 
 fn draw_models(s: State, mut v: ui.View<Msg>, p: Palette) {
     let have = s.settings_page.installed
     let is_busy = s.download is .Running { .. }
     for part in ModelPart.values() {
-        let help = match part { .TinyAsr => "Recognizes speech in the languages that you speak.", .Gemma => "Recognizes speech, polishes the text and writes the notes.", .Parakeet => "Recognizes speech fast.", .Speakers => "Find who speaks in a meeting." }
+        let help = match part { .Cohere => "Recognizes speech with the fewest errors.", .TinyAsr => "Recognizes speech fast, with a small download.", .Gemma => "Recognizes speech, polishes the text and writes the notes.", .Parakeet => "Recognizes speech fast.", .Speakers => "Find who speaks in a meeting." }
         v.col("$part", ui.Box { w: .Fill }) { mut v =>
             setting(mut v, p, part.label(), help) { mut v =>
                 line(mut v, "state", if have.has(part) { "Installed" } else { "Not installed" }, if have.has(part) { p.good } else { p.muted }, plain(14.5))
@@ -310,7 +311,7 @@ fn draw_models(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
         }
     }
-    if !is_busy && !(have.gemma && (have.tiny || have.parakeet) && have.speakers) { button(mut v, p, "get", "Download the missing models", .Primary, .Download) }
+    if !is_busy && !(have.gemma && (have.cohere || have.tiny || have.parakeet) && have.speakers) { button(mut v, p, "get", "Download the missing models", .Primary, .Download) }
     draw_download(s, mut v, p, 320.0)
 }
 

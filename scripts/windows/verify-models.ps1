@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Puts this version over version 1.0.1, and tests that TinyASR replaces the old model in a safe way.
+  Puts this version over version 1.0.1, and tests that Cohere replaces the old model in a safe way.
 .DESCRIPTION
   1. Without a connection to the models, the old model stays and still writes the words of a recording.
-  2. With a connection, TinyASR comes, passes its test, and only then the old model goes away.
+  2. With a connection, Cohere comes, passes its test, and only then the old model goes away.
   The settings and the data of the user stay.
 #>
 param([Parameter(Mandatory = $true)][string]$Installer, [Parameter(Mandatory = $true)][string]$Pictures)
@@ -13,7 +13,7 @@ $began = Get-Date
 
 $data = "$env:LOCALAPPDATA\com.moustache.desktop"
 $old = "$data\models\parakeet-tdt-v3-int8"
-$new = "$data\models\tinyasr"
+$new = "$data\models\cohere-transcribe-2-nano"
 $sound = "$PSScriptRoot\..\..\pkg\app\look\test-en.wav"
 $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
 $cli = "$dir\moustache-cli.exe"
@@ -71,23 +71,23 @@ finally {
 }
 
 $null = Start-Process $exe -PassThru
-Wait-Until 240 "TinyASR is here" { (Test-Path "$new\*.tzf.gz") -and (Test-Path "$new\silero_vad*") }
+Wait-Until 400 "Cohere is here" { (Test-Path "$new\*.gguf") -and (Test-Path "$new\silero_vad*") }
 Wait-Until 120 "the old model goes away after the test" { -not (Test-Path "$old\*.onnx") }
 Save-Screen "models-changed"
 Get-ChildItem "$data\models" -Recurse -File | Format-Table FullName, Length -AutoSize | Out-String -Width 200 | Write-Host
-if (Test-Name "does not work on this computer") { throw "Moustache says that TinyASR does not work" }
+if (Test-Name "does not work on this computer") { throw "Moustache says that Cohere does not work" }
 Stop-WithQuit
 $state = Get-Models
 $state | Format-Table | Out-String | Write-Host
 Test-Words "auto"
-Test-Words "tinyasr"
+Test-Words "cohere"
 
 # The next start changes nothing, and it does not get the old model again.
 $null = Start-Process $exe -PassThru
 Start-Sleep -Seconds 20
 if (Test-Path "$old\*.onnx") { throw "The old model came back" }
-if (-not (Test-Path "$new\*.tzf.gz")) { throw "TinyASR went away" }
+if (-not (Test-Path "$new\*.gguf")) { throw "Cohere went away" }
 Stop-WithQuit
 $crashes = Get-Crashes
 if ($crashes) { $crashes | ForEach-Object { Write-Host $_.Message }; throw "Windows recorded $($crashes.Count) crashes of Moustache" }
-Write-Host "Yes: TinyASR replaced the old model, and only after its test"
+Write-Host "Yes: Cohere replaced the old model, and only after its test"

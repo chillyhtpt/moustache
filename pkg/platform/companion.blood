@@ -30,8 +30,7 @@ pub layer Pipes.Live(): Pipes needs { Native, std.sys.ProcSys, std.os.Libc } {
     fn end(child: Child) { if std.os.target() is .Windows { end_in_windows(child) } else { end_in_posix(child) } }
 }
 
-@derive(Copy)
-priv struct CompanionSlot { child: Option<Child> = .None }
+priv struct CompanionSlot { child: Option<Child> = .None, folder: str = "" }
 
 pub layer moustache.Companion.Live(): moustache.Companion needs { Pipes, std.sys.Clock } {
     let slot: std.sync.Mutex<CompanionSlot> = std.sync.Mutex.new(CompanionSlot {})
@@ -56,9 +55,14 @@ priv fn end_child(mut s: CompanionSlot) needs { Pipes } {
 }
 
 priv fn ready_child(mut s: CompanionSlot, program: str, folder: str) -> Child needs { Pipes } fails { moustache.CompanionError } {
-    if s.child is .Some(child) { return child }
+    if s.child is .Some(child) {
+        if s.folder == folder { return child }
+        // The program reads one folder. The other model must also leave the memory.
+        end_child(mut s)
+    }
     let child = Pipes.start(program, folder) catch { e => fail .NotStarted { code: match e { .Windows { code } => code, _ => 0 } } }
     s.child = .Some(child)
+    s.folder = folder.clone()
     child
 }
 

@@ -132,13 +132,13 @@ pub enum Section { Short, More, Help }
 
 /// The models that the user can delete and get again.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum ModelPart { TinyAsr, Gemma, Parakeet, Speakers }
+pub enum ModelPart { Cohere, TinyAsr, Gemma, Parakeet, Speakers }
 
 @derive(Copy, Eq)
-pub struct Installed { pub tiny: bool = false, pub gemma: bool = false, pub parakeet: bool = false, pub speakers: bool = false }
+pub struct Installed { pub cohere: bool = false, pub tiny: bool = false, pub gemma: bool = false, pub parakeet: bool = false, pub speakers: bool = false }
 
 pub fn Installed.has(i: Installed, part: ModelPart) -> bool {
-    match part { .TinyAsr => i.tiny, .Gemma => i.gemma, .Parakeet => i.parakeet, .Speakers => i.speakers }
+    match part { .Cohere => i.cohere, .TinyAsr => i.tiny, .Gemma => i.gemma, .Parakeet => i.parakeet, .Speakers => i.speakers }
 }
 
 /// The transcript of a sound file that the user chose.

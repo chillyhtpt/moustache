@@ -1,5 +1,10 @@
-/// The languages of TinyASR. One file has some languages, so Moustache downloads only the files of the user.
+/// The languages of the models that run in `moustache-ears`. One file of TinyASR has some languages, so Moustache downloads
+/// only the files of the user. Cohere has 14 languages in one file, and uses the files of TinyASR for the others.
 namespace moustache.speech
+
+/// From the page of the model of Cohere.
+priv const COHERE_LANGUAGES: [str; 14] = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
+priv const COHERE_FILE: str = "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
 
 priv const PACK_ADDRESS: str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/"
 
@@ -71,31 +76,44 @@ pub fn pack_of(language: str) -> Option<ModelFile> {
 
 pub fn tiny_knows(language: str) -> bool { pack_of(language) is .Some(_) }
 
-/// All files for these languages, each one time.
-pub fn tiny_files(languages: [str]) -> Vec<ModelFile> {
-    let out = ModelId.TinyAsr.own_files()
+/// Whether the model has this language in its own file.
+pub fn cohere_knows(language: str) -> bool { let code = tiny_code(language); COHERE_LANGUAGES.any { c => c == code } }
+
+/// The file that `model` uses for a language. It is in the folder of that model.
+pub fn language_file(model: ModelId, language: str) -> Option<ModelFile> {
+    if model is .Cohere && cohere_knows(language) {
+        for f in MODEL_FILES { if f.name == COHERE_FILE { return .Some(f.clone()) } }
+    }
+    let file = pack_of(language)?
+    .Some(ModelFile { model, ..file })
+}
+
+/// All files of the model for these languages, each one time. `model` is `TinyAsr` or `Cohere`.
+pub fn ears_files(model: ModelId, languages: [str]) -> Vec<ModelFile> {
+    let out = model.own_files()
     for language in languages {
-        let .Some(file) = pack_of(language) else { continue }
+        let .Some(file) = language_file(model, language) else { continue }
         if !out.any({ f => f.name == file.name }) { out.push(file) }
     }
     out
 }
 
-/// Whether TinyASR can work with one language or more.
-pub fn has_tiny_pack(root: str) -> bool needs { std.sys.Fs } {
-    if !is_installed(ModelId.TinyAsr.own_files(), root) { return false }
+/// Whether the model can work with one language or more.
+pub fn has_language(model: ModelId, root: str) -> bool needs { std.sys.Fs } {
+    if !is_installed(model.own_files(), root) { return false }
+    if model is .Cohere { return true }
     for p in PACKS { if is_installed([p.file()], root) { return true } }
     false
 }
 
 /// The files of all languages, for the removal of the model.
-pub fn every_tiny_file() -> Vec<ModelFile> {
-    let out = ModelId.TinyAsr.own_files()
-    for p in PACKS { out.push(p.file()) }
+pub fn every_ears_file(model: ModelId) -> Vec<ModelFile> {
+    let out = model.own_files()
+    for p in PACKS { out.push(ModelFile { model, ..p.file() }) }
     out
 }
 
-/// The languages of this computer that TinyASR knows, each one time and in the same order. English when there is none.
+/// The languages of this computer that Moustache knows, each one time and in the same order. English when there is none.
 pub fn languages_for(computer: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for one in computer {

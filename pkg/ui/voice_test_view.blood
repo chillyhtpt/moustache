@@ -3,7 +3,7 @@ namespace moustache.ui
 
 fn VoiceTest.is_busy(t: VoiceTest) -> bool { t.step is .Recording || t.step is .Comparing { .. } }
 
-pub fn engine_label(engine: moustache.Engine) -> str { match engine { .TinyAsr => "TinyASR", .Parakeet => "Parakeet", .Gemma => "Gemma" } }
+pub fn engine_label(engine: moustache.Engine) -> str { match engine { .Cohere => "Cohere", .TinyAsr => "TinyASR", .Parakeet => "Parakeet", .Gemma => "Gemma" } }
 
 /// The choice on the page, and otherwise the first language of the user that has a text.
 fn State.read_language(s: State) -> str {

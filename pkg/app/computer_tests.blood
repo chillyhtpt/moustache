@@ -86,7 +86,7 @@ layer Computer.InMemory: Computer, moustache.Microphone, moustache.Desktop, mous
     fn decode(path: str) -> Vec<f32> fails { moustache.platform.MediaError } { if path.ends_with(".mp3") { voice(4_000) } else { fail .NoDecoder } }
     fn let_go(_part: moustache.ui.ModelPart) {}
     fn use_languages(_languages: [str]) {}
-    fn test_tiny(_sound: str, _languages: [str]) -> bool { c.with { s => !s.broken.contains(moustache.Engine.TinyAsr) } }
+    fn test_model(engine: moustache.Engine, _sound: str, _languages: [str]) -> bool { c.with { s => !s.broken.contains(engine) } }
     fn pasted() -> Vec<str> { c.with { s => s.pasted.clone() } }
     fn clipboard() -> str { clipboard_of(c) }
     fn enters() -> u64 { c.with { s => s.enters } }

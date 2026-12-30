@@ -23,7 +23,7 @@ pub enum News {
     /// The recording of the page "Test my voice".
     VoiceTestSample(Vec<f32>)
     /// The answer of the test recording. `false` when TinyASR does not work here.
-    TinyTested(bool)
+    ModelTested { engine: moustache.Engine, works: bool }
     UpdateReady(ReadyUpdate)
     KeysFailed
     /// The words of an entry that the user wants again.
@@ -94,25 +94,39 @@ pub struct Models {
     pub speakers: bool = false
     /// TinyASR with the files of all languages of the user.
     pub tiny: bool = false
+    /// Cohere, also with the files of the languages that it does not have.
+    pub cohere: bool = false
 }
 
-pub fn Models.can_hear(m: Models) -> bool { m.tiny || m.parakeet || m.gemma }
+pub fn Models.can_hear(m: Models) -> bool { m.cohere || m.tiny || m.parakeet || m.gemma }
 
 /// The models that Moustache must have.
 @derive(Eq)
 pub struct Wanted {
     pub languages: Vec<str>
+    pub cohere: bool = false
     pub tiny: bool = false
     pub parakeet: bool = false
     pub gemma: bool = false
     pub speakers: bool = false
 }
 
-pub fn Models.have(m: Models, w: Wanted) -> bool { (m.tiny || !w.tiny) && (m.parakeet || !w.parakeet) && (m.gemma || !w.gemma) && (m.speakers || !w.speakers) }
+pub fn Models.have(m: Models, w: Wanted) -> bool {
+    (m.cohere || !w.cohere) && (m.tiny || !w.tiny) && (m.parakeet || !w.parakeet) && (m.gemma || !w.gemma) && (m.speakers || !w.speakers)
+}
 
-/// Whether TinyASR wrote the words of the test recording on this computer.
+/// The models that run in `moustache-ears` have a test before they replace another model.
+pub fn Models.has(m: Models, engine: moustache.Engine) -> bool {
+    match engine { .Cohere => m.cohere, .TinyAsr => m.tiny, .Parakeet => m.parakeet, .Gemma => m.gemma }
+}
+
+pub fn Models.lose(mut m: Models, engine: moustache.Engine) {
+    match engine { .Cohere => { m.cohere = false }, .TinyAsr => { m.tiny = false }, .Parakeet => { m.parakeet = false }, .Gemma => { m.gemma = false } }
+}
+
+/// Whether the model wrote the words of the test recording on this computer.
 @derive(Copy, Eq, Show)
-pub enum TinyTest { NotDone, Running, Passed, Failed }
+pub enum ModelTest { NotDone, Running, Passed, Failed(moustache.Engine) }
 
 pub enum Work {
     Tell(moustache.ui.Msg)

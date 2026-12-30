@@ -2,7 +2,7 @@
 namespace moustache.speech
 
 @derive(Copy, Eq, Show)
-pub enum ModelId { Gemma, Parakeet, Segmentation, Voiceprint, TinyAsr }
+pub enum ModelId { Gemma, Parakeet, Segmentation, Voiceprint, TinyAsr, Cohere }
 
 @derive(Eq)
 pub struct ModelFile {
@@ -18,7 +18,7 @@ pub struct ModelFile {
 /// Hugging Face addresses contain the commit. Checked on 2026-12-23: the size and SHA-256 of each large file are
 /// those that Hugging Face or GitHub publishes for that commit or release.
 /// Parakeet: the `main` branch changed on 2026-12-14, so this is the last commit with the files of Moustache 2.
-pub const MODEL_FILES: [ModelFile; 9] = [
+pub const MODEL_FILES: [ModelFile; 12] = [
     ModelFile {
         model: .Gemma, name: "gemma-4-E2B-it.litertlm", size: 2_481_831_936,
         url: "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/c6a1202a829ddd234650c1adaebfa7215c935c8b/gemma-4-E2B-it.litertlm",
@@ -65,6 +65,23 @@ pub const MODEL_FILES: [ModelFile; 9] = [
         url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/tinylid.bin.gz",
         sha256: "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876",
     },
+    // Cohere Transcribe 2 Nano, Apache-2.0. It uses the voice detector and the language detector of TinyASR. They are here again,
+    // so each model has a complete folder. Checked on 2026-12-30.
+    ModelFile {
+        model: .Cohere, name: "cohere-transcribe-2.0-nano-Q4_K_M.gguf", size: 334_728_224,
+        url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+        sha256: "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81",
+    },
+    ModelFile {
+        model: .Cohere, name: "silero_vad.onnx.gz", size: 1_936_861,
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz",
+        sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+    },
+    ModelFile {
+        model: .Cohere, name: "tinylid.bin.gz", size: 3_877_996,
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/tinylid.bin.gz",
+        sha256: "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876",
+    },
 ]
 
 /// The speech libraries for Windows. They come with the models, so the installer and each update stay small. The files are
@@ -103,6 +120,7 @@ pub fn ModelId.folder(id: ModelId) -> str {
         .Segmentation => "pyannote-segmentation-3-int8",
         .Voiceprint => "campplus-speaker-id",
         .TinyAsr => "tinyasr",
+        .Cohere => "cohere-transcribe-2-nano",
     }
 }
 
@@ -111,7 +129,7 @@ pub fn ModelId.files(id: ModelId) -> Vec<ModelFile> { if std.os.target() is .Win
 
 fn ModelId.files_for_windows(id: ModelId) -> Vec<ModelFile> {
     // Its program comes with Moustache and needs no library.
-    if id is .TinyAsr { return id.own_files() }
+    if id is .TinyAsr | .Cohere { return id.own_files() }
     let engine: ModelId = if id is .Gemma { .Gemma } else { .Parakeet }
     let out = [f.clone() for f in LIBRARY_FILES if f.model == engine]
     out.append_move(id.own_files())

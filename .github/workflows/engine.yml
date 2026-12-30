@@ -1,4 +1,4 @@
-# Makes moustache-ears, the recognizer for TinyASR, and tests it on each system. It publishes nothing.
+# Makes moustache-ears, the recognizer for Cohere and TinyASR, and tests it on each system. It publishes nothing.
 # The source is engine/ears.blood and one commit of blood-stt. See engine/build.sh.
 name: Engine
 

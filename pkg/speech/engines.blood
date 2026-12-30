@@ -1,14 +1,15 @@
-/// The services of `moustache` on top of the engines. The app provides `TinyAsr`, `Parakeet` and `Gemma` below them.
+/// The services of `moustache` on top of the engines. The app provides `Ears`, `Parakeet` and `Gemma` below them.
 namespace moustache.speech
 
 /// More than 30 seconds of fast speech needs. It stops an answer that repeats itself.
 priv const SPEECH_TOKENS: i32 = 512
-pub layer moustache.Recognizer.Live: moustache.Recognizer needs { Gemma, Parakeet, TinyAsr } {
+pub layer moustache.Recognizer.Live: moustache.Recognizer needs { Gemma, Parakeet, Ears } {
     fn transcribe(engine: moustache.Engine, samples: [f32], language: Option<str>, hints: [str]) -> moustache.Heard
         fails { moustache.SpeechError } {
         if samples.is_empty() { return moustache.Heard { text: "" } }
         match engine {
-            .TinyAsr => TinyAsr.transcribe(samples, language)?,
+            .Cohere => Ears.transcribe(.Cohere, samples, language)?,
+            .TinyAsr => Ears.transcribe(.TinyAsr, samples, language)?,
             .Gemma => transcribe_with_gemma(samples, language, hints)?,
             .Parakeet => Parakeet.transcribe(samples, language, hints)?,
         }

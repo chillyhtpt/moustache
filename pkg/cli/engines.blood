@@ -6,15 +6,15 @@ pub shareable service Engines {
     fn prepare(engine: moustache.Engine) fails { moustache.SpeechError }
     /// "gpu" or "cpu", or empty when the model is not in the memory.
     fn processor(engine: moustache.Engine) -> str
-    /// The languages that TinyASR expects.
+    /// The languages that Cohere and TinyASR expect.
     fn speak(languages: [str])
     /// Takes all models out of the memory. An MCP server can wait for days between two calls.
     fn release()
 }
 
-pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech.Parakeet, moustache.speech.Speakers, moustache.speech.TinyAsr } {
+pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech.Parakeet, moustache.speech.Speakers, moustache.speech.Ears } {
     fn prepare(engine: moustache.Engine) fails { moustache.SpeechError } {
-        match engine { .TinyAsr => moustache.speech.TinyAsr.prewarm()?, .Gemma => moustache.speech.Gemma.prewarm()?, .Parakeet => moustache.speech.Parakeet.prewarm()? }
+        match engine { .Cohere => moustache.speech.Ears.prewarm(.Cohere)?, .TinyAsr => moustache.speech.Ears.prewarm(.TinyAsr)?, .Gemma => moustache.speech.Gemma.prewarm()?, .Parakeet => moustache.speech.Parakeet.prewarm()? }
     }
     fn processor(engine: moustache.Engine) -> str {
         match engine {
@@ -23,12 +23,12 @@ pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech
                 .Loaded { backend: .Cpu } => "cpu",
                 .Unloaded => "",
             },
-            .Parakeet | .TinyAsr => "cpu",
+            .Cohere | .Parakeet | .TinyAsr => "cpu",
         }
     }
-    fn speak(languages: [str]) { moustache.speech.TinyAsr.speak(languages) }
+    fn speak(languages: [str]) { moustache.speech.Ears.speak(languages) }
     fn release() {
-        moustache.speech.TinyAsr.unload()
+        moustache.speech.Ears.unload()
         moustache.speech.Gemma.unload()
         moustache.speech.Parakeet.unload()
         moustache.speech.Speakers.unload()
@@ -36,9 +36,9 @@ pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech
 }
 
 /// The model that an engine needs.
-pub fn model_of(engine: moustache.Engine) -> moustache.speech.ModelId { match engine { .TinyAsr => .TinyAsr, .Gemma => .Gemma, .Parakeet => .Parakeet } }
+pub fn model_of(engine: moustache.Engine) -> moustache.speech.ModelId { match engine { .Cohere => .Cohere, .TinyAsr => .TinyAsr, .Gemma => .Gemma, .Parakeet => .Parakeet } }
 
-pub fn engine_name(engine: moustache.Engine) -> str { match engine { .TinyAsr => "tinyasr", .Gemma => "gemma", .Parakeet => "parakeet" } }
+pub fn engine_name(engine: moustache.Engine) -> str { match engine { .Cohere => "cohere", .TinyAsr => "tinyasr", .Gemma => "gemma", .Parakeet => "parakeet" } }
 
 /// The engine for this work, and the engine that can continue when it fails. The user gets the engine that they
 /// name, and nothing else.
@@ -46,12 +46,17 @@ pub fn engine_name(engine: moustache.Engine) -> str { match engine { .TinyAsr =>
 pub struct EngineChoice.Plan { pub first: moustache.Engine, pub spare: Option<moustache.Engine> = .None }
 
 pub fn plan_engine(choice: EngineChoice, preferred: moustache.Engine, language: Option<str>) -> EngineChoice.Plan needs { Models } fails { Fault } {
-    let named: Option<moustache.Engine> = match choice { .Auto => .None, .Tinyasr => .Some(.TinyAsr), .Parakeet => .Some(.Parakeet), .Gemma => .Some(.Gemma) }
+    let named: Option<moustache.Engine> = match choice { .Auto => .None, .Cohere => .Some(.Cohere), .Tinyasr => .Some(.TinyAsr), .Parakeet => .Some(.Parakeet), .Gemma => .Some(.Gemma) }
     if named is .Some(engine) {
         if !Models.installed(model_of(engine)) { fail .ModelMissing(model_of(engine)) }
         return EngineChoice.Plan { first: engine }
     }
-    let others: Vec<moustache.Engine> = match preferred { .TinyAsr => [.Parakeet, .Gemma], .Parakeet => [.Gemma, .TinyAsr], .Gemma => [.Parakeet, .TinyAsr] }
+    let others: Vec<moustache.Engine> = match preferred {
+        .Cohere => [.Parakeet, .TinyAsr, .Gemma],
+        .TinyAsr => [.Cohere, .Parakeet, .Gemma],
+        .Parakeet => [.Cohere, .TinyAsr, .Gemma],
+        .Gemma => [.Cohere, .Parakeet, .TinyAsr],
+    }
     let able = [e for e in others if can_do(e, language)]
     let spare: Option<moustache.Engine> = if able.is_empty() { .None } else { .Some(able[0]) }
     if can_do(preferred, language) { return EngineChoice.Plan { first: preferred, spare } }
@@ -63,6 +68,6 @@ priv fn can_do(engine: moustache.Engine, language: Option<str>) -> bool needs { 
     Models.installed(model_of(engine)) && (match engine {
         .Gemma => true,
         .Parakeet => moustache.speech.parakeet_knows(language),
-        .TinyAsr => if language is .Some(code) { moustache.speech.tiny_knows(code) } else { true },
+        .Cohere | .TinyAsr => if language is .Some(code) { moustache.speech.tiny_knows(code) } else { true },
     })
 }
