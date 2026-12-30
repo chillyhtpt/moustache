@@ -1,0 +1,24 @@
+namespace moustache.platform
+
+@target(os: "linux", os: "macos")
+test "a program of the system gives its answer through the pipes" {
+    provide { std.Unsafe } { provide { Native, std.sys.ProcSys, std.os.Libc, std.sys.Clock.Live } { provide { Pipes.Live } { provide { moustache.Companion.Live } {
+        assert !moustache.Companion.is_running()
+        // `cat -` gives back each line.
+        assert moustache.Companion.ask("/bin/cat", "-", std.bytes.of_str("hello\n"), 5_000)? == "hello"
+        assert moustache.Companion.is_running()
+        assert moustache.Companion.ask("/bin/cat", "-", std.bytes.of_str("again\n"), 5_000)? == "again"
+        moustache.Companion.stop()
+        assert !moustache.Companion.is_running()
+    } } } }
+}
+
+@target(os: "linux", os: "macos")
+test "a program that is not there, that ends or that says nothing is an error" {
+    provide { std.Unsafe } { provide { Native, std.sys.ProcSys, std.os.Libc, std.sys.Clock.Live } { provide { Pipes.Live } { provide { moustache.Companion.Live } {
+        assert (try moustache.Companion.ask("/no/such/program", ".", [10], 1_000)) is .Err(.NotStarted { .. })
+        assert (try moustache.Companion.ask("/bin/true", ".", Vec.filled<u8>(300_000, 1), 1_000)) is .Err(.Ended)
+        assert (try moustache.Companion.ask("/bin/cat", "-", [65], 100)) is .Err(.TooLate)
+        assert !moustache.Companion.is_running()
+    } } } }
+}

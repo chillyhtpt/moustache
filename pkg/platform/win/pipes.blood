@@ -1,0 +1,107 @@
+/// Pipes and a process of Windows.
+namespace moustache.platform
+
+/// `STARTUPINFOW`
+@derive(Copy)
+@repr(C)
+pub struct StartInfo {
+    size: u32
+    unused: u32 = 0
+    names: [u64; 3] = [0; 3]
+    shape: [u32; 8] = [0; 8]
+    /// `STARTF_USESTDHANDLES`
+    flags: u32 = 0
+    show: u32 = 0
+    more: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+    errors: u64 = 0
+}
+
+/// `PROCESS_INFORMATION`
+@derive(Copy)
+@repr(C)
+pub struct StartedProcess { process: u64 = 0, thread: u64 = 0, process_id: u32 = 0, thread_id: u32 = 0 }
+
+/// `SECURITY_ATTRIBUTES`
+@derive(Copy)
+@repr(C)
+pub struct HandleRights { size: u32 = 24, unused: u32 = 0, descriptor: u64 = 0, inherit: i32 = 1, unused_end: u32 = 0 }
+
+priv const USE_HANDLES: u32 = 0x100
+/// `CREATE_WITHOUT_CONSOLE`
+priv const WITHOUT_CONSOLE: u32 = 0x0800_0000
+/// `HANDLE_FLAG_INHERIT`
+priv const INHERIT: u32 = 1
+priv const PIPE_BYTES: u32 = 65_536
+
+priv fn write_in_windows(child: Child, bytes: [u8]) -> bool needs { Native } {
+    if !(std.os.target() is .Windows) { return false }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let done: u32 = 0
+        let count = std.num.min(bytes.len() - at, PIPE_BYTES.to_u64())
+        if Kernel32.write_file(child.input, bytes[at..at + count], count.to_u32(), mut done, 0) == 0 || done == 0 { return false }
+        at += done.to_u64()
+    }
+    true
+}
+
+priv fn read_in_windows(child: Child, mut out: Vec<u8>) -> PipeState needs { Native } {
+    if !(std.os.target() is .Windows) { return .Closed }
+    let ready: u32 = 0
+    if Kernel32.peek_pipe(child.output, 0, 0, 0, mut ready, 0) == 0 { return .Closed }
+    if ready == 0 {
+        Kernel32.sleep(4)
+        return .Quiet
+    }
+    let most = std.num.min(ready, PIPE_BYTES)
+    let piece = Vec.filled<u8>(most.to_u64(), 0)
+    let got: u32 = 0
+    if Kernel32.read_file(child.output, mut piece, most, mut got, 0) == 0 || got == 0 { return .Closed }
+    piece.truncate(got.to_u64())
+    out.append_move(piece)
+    .Data
+}
+
+priv fn end_in_windows(child: Child) needs { Native } {
+    if !(std.os.target() is .Windows) { return }
+    let _ = Kernel32.close_handle(child.input)
+    let _ = Kernel32.close_handle(child.output)
+    // It ends by itself when its input closes. In the middle of a recognition that takes too long.
+    if Kernel32.wait(child.process, 200) != 0 { let _ = Kernel32.end_process(child.process, 1) }
+    let _ = Kernel32.close_handle(child.thread)
+    let _ = Kernel32.close_handle(child.process)
+}
+
+/// The program gets its argument in the old code page of Windows, and a name such as "José" does not survive that. So the
+/// program starts in the folder, and its argument is ".".
+priv fn start_in_windows(program: str, folder: str) -> Child needs { Native } fails { SystemError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let rights = HandleRights {}
+    let their_input: u64 = 0
+    let input: u64 = 0
+    if Kernel32.create_pipe(mut their_input, mut input, rights, 1_048_576) == 0 { fail last_failure() }
+    defer { let _ = Kernel32.close_handle(their_input) }
+    let output: u64 = 0
+    let their_output: u64 = 0
+    if Kernel32.create_pipe(mut output, mut their_output, rights, PIPE_BYTES) == 0 {
+        let error = last_failure()
+        let _ = Kernel32.close_handle(input)
+        fail error
+    }
+    defer { let _ = Kernel32.close_handle(their_output) }
+    // The program must not get our two ends, or its input never closes.
+    let _ = Kernel32.handle_flags(input, INHERIT, 0)
+    let _ = Kernel32.handle_flags(output, INHERIT, 0)
+    let info = StartInfo { size: std.mem.size_of<StartInfo>().to_u32(), flags: USE_HANDLES, input: their_input, output: their_output }
+    let started = StartedProcess {}
+    let line = wide("\"${program.replace("/", "\\")}\" .")
+    if Kernel32.create_process(0, mut line, 0, 0, 1, WITHOUT_CONSOLE, 0, wide(folder.replace("/", "\\")), info, mut started) == 0 {
+        let error = last_failure()
+        let _ = Kernel32.close_handle(input)
+        let _ = Kernel32.close_handle(output)
+        fail error
+    }
+    Child { process: started.process, thread: started.thread, input, output }
+}

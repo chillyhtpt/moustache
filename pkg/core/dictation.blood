@@ -20,7 +20,7 @@ pub struct Target {
 }
 
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Engine { Parakeet, Gemma }
+pub enum Engine { TinyAsr, Parakeet, Gemma }
 
 @derive(Eq)
 pub struct Word { pub text: str, pub start_ms: u64, pub end_ms: u64 }
@@ -31,6 +31,8 @@ pub struct Heard {
     pub text: str
     pub language: Option<str> = .None
     pub words: Vec<Word> = []
+    /// A language that the user speaks here and did not choose, so its words are probably wrong.
+    pub other_language: Option<str> = .None
 }
 
 /// Why the user got plain words instead of polished ones.

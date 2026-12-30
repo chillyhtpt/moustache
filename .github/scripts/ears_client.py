@@ -2,13 +2,16 @@
 import json
 import struct
 import subprocess
+import sys
 
 PACKS = {"nl": "nl-sv-no-da-is-af.tzf.gz", "en": "en-ru-uk.tzf.gz"}
 
 
 class Ears:
     def __init__(self, program, folder):
-        self.process = subprocess.Popen([str(program), str(folder)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # As pkg/platform/win/pipes.blood: Windows starts it in the folder, because its argument has the old code page.
+        where, argument = (folder, ".") if sys.platform == "win32" else (None, str(folder))
+        self.process = subprocess.Popen([str(program), argument], cwd=where, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.count = 0
 
     def hear(self, sound, languages=("nl", "en")):

@@ -8,7 +8,8 @@
 //! each language that the user speaks, and its file in FOLDER. With one language there is no detection.
 //!
 //! Standard output has one line of JSON for each request. The program opens the files in FOLDER and nothing else,
-//! and it uses no connection. It ends when its standard input closes.
+//! and it uses no connection. On Windows, start it in FOLDER with the argument `.`: Windows gives the argument in the
+//! old code page, and that breaks a name such as "José". It ends when its standard input closes.
 namespace moustache_ears
 
 /// The longest request: 30 minutes of sound.

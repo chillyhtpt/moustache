@@ -30,6 +30,12 @@ pub shareable extern service Kernel32 {
     fn sleep(ms: u32) = "Sleep"
     fn load_library(@ptr name: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
     fn function(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn create_pipe(mut read: u64, mut write: u64, rights: HandleRights, bytes: u32) -> i32 = "CreatePipe"
+    fn handle_flags(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn create_process(program: u64, @ptr mut line: [u16], process: u64, thread: u64, inherit: i32, flags: u32, variables: u64, @ptr folder: [u16], info: StartInfo, mut started: StartedProcess) -> i32 = "CreateProcessW"
+    fn write_file(handle: u64, @ptr bytes: [u8], count: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn read_file(handle: u64, @ptr mut to: [u8], count: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn peek_pipe(handle: u64, to: u64, count: u32, got: u64, mut ready: u32, left: u64) -> i32 = "PeekNamedPipe"
 }
 
 @target(os: "windows")

@@ -2,7 +2,7 @@
 namespace moustache.speech
 
 @derive(Copy, Eq, Show)
-pub enum ModelId { Gemma, Parakeet, Segmentation, Voiceprint }
+pub enum ModelId { Gemma, Parakeet, Segmentation, Voiceprint, TinyAsr }
 
 @derive(Eq)
 pub struct ModelFile {
@@ -18,7 +18,7 @@ pub struct ModelFile {
 /// Hugging Face addresses contain the commit. Checked on 2026-12-23: the size and SHA-256 of each large file are
 /// those that Hugging Face or GitHub publishes for that commit or release.
 /// Parakeet: the `main` branch changed on 2026-12-14, so this is the last commit with the files of Moustache 2.
-pub const MODEL_FILES: [ModelFile; 7] = [
+pub const MODEL_FILES: [ModelFile; 9] = [
     ModelFile {
         model: .Gemma, name: "gemma-4-E2B-it.litertlm", size: 2_481_831_936,
         url: "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/c6a1202a829ddd234650c1adaebfa7215c935c8b/gemma-4-E2B-it.litertlm",
@@ -53,6 +53,17 @@ pub const MODEL_FILES: [ModelFile; 7] = [
         model: .Voiceprint, name: "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx", size: 29_596_979,
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
         sha256: "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5",
+    },
+    // The parts of TinyASR that each language needs. `packs.blood` has the languages.
+    ModelFile {
+        model: .TinyAsr, name: "silero_vad.onnx.gz", size: 1_936_861,
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz",
+        sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+    },
+    ModelFile {
+        model: .TinyAsr, name: "tinylid.bin.gz", size: 3_877_996,
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/tinylid.bin.gz",
+        sha256: "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876",
     },
 ]
 
@@ -91,6 +102,7 @@ pub fn ModelId.folder(id: ModelId) -> str {
         .Parakeet => "parakeet-tdt-v3-int8",
         .Segmentation => "pyannote-segmentation-3-int8",
         .Voiceprint => "campplus-speaker-id",
+        .TinyAsr => "tinyasr",
     }
 }
 
@@ -98,6 +110,8 @@ pub fn ModelId.folder(id: ModelId) -> str {
 pub fn ModelId.files(id: ModelId) -> Vec<ModelFile> { if std.os.target() is .Windows { id.files_for_windows() } else { id.own_files() } }
 
 fn ModelId.files_for_windows(id: ModelId) -> Vec<ModelFile> {
+    // Its program comes with Moustache and needs no library.
+    if id is .TinyAsr { return id.own_files() }
     let engine: ModelId = if id is .Gemma { .Gemma } else { .Parakeet }
     let out = [f.clone() for f in LIBRARY_FILES if f.model == engine]
     out.append_move(id.own_files())

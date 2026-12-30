@@ -1,0 +1,86 @@
+/// Pipes and a process of macOS and Linux.
+namespace moustache.platform
+
+priv const SET_FLAGS: i32 = 2
+priv const CLOSE_IN_CHILD: i32 = 1
+/// `SIGPIPE`, and the value that ignores it. Without this the end of the other program ends Moustache.
+priv const BROKEN_PIPE: i32 = 13
+priv const IGNORE: u64 = 1
+priv const KILL: i32 = 9
+
+priv bundle Posix = { std.sys.ProcSys, std.os.Libc }
+
+priv fn write_in_posix(child: Child, bytes: [u8]) -> bool needs { Posix } {
+    if std.os.target() is .Windows { return false }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let done = std.os.Libc.write(child.input.to_i32(), bytes[at..bytes.len()]) catch { _ => return false }
+        if done <= 0 { return false }
+        at += done.to_u64()
+    }
+    true
+}
+
+priv fn read_in_posix(child: Child, mut out: Vec<u8>) -> PipeState needs { Posix } {
+    if std.os.target() is .Windows { return .Closed }
+    let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+    batch.items[0] = std.os.PollFd { fd: child.output.to_i32(), events: 1, revents: 0 }
+    let count = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 20) catch { _ => 0 }
+    if count == 0 { return .Quiet }
+    let piece = Vec.filled<u8>(65_536, 0)
+    let got = std.os.Libc.read(child.output.to_i32(), mut piece) catch { _ => 0 }
+    if got <= 0 { return .Closed }
+    piece.truncate(got.to_u64())
+    out.append_move(piece)
+    .Data
+}
+
+priv fn end_in_posix(child: Child) needs { Posix } {
+    if std.os.target() is .Windows { return }
+    close_end(child.input.to_i32())
+    close_end(child.output.to_i32())
+    let _ = std.sys.ProcSys.kill(child.process.to_i32(), KILL)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = try std.sys.ProcSys.wait(child.process.to_i32(), mut status, 0)
+}
+
+priv fn close_end(fd: i32) needs { std.os.Libc } { if !(std.os.target() is .Windows) { let _ = try std.os.close(std.os.from_raw(fd)) } }
+
+/// A pipe that the child gets only through `actions_dup`.
+priv fn own_pipe() -> std.sys.PipePair needs { Posix } fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: 0 } }
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut pair)?
+    let _ = std.os.Libc.fcntl(pair.read, SET_FLAGS, CLOSE_IN_CHILD)?
+    let _ = std.os.Libc.fcntl(pair.write, SET_FLAGS, CLOSE_IN_CHILD)?
+    pair
+}
+
+priv fn start_in_posix(program: str, folder: str) -> Child needs { Posix } fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: 0 } }
+    let _ = std.sys.ProcSys.signal(BROKEN_PIPE, IGNORE)
+    let input = own_pipe()?
+    let output = match (try own_pipe()) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_end(input.read)
+            close_end(input.write)
+            fail e
+        },
+    }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let _ = std.sys.ProcSys.actions_dup(mut actions, input.read, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, output.write, 1)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let code = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .None, [program.clone(), folder.clone()], []) catch { e => e.code }
+    close_end(input.read)
+    close_end(output.write)
+    if code != 0 {
+        close_end(input.write)
+        close_end(output.read)
+        fail std.os.Errno { code }
+    }
+    Child { process: pid.value.to_u64(), input: input.write.to_u64(), output: output.read.to_u64() }
+}

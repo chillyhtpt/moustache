@@ -1,0 +1,58 @@
+namespace moustache.speech
+
+priv const NL_FILE: str = "nl-sv-no-da-is-af.tzf.gz"
+
+test "each language pack has a fixed address, a size and a complete SHA-256" {
+    for file in every_tiny_file() {
+        assert file.url.starts_with("https://huggingface.co/TelegramMessenger/TinyASR/resolve/") && !file.url.contains("/main/") && file.url.ends_with(file.name)
+        assert file.size > 1_000_000 && file.sha256.len == 64 && std.enc.is_lower_hex(file.sha256)
+    }
+}
+
+test "Dutch and English get their two files and the shared files" {
+    let names = [f.name.clone() for f in tiny_files(["nl", "en"])]
+    assert names == ["silero_vad.onnx.gz", "tinylid.bin.gz", NL_FILE, "en-ru-uk.tzf.gz"]
+}
+
+test "two languages in one file need one download" {
+    assert tiny_files(["fr", "de"]).len() == 3
+    assert tiny_files(["nl", "sv", "nl"]).len() == 3
+}
+
+test "a language without a file adds nothing" { assert tiny_files(["xx"]).len() == 2 && !tiny_knows("xx") }
+
+test "the languages of the computer become the languages of the user" {
+    assert languages_for(["nl-NL", "en-US", "nl-BE"]) == ["nl", "en"]
+    assert languages_for(["nb-NO"]) == ["no"]
+    assert languages_for(["xx-XX"]) == ["en"]
+    assert languages_for([]) == ["en"]
+}
+
+test "a request has the form that the recognizer reads" {
+    let bytes = ears_request(7, ["nl"], [0.0, 1.0, -1.0])
+    let list = "nl=$NL_FILE"
+    assert bytes[0] == 114
+    assert bytes[1].to_u64() == 6 + list.len() + 6
+    assert bytes[5] == 7 && bytes[9].to_u64() == list.len()
+    assert std.text.from_utf8_lossy(bytes[11..11 + list.len()]) == list
+    assert bytes[bytes.len() - 6..bytes.len()] == [0, 0, 0xFF, 0x7F, 0x01, 0x80]
+}
+
+test "words that belong together become one word" {
+    let line = """
+        {"id":3,"language":"nl","sure":0.97,"other":"","words":[{"w":"Auto","join":false,"from":100,"to":300},{"w":"'s","join":true,"from":300,"to":400},{"w":"rijden.","join":false,"from":500,"to":900}]}
+        """
+    let heard = heard_by_ears(line, 3)?
+    assert heard.text == "Auto's rijden." && heard.words.len() == 2 && heard.words[0].end_ms == 400
+    assert heard.language == .Some("nl") && heard.other_language is .None
+}
+
+test "an answer for another question, an error and noise are errors" {
+    assert (try heard_by_ears("{\"id\":4,\"words\":[]}", 3)) is .Err(_)
+    assert (try heard_by_ears("{\"id\":3,\"wrong\":\"no file\"}", 3)) is .Err(.Engine { detail: "no file" })
+    assert (try heard_by_ears("hello", 3)) is .Err(_)
+}
+
+test "a language that the user did not choose has its name in the answer" {
+    assert heard_by_ears("{\"id\":1,\"language\":\"nl\",\"other\":\"de\",\"words\":[]}", 1)?.other_language == .Some("de")
+}

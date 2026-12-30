@@ -129,7 +129,8 @@ def main():
         found, total, most = [], 0.0, 0
         for sound, _ in clips:
             text, seconds, memory = timed([programs / "moustache-cli", "--data-dir", work, "transcribe", sound, "--mode", "memo", "--model", name, "--format", "txt", "--no-save"])
-            found.append(text)
+            # The program writes "[00:00:00] Speaker: " before each line. Those are not words of the recording.
+            found.append(re.sub(r"(?m)^\[\d+:\d\d:\d\d\] Speaker: ", "", text))
             total, most = total + seconds, max(most, memory)
         # Each recording starts the program and loads the model, so this is not the speed of the engine.
         result |= {"seconds_with_start": round(total, 1), "memory_mb": most}

@@ -1,0 +1,77 @@
+/// A program next to Moustache, with one pipe to it and one pipe from it. `win/pipes.blood` and `posix/pipes.blood`
+/// have the calls of each system.
+namespace moustache.platform
+
+/// The ends of Moustache, and the process.
+@derive(Copy)
+pub struct Child { pub process: u64, pub thread: u64 = 0, pub input: u64, pub output: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum PipeState { Data, Quiet, Closed }
+
+/// The pipes of the system.
+pub shareable service Pipes {
+    /// Starts `program` for this folder, without a window.
+    fn start(program: str, folder: str) -> Child fails { SystemError }
+    /// `false` when the program does not read any more.
+    fn write(child: Child, bytes: [u8]) -> bool
+    /// Adds what is there to `out`. Waits at most some milliseconds.
+    fn read(child: Child, mut out: Vec<u8>) -> PipeState
+    /// Closes the pipes and ends the program.
+    fn end(child: Child)
+}
+
+pub layer Pipes.Live(): Pipes needs { Native, std.sys.ProcSys, std.os.Libc } {
+    fn start(program: str, folder: str) -> Child fails { SystemError } {
+        if std.os.target() is .Windows { start_in_windows(program, folder)? } else { start_in_posix(program, folder) catch { e => fail .Windows { code: e.code } } }
+    }
+    fn write(child: Child, bytes: [u8]) -> bool { if std.os.target() is .Windows { write_in_windows(child, bytes) } else { write_in_posix(child, bytes) } }
+    fn read(child: Child, mut out: Vec<u8>) -> PipeState { if std.os.target() is .Windows { read_in_windows(child, mut out) } else { read_in_posix(child, mut out) } }
+    fn end(child: Child) { if std.os.target() is .Windows { end_in_windows(child) } else { end_in_posix(child) } }
+}
+
+@derive(Copy)
+priv struct CompanionSlot { child: Option<Child> = .None }
+
+pub layer moustache.Companion.Live(): moustache.Companion needs { Pipes, std.sys.Clock } {
+    let slot: std.sync.Mutex<CompanionSlot> = std.sync.Mutex.new(CompanionSlot {})
+    defer end_companion(slot)
+
+    fn ask(program: str, folder: str, request: [u8], most_ms: u64) -> str fails { moustache.CompanionError } {
+        slot.with { mut s =>
+            let answer = try { ask_child(ready_child(mut s, program, folder)?, request, most_ms)? }
+            if answer is .Err(_) { end_child(mut s) }
+            answer?
+        }
+    }
+    fn is_running() -> bool { slot.with { s => s.child is .Some(_) } }
+    fn stop() { end_companion(slot) }
+}
+
+priv fn end_companion(slot: std.sync.Mutex<CompanionSlot>) needs { Pipes } { slot.with { mut s => end_child(mut s) } }
+
+priv fn end_child(mut s: CompanionSlot) needs { Pipes } {
+    if s.child is .Some(child) { Pipes.end(child) }
+    s.child = .None
+}
+
+priv fn ready_child(mut s: CompanionSlot, program: str, folder: str) -> Child needs { Pipes } fails { moustache.CompanionError } {
+    if s.child is .Some(child) { return child }
+    let child = Pipes.start(program, folder) catch { e => fail .NotStarted { code: match e { .Windows { code } => code, _ => 0 } } }
+    s.child = .Some(child)
+    child
+}
+
+priv fn ask_child(child: Child, request: [u8], most_ms: u64) -> str needs { Pipes, std.sys.Clock } fails { moustache.CompanionError } {
+    if !Pipes.write(child, request) { fail .Ended }
+    let timer = std.time.Timer.start()
+    let line: Vec<u8> = []
+    loop {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        match Pipes.read(child, mut line) {
+            .Data => if line[line.len() - 1] == 10 { return std.text.from_utf8_lossy(line).trim() },
+            .Quiet => if timer.elapsed_ms() > most_ms { fail .TooLate },
+            .Closed => fail .Ended,
+        }
+    }
+}

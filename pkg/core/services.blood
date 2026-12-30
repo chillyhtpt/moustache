@@ -15,6 +15,24 @@ pub shareable service Recognizer {
     fn transcribe(engine: Engine, samples: [f32], language: Option<str>, hints: [str]) -> Heard fails { SpeechError }
 }
 
+@derive(Copy, Eq, Show)
+pub enum CompanionError {
+    NotStarted { code: i32 }
+    /// The program ended before its answer.
+    Ended
+    TooLate
+    Cancelled
+}
+
+/// A program that runs next to Moustache and gives one line for each request, through pipes. Its crash is not a crash
+/// of Moustache. One program for each layer.
+pub shareable service Companion {
+    /// Starts the program when it does not run. After an error it is gone, and the next call starts it again.
+    fn ask(program: str, folder: str, request: [u8], most_ms: u64) -> str fails { CompanionError }
+    fn is_running() -> bool
+    fn stop()
+}
+
 pub shareable service Polisher {
     /// Rewrites `text` as `instructions` say, with an answer of at most `most_tokens`. The caller checks the
     /// answer before it uses it.

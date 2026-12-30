@@ -1,0 +1,136 @@
+/// TinyASR: the standard recognizer. It runs in its own program, `moustache-ears` (see `engine/`), so its crash is not a
+/// crash of Moustache.
+namespace moustache.speech
+
+pub struct TinyConfig {
+    /// The path of `moustache-ears`.
+    pub program: str
+    /// The folder with the files of `tiny_files`.
+    pub folder: str
+    /// The program ends after this time without a request.
+    pub idle_ns: u64 = 420_000_000_000
+}
+
+pub fn TinyConfig.from_root(root: str, program: str) -> TinyConfig { TinyConfig { program: program.clone(), folder: "$root/${ModelId.TinyAsr.folder()}" } }
+
+pub shareable service TinyAsr {
+    /// The languages that the user speaks. The next recognition uses them.
+    fn speak(languages: [str])
+    fn prewarm() fails { moustache.SpeechError }
+    /// `language` is the language of the user for this sound. `None` finds it.
+    fn transcribe(samples: [f32], language: Option<str>) -> moustache.Heard fails { moustache.SpeechError }
+    fn unload_if_idle() -> EngineState
+    fn unload()
+}
+
+/// For a program that does not use TinyASR.
+pub layer NoTiny: TinyAsr {
+    fn speak(_languages: [str]) {}
+    fn prewarm() fails { moustache.SpeechError } { fail .ModelMissing }
+    fn transcribe(_samples: [f32], _language: Option<str>) -> moustache.Heard fails { moustache.SpeechError } { fail .ModelMissing }
+    fn unload_if_idle() -> EngineState { .Unloaded }
+    fn unload() {}
+}
+
+priv struct TinySlot { languages: Vec<str> = [], number: u32 = 0, used_ns: u64 = 0 }
+
+pub layer TinyAsr.Live(config: TinyConfig): TinyAsr needs { moustache.Companion, std.sys.Fs, std.sys.Clock } {
+    let slot: std.sync.Mutex<TinySlot> = std.sync.Mutex.new(TinySlot {})
+
+    fn speak(languages: [str]) { slot.with { mut s => s.languages = languages_for(languages) } }
+    fn prewarm() fails { moustache.SpeechError } {
+        slot.with { mut s =>
+            // Half a second without speech for each language, so each file is in the memory.
+            let quiet: Vec<f32> = Vec.filled<f32>(moustache.SAMPLE_RATE / 2, 0.0)
+            for language in ready_languages(s.languages, .None, config.folder)? { let _ = ask_ears(mut s, config, quiet, [language.clone()])? }
+        }
+    }
+    fn transcribe(samples: [f32], language: Option<str>) -> moustache.Heard fails { moustache.SpeechError } {
+        slot.with { mut s =>
+            let languages = ready_languages(s.languages, language, config.folder)?
+            ask_ears(mut s, config, samples, languages)?
+        }
+    }
+    fn unload_if_idle() -> EngineState {
+        slot.with { s => if is_idle(s.used_ns, std.sys.Clock.now(), config.idle_ns) { moustache.Companion.stop() } }
+        if moustache.Companion.is_running() { .Loaded } else { .Unloaded }
+    }
+    fn unload() { slot.with { _ => moustache.Companion.stop() } }
+}
+
+/// The languages that have their file here. With a missing file the others still work.
+priv fn ready_languages(chosen: [str], only: Option<str>, folder: str) -> Vec<str> needs { std.sys.Fs } fails { moustache.SpeechError } {
+    let wanted: Vec<str> = match only { .Some(one) => [tiny_code(one)], .None => [c.clone() for c in chosen] }
+    for file in ModelId.TinyAsr.own_files() { if size_of_file("$folder/${file.name}") != .Some(file.size) { fail .ModelMissing } }
+    let out: Vec<str> = []
+    for code in wanted {
+        let .Some(file) = pack_of(code) else { continue }
+        if size_of_file("$folder/${file.name}") == .Some(file.size) { out.push(code.clone()) }
+    }
+    if out.is_empty() { fail .ModelMissing }
+    out
+}
+
+/// More than the slowest computer needs: half a minute, and the length of the sound.
+priv fn most_time_ms(samples: u64) -> u64 { 30_000 + samples * 1_000 / moustache.SAMPLE_RATE }
+
+priv fn ask_ears(mut slot: TinySlot, config: TinyConfig, samples: [f32], languages: [str]) -> moustache.Heard
+    needs { moustache.Companion, std.sys.Clock } fails { moustache.SpeechError } {
+    slot.number = slot.number.wrapping_add(1)
+    slot.used_ns = std.sys.Clock.now()
+    let line = moustache.Companion.ask(config.program, config.folder, ears_request(slot.number, languages, samples), most_time_ms(samples.len())) catch { e => fail speech_error(e) }
+    slot.used_ns = std.sys.Clock.now()
+    heard_by_ears(line, slot.number)?
+}
+
+priv fn speech_error(e: moustache.CompanionError) -> moustache.SpeechError {
+    match e {
+        .Cancelled => .Cancelled,
+        .NotStarted { code } => .Engine { detail: "the recognizer does not start (code $code)" },
+        .Ended => .Engine { detail: "the recognizer stopped" },
+        .TooLate => .Engine { detail: "the recognizer gave no answer" },
+    }
+}
+
+/// The form is in `engine/ears.blood`.
+priv fn ears_request(number: u32, languages: [str], samples: [f32]) -> Vec<u8> {
+    let names: Vec<str> = []
+    for code in languages { if pack_of(code) is .Some(file) { names.push("$code=${file.name}") } }
+    let list = std.text.join(names, ",")
+    let out = Vec.with_capacity<u8>(11 + list.len() + samples.len() * 2)
+    out.push(114)
+    push_number(mut out, (6 + list.len() + samples.len() * 2).to_u32(), 4)
+    push_number(mut out, number, 4)
+    push_number(mut out, list.len().to_u32(), 2)
+    for b in std.bytes.of_str(list) { out.push(b) }
+    for x in samples { push_number(mut out, ((std.num.clamp(x, -1.0, 1.0) * 32_767.0).round().to_i32() & 0xFFFF).to_u32(), 2) }
+    out
+}
+
+/// The low byte first.
+priv fn push_number(mut out: Vec<u8>, value: u32, bytes: u32) { for i in 0..bytes { out.push(((value >> (8 * i)) & 0xFF).to_u8()) } }
+
+@derive(Eq, std.Json)
+priv struct EarsWord { w: str = "", join: bool = false, from: u64 = 0, to: u64 = 0 }
+
+@derive(Eq, std.Json)
+priv struct EarsAnswer { id: u32 = 0, wrong: str = "", language: str = "", other: str = "", words: Vec<EarsWord> = [] }
+
+priv fn heard_by_ears(line: str, number: u32) -> moustache.Heard fails { moustache.SpeechError } {
+    let answer: EarsAnswer = std.json.decode(line) catch { _ => fail .Engine { detail: "the recognizer gave an answer that Moustache cannot read" } }
+    if answer.id != number { fail .Engine { detail: "the recognizer gave the answer of another question" } }
+    if !answer.wrong.is_empty() { fail .Engine { detail: answer.wrong.clone() } }
+    let words: Vec<moustache.Word> = []
+    for w in answer.words {
+        if w.join && !words.is_empty() {
+            let last = words.len() - 1
+            words[last].text.push(w.w)
+            words[last].end_ms = w.to
+        } else { words.push(moustache.Word { text: w.w.clone(), start_ms: w.from, end_ms: w.to }) }
+    }
+    moustache.Heard {
+        text: std.text.join([w.text.clone() for w in words], " "), language: some_text(answer.language), words, other_language: some_text(answer.other),
+    }
+}
+
+priv fn some_text(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
