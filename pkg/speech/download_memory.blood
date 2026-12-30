@@ -28,7 +28,7 @@ pub layer moustache.Fetch.Memory(body: Vec<u8>, server: FakeServer): moustache.F
         start
     }
     fn read(mut out: Vec<u8>) -> u64 fails { moustache.FetchError } {
-        state.with_try { mut s =>
+        state.with { mut s =>
             if server is .BreaksAfter { bytes } && s.sent >= bytes { fail moustache.FetchError.Interrupted }
             let count = std.num.min(body.len() - std.num.min(s.at, body.len()), 4)
             for i in 0..count { out.push(body[s.at + i]) }

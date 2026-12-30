@@ -21,7 +21,7 @@ pub layer moustache.Fetch.Windows(): moustache.Fetch needs { Native } {
     fn open(url: str, from: u64) -> u64 fails { moustache.FetchError } {
         close_download(slot)
         let address = HttpsAddress.of(url)?
-        slot.with_try { mut s => open_download(mut s, address, from)? }
+        slot.with { mut s => open_download(mut s, address, from)? }
     }
     fn read(mut out: Vec<u8>) -> u64 fails { moustache.FetchError } {
         let request = slot.with { s => s.request }

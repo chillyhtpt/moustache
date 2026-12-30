@@ -21,7 +21,6 @@ permissions:
 
 env:
   BLOOD_URL: https://github.com/anomalyco/blood/releases/download
-  BLOOD_19_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
   BLOOD_23_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
 
 jobs:
@@ -39,17 +38,13 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends clang-18 lld-18 llvm-18
           echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
-          for pair in "0.0.19 $BLOOD_19_SHA256" "0.0.23 $BLOOD_23_SHA256"; do
-            set -- $pair
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL/v$1/blood-$1-linux-x86_64.tar.gz"
-            echo "$2  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
-            mkdir "$RUNNER_TEMP/blood-$1" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood-$1"
-            dirname "$(find "$RUNNER_TEMP/blood-$1" -type f -name blood -perm -u+x | head -n 1)" > "$RUNNER_TEMP/path-$1"
-          done
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz"
+          echo "$BLOOD_23_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)" >> "$GITHUB_PATH"
       - name: Make moustache-ears and blood-stt
         run: |
           set -euo pipefail
-          export PATH="$(cat "$RUNNER_TEMP/path-0.0.23"):$PATH"
           engine/build.sh linux "$RUNNER_TEMP/programs"
           git init -q "$RUNNER_TEMP/stt" && cd "$RUNNER_TEMP/stt"
           git fetch -q --depth 1 https://github.com/forktheseguys/blood-stt "$(sed -n 's/^COMMIT=//p' "$GITHUB_WORKSPACE/engine/build.sh")"
@@ -58,7 +53,6 @@ jobs:
       - name: Make the command line of Moustache
         run: |
           set -euo pipefail
-          export PATH="$(cat "$RUNNER_TEMP/path-0.0.19"):$PATH"
           python3 .github/scripts/native.py
           blood pkg fetch
           blood build moustache.cli.main -o "$RUNNER_TEMP/programs/moustache-cli"

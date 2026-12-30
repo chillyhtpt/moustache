@@ -44,12 +44,21 @@ fn Stage.input(mut s: Stage, e: ui.Input) {
 
 fn Stage.key(mut s: Stage, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { s.input(.Key { key, mods }) }
 
+/// The nodes that a screen reader gets.
+fn Stage.ids(s: Stage) -> Vec<ui.Id> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = s.scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    [ui.Id { bits: node.id } for node in nodes]
+}
+
 /// What a screen reader says for each node.
-fn Stage.spoken(s: Stage) -> Vec<str> { [s.scene.a11y.speak(id) for id in s.scene.a11y.curr.ids] }
+fn Stage.spoken(s: Stage) -> Vec<str> { [s.scene.a11y.speak(id) for id in s.ids()] }
 
 /// The control with this accessible name.
 fn Stage.find(s: Stage, name: str) -> Option<ui.Id> {
-    for id in s.scene.a11y.curr.ids {
+    for id in s.ids() {
         if s.scene.a11y.speak(id).starts_with("$name, ") && s.scene.control(id) is .Some(_) { return .Some(id) }
     }
     .None

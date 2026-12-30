@@ -101,14 +101,14 @@ layer Computer.InMemory: Computer, moustache.Microphone, moustache.Desktop, mous
     }
 
     fn start() fails { moustache.AudioError } {
-        c.with_try { mut s =>
+        c.with { mut s =>
             s.voice.clear()
             if s.microphone_error is .Some(error) { fail error }
             s.recording = true
         }
     }
     fn drain(mut out: Vec<f32>) fails { moustache.AudioError } {
-        c.with_try { mut s =>
+        c.with { mut s =>
             out.append_move(std.mem.take(mut s.voice))
             if s.microphone_error is .Some(error) { fail error }
         }
@@ -117,7 +117,7 @@ layer Computer.InMemory: Computer, moustache.Microphone, moustache.Desktop, mous
 
     fn target() -> moustache.Target fails { moustache.DesktopError } { c.with { s => s.window.clone() } }
     fn paste(_target: moustache.Target, text: str, earlier: moustache.EarlierClipboard) fails { moustache.DesktopError } {
-        c.with_try { mut s =>
+        c.with { mut s =>
             // As in Windows, the words are on the clipboard when the paste is not possible.
             s.clipboard = text.clone()
             s.earlier = .Some(earlier)
@@ -138,7 +138,7 @@ layer Computer.InMemory: Computer, moustache.Microphone, moustache.Desktop, mous
     fn signs(_app: str) -> moustache.platform.CallSigns fails { moustache.platform.SystemError } { c.with { s => s.signs } }
 
     fn transcribe(engine: moustache.Engine, _samples: [f32], language: Option<str>, _hints: [str]) -> moustache.Heard fails { moustache.SpeechError } {
-        c.with_try { mut s =>
+        c.with { mut s =>
             if s.broken.contains(engine) { fail .ModelMissing }
             s.heard.push(engine)
             moustache.Heard { text: s.texts.try_remove(0) ?? "", language: language.clone() }

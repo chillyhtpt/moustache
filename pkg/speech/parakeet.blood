@@ -55,10 +55,10 @@ pub layer Parakeet.Live(config: ParakeetConfig): Parakeet needs { Sherpa, std.sy
     defer release_parakeet(slot)
 
     fn prewarm() fails { moustache.SpeechError } {
-        slot.with_try { mut s => let _ = ready_recognizer(mut s, config)? }
+        slot.with { mut s => let _ = ready_recognizer(mut s, config)? }
     }
     fn transcribe(samples: [f32], language: Option<str>, hints: [str]) -> moustache.Heard fails { moustache.SpeechError } {
-        slot.with_try { mut s =>
+        slot.with { mut s =>
             let recognizer = ready_recognizer(mut s, config)?
             defer s.used_ns = std.sys.Clock.now()
             let hotwords: Option<str> = match s.pieces { .Some(p) => p.spell_all(hints), .None => .None }

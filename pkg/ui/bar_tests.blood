@@ -109,7 +109,7 @@ test "each state of the bar fits in its window" {
     for bar in all_bars() {
         let s = stage(with_bar_state(bar.clone()), .Bar)
         let size = s.host.state.bar_extent()
-        for id in s.scene.a11y.curr.ids {
+        for id in s.ids() {
             let r = s.scene.rect_of(id) ?? ui.Rect.zero()
             assert r.x + r.w <= size.w + 0.5
             assert r.y + r.h <= size.h + 0.5

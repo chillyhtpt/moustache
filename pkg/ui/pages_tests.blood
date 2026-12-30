@@ -421,7 +421,7 @@ test "no control is hidden, too small or under another one" {
 priv fn cut_controls(s: Stage, width: f32) -> (Vec<str>, u64) {
     let cut: Vec<str> = []
     let count: u64 = 0
-    for id in s.scene.a11y.curr.ids {
+    for id in s.ids() {
         if s.scene.control(id) is .None { continue }
         count += 1
         let r = s.scene.rect_of(id) ?? ui.Rect.zero()

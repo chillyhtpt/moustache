@@ -4,7 +4,7 @@ name: Linux
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, tinyasr, macos]
     paths:
       - "pkg/**"
       - "workspace.blood"
@@ -24,13 +24,18 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.19"
-  BLOOD_LINUX_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_LINUX_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
 
 jobs:
   test:
+    name: ${{ matrix.work }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        work: ["check", "text flow platform", "speech cli", "store", "ui", "app"]
     steps:
       - name: Check out Moustache
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -56,18 +61,22 @@ jobs:
         run: python3 .github/scripts/native.py
 
       - name: Check
+        if: matrix.work == 'check'
         run: |
           set -euo pipefail
           blood pkg fetch
           for p in core text flow platform speech store ui app cli pictures; do blood check "pkg/$p"; blood lint "pkg/$p"; done
 
       - name: Test
+        if: matrix.work != 'check'
         env:
+          PACKAGES: ${{ matrix.work }}
           LD_LIBRARY_PATH: ${{ github.workspace }}/pkg/speech/native/linux/lib
         run: |
           set -uo pipefail
+          blood pkg fetch
           failed=()
-          for p in text flow platform speech store ui app cli; do
+          for p in $PACKAGES; do
             echo "== $p"
             blood test "pkg/$p" || failed+=("$p")
           done

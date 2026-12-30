@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Puts the logo in the program file, so that Explorer and Task Manager show it. Blood 0.0.19 cannot add resources.
+  Puts the logo in the program file, so that Explorer and Task Manager show it. Blood 0.0.23 cannot add resources.
 #>
 param([Parameter(Mandatory = $true)][string]$Program, [Parameter(Mandatory = $true)][string]$Icon)
 $ErrorActionPreference = "Stop"

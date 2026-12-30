@@ -41,7 +41,7 @@ layer PasteBoard.InMemory(trouble: BoardTrouble): PasteBoard, BoardView {
         .Some(b.with { s => s.text.clone() })
     }
     fn write(units: [u16]) -> u32 fails { moustache.DesktopError } {
-        b.with_try { mut s =>
+        b.with { mut s =>
             if trouble is .Restore && s.writes > 0 { fail .ClipboardBusy }
             s.text = units.to_vec()
             s.writes += 1

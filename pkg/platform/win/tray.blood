@@ -201,7 +201,7 @@ pub layer NotificationArea.Live(): NotificationArea needs { Native } {
     defer stop_running(running)
 
     fn show(look: TrayLook) fails { SystemError } {
-        running.with_try { mut r =>
+        running.with { mut r =>
             if r.thread is .Some(_) { send_look(look)? } else { r.thread = .Some(start_tray(look, events.sink())?) }
         }
     }

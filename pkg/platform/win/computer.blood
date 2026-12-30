@@ -108,7 +108,7 @@ pub layer SingleInstance.Windows(): SingleInstance needs { Native } {
 
     fn claim() -> Copies fails { SystemError } {
         if !(std.os.target() is .Windows) { fail .Unsupported }
-        slot.with_try { mut s =>
+        slot.with { mut s =>
             if s.handle != 0 { return .First }
             let handle = Kernel32.create_mutex(0, 0, wide("Local\\$APP_ID"))
             let error = last_failure()
@@ -124,7 +124,7 @@ pub layer SingleInstance.Windows(): SingleInstance needs { Native } {
     }
     fn take_over(wait: std.time.Duration) -> Copies fails { SystemError } {
         if !(std.os.target() is .Windows) { fail .Unsupported }
-        slot.with_try { mut s =>
+        slot.with { mut s =>
             let left = wait.ns / 50_000_000
             loop {
                 let handle = Kernel32.create_mutex(0, 0, wide("Local\\$APP_ID"))

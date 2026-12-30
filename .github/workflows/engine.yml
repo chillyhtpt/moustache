@@ -5,6 +5,11 @@ name: Engine
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      skip:
+        description: "macos: do not wait for a Mac"
+        type: string
+        default: ""
   push:
     branches: [tinyasr, macos]
     paths:
@@ -49,6 +54,7 @@ jobs:
 
   macos:
     name: Make it for macOS
+    if: inputs.skip != 'macos'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -68,13 +74,34 @@ jobs:
 
   test:
     name: Test on ${{ matrix.system }}
-    needs: [linux, macos]
+    needs: linux
     strategy:
       fail-fast: false
       matrix:
         include:
           - { system: linux, runner: ubuntu-24.04 }
           - { system: windows, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: "ears-${{ matrix.system }}", path: ears }
+      - shell: bash
+        run: |
+          chmod +x ears/moustache-ears* || true
+          PY=$(command -v python3 || command -v python)
+          "$PY" .github/scripts/test_ears.py ears "$RUNNER_TEMP"
+
+  test-macos:
+    name: Test on ${{ matrix.system }}
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - { system: macos, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15

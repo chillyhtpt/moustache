@@ -1,0 +1,82 @@
+name: Prepare Windows
+description: The linker, LLVM, Blood, the packages and the speech libraries
+runs:
+  using: composite
+  steps:
+    - name: Find the Microsoft linker libraries
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ([string]::IsNullOrWhiteSpace($vs)) { throw "Visual Studio with the C++ tools is not here" }
+        $before = @($env:PATH -split ';')
+        Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+        Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+        foreach ($p in ($env:PATH -split ';')) { if ($p -and $before -notcontains $p) { $p >> $env:GITHUB_PATH } }
+        foreach ($v in "INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir") {
+          $value = [Environment]::GetEnvironmentVariable($v)
+          if ($value) { "$v=$value" >> $env:GITHUB_ENV }
+        }
+
+    - name: Cache LLVM
+      id: llvm
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: C:\llvm-${{ env.LLVM_VERSION }}
+        key: windows-llvm-${{ env.LLVM_VERSION }}-v1
+
+    - name: Install LLVM
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $root = "C:\llvm-$env:LLVM_VERSION"
+        if (-not (Test-Path "$root\bin\clang.exe")) {
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $name = "clang+llvm-$env:LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+          $archive = Join-Path $env:RUNNER_TEMP $name
+          curl.exe -fsSL --retry 3 -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$name"
+          if ($LASTEXITCODE -ne 0) { throw "The download of LLVM failed" }
+          tar.exe -xf $archive --strip-components=1 -C $root
+          if ($LASTEXITCODE -ne 0) { throw "The LLVM archive does not open" }
+          Remove-Item $archive
+        }
+        foreach ($file in "clang.exe", "lld-link.exe", "LLVM-C.dll") {
+          if (-not (Test-Path "$root\bin\$file")) { throw "LLVM has no $file" }
+        }
+        "$root\bin" >> $env:GITHUB_PATH
+        "CC=$root\bin\clang.exe" >> $env:GITHUB_ENV
+        "BLOOD_CC=$root\bin\clang.exe" >> $env:GITHUB_ENV
+        "BLOOD_LLVM_DLL=$root\bin\LLVM-C.dll" >> $env:GITHUB_ENV
+
+    - name: Install Blood
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $zip = "$env:RUNNER_TEMP\blood.zip"
+        curl.exe -fsSL --retry 3 -o $zip "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+        if ($LASTEXITCODE -ne 0) { throw "The download of Blood failed" }
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:BLOOD_WINDOWS_SHA256) { throw "The archive of Blood has the wrong SHA-256" }
+        Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+        $bin = (Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName
+        & "$bin\blood.exe" --version
+        if ($LASTEXITCODE -ne 0) { throw "Blood does not start" }
+        $bin >> $env:GITHUB_PATH
+
+    - name: Get the packages of the lock file
+      shell: pwsh
+      run: |
+        blood pkg fetch
+        if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed" }
+
+    - name: Get the native libraries
+      shell: pwsh
+      run: |
+        python .github/scripts/native.py
+        if ($LASTEXITCODE -ne 0) { throw "The native libraries are not here" }
+        # `blood test` starts some tests without PATH. Windows always looks in its own folder.
+        Copy-Item "$env:RUNNER_TEMP\native\*.dll" $env:SystemRoot
+        Copy-Item "$env:RUNNER_TEMP\native\*.dll" $env:RUNNER_TEMP
+        if (Test-Path "$env:SystemRoot\System32\onnxruntime.dll") {
+          Write-Host "Windows has its own onnxruntime.dll: $((Get-Item "$env:SystemRoot\System32\onnxruntime.dll").VersionInfo.FileVersion)"
+        }

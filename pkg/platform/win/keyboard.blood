@@ -194,7 +194,7 @@ pub layer Keyboard.Live(): Keyboard needs { Native, std.sys.Clock } {
     defer stop_running(running)
 
     fn start(options: KeyOptions) fails { SystemError } {
-        running.with_try { mut r =>
+        running.with { mut r =>
             if r.thread is .Some(thread) { change_options(thread, options)? } else { r.thread = .Some(start_keys(options, notes.sink())?) }
         }
     }

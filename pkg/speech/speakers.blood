@@ -42,7 +42,7 @@ pub layer Speakers.Live(config: SpeakersConfig): Speakers needs { Sherpa, std.sy
 
     fn turns(samples: [f32], count: SpeakerCount) -> Vec<SpeakerTurn> fails { moustache.SpeechError } {
         if samples.is_empty() { return [] }
-        slot.with_try { mut s =>
+        slot.with { mut s =>
             s.used_ns = std.sys.Clock.now()
             defer s.used_ns = std.sys.Clock.now()
             find_turns(ready_diarizer(mut s, config)?, config, samples, count)?
@@ -50,7 +50,7 @@ pub layer Speakers.Live(config: SpeakersConfig): Speakers needs { Sherpa, std.sy
     }
     fn voiceprint(samples: [f32]) -> Option<Vec<f32>> fails { moustache.SpeechError } {
         if samples.is_empty() { return .None }
-        slot.with_try { mut s =>
+        slot.with { mut s =>
             s.used_ns = std.sys.Clock.now()
             defer s.used_ns = std.sys.Clock.now()
             print_voice(ready_extractor(mut s, config)?, samples)?

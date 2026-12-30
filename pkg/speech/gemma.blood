@@ -43,10 +43,10 @@ pub layer Gemma.Live(config: GemmaConfig): Gemma needs { LiteRt, std.sys.Fs, std
     defer release_slot(slot)
 
     fn prewarm() fails { moustache.SpeechError } {
-        slot.with_try { mut s => let _ = ready_engine(mut s, config)? }
+        slot.with { mut s => let _ = ready_engine(mut s, config)? }
     }
     fn answer(message: str, most_tokens: i32) -> str fails { moustache.SpeechError } {
-        slot.with_try { mut s =>
+        slot.with { mut s =>
             let engine = ready_engine(mut s, config)?
             defer s.used_ns = std.sys.Clock.now()
             run_message(engine, message, most_tokens)?

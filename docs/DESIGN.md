@@ -4,7 +4,7 @@ Date: 2026-12-26. Status: version 1.0.1.
 
 ## Goal
 
-Moustache is a program for Windows, written in Blood 0.0.19.
+Moustache is a program for Windows, written in Blood 0.0.23.
 The user speaks, and the correct words appear in the application that has the focus.
 Speech recognition and Artificial Intelligence (AI) functions run on the computer of the user.
 
@@ -238,8 +238,8 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 
 ## Known limits
 
-- Blood is pre-alpha. A new compiler version can break the source code. The workspace pins version 0.0.19.
-- Blood support for Windows is experimental. The 0.0.19 release has no Windows compiler archive.
+- Blood is pre-alpha. A new compiler version can break the source code. The workspace pins version 0.0.23.
+- Blood support for Windows is experimental.
 - An open file window delays the end of the program until the user closes it.
 - A meeting with much speech in the queue can delay the end of the program.
 - A crash during a meeting loses the speech that has no words yet. The database keeps the words from before the crash.
