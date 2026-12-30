@@ -5,6 +5,7 @@ ENGINE is one of these:
   cli:NAME     moustache-cli with the model NAME, as a user starts it
   stt:NAME     another model in the program of blood-stt, from the list below. It gets the language
   stt:NAME:auto  the same, but the model finds the language itself
+  stt:NAME:split  as auto, and each piece between two pauses is a request of its own
 
 "mix" has a Dutch and an English sentence in each recording, in turn with Dutch first and with English first.
 
@@ -78,6 +79,28 @@ def timed(command):
     return done.stdout, float(seconds), int(kilobytes) // 1024
 
 
+def pieces(sound):
+    """Cuts at each pause of 0.4 seconds. A piece under 4 seconds stays with the next one, because its language is not sure."""
+    said = subprocess.run(["ffmpeg", "-i", str(sound), "-af", "silencedetect=noise=-35dB:d=0.4", "-f", "null", "-"], capture_output=True, text=True).stderr
+    starts, ends = ([float(x) for x in re.findall(rf"silence_{side}: ([\d.]+)", said)] for side in ("start", "end"))
+    total, cuts = seconds_of(sound), [0.0]
+    for start, end in zip(starts, ends):
+        middle = (start + end) / 2
+        if middle - cuts[-1] >= 4 and total - middle >= 4:
+            cuts.append(middle)
+    cuts.append(total)
+    out = []
+    with wave.open(str(sound)) as file:
+        data = file.readframes(file.getnframes())
+    for i in range(len(cuts) - 1):
+        path = sound.with_name(f"{sound.stem}-{i}.wav")
+        with wave.open(str(path), "wb") as file:
+            file.setparams((1, 2, 16000, 0, "NONE", ""))
+            file.writeframes(data[int(cuts[i] * 16000) * 2:int(cuts[i + 1] * 16000) * 2])
+        out.append(path)
+    return out
+
+
 def recordings(code, count, work):
     return mixed(count, work) if code == "mix" else single(code, count, work / code)
 
@@ -131,7 +154,7 @@ def main():
     engine, code, count, work = sys.argv[1], sys.argv[2], int(sys.argv[3]), pathlib.Path(sys.argv[4])
     kind, _, name = engine.partition(":")
     name, _, how = name.partition(":")
-    if kind == "stt" and code == "mix" and how != "auto":
+    if kind == "stt" and code == "mix" and not how:
         raise SystemExit("A mixed recording has no single language: use :auto")
     clips = recordings(code, count, work)
     programs, models = work / "programs", work / "models"
@@ -157,10 +180,13 @@ def main():
     elif kind == "stt":
         path, sha256 = GGUF[name]
         model = get(f"https://huggingface.co/handy-computer/{path}", sha256, models / path.rsplit("/", 1)[1])
-        start = [programs / "blood-stt", "file", model, models / "silero_vad.onnx.gz", *([] if how == "auto" else [f"language={code}"])]
+        start = [programs / "blood-stt", "file", model, models / "silero_vad.onnx.gz", *([] if how else [f"language={code}"])]
         _, load, _ = timed([*start, clips[0][0]])
-        text, seconds, memory = timed([*start, *(sound for sound, _ in clips)])
-        found = text.split("\n")[: len(clips)]
+        parts = [pieces(sound) if how == "split" else [sound] for sound, _ in clips]
+        text, seconds, memory = timed([*start, *(one for part in parts for one in part)])
+        lines = iter(text.split("\n"))
+        found = [" ".join(next(lines) for _ in part) for part in parts]
+        result["requests"] = sum(map(len, parts))
         result |= {"seconds": round(max(0.0, seconds - load), 1), "memory_mb": memory}
     else:
         found, total, most = [], 0.0, 0
