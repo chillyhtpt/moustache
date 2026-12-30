@@ -189,19 +189,21 @@ jobs:
           if ($words.Trim().Length -lt 10) { throw "The recognition gave no words" }
 
       # The programs look for moustache-ears next to themselves, as after an installation.
-      - name: Install TinyASR and write the words of recordings
+      - name: Install Cohere and TinyASR, and write the words of recordings
         if: ${{ !cancelled() }}
         run: |
           $ErrorActionPreference = 'Stop'
           Copy-Item "$env:RUNNER_TEMP\ears\moustache-ears.exe" $env:RUNNER_TEMP
           $cli = "$env:RUNNER_TEMP\moustache-cli.exe"
           $data = "$env:RUNNER_TEMP\data"
-          & $cli --data-dir $data models install tinyasr --languages nl,en
-          if ($LASTEXITCODE -ne 0) { throw "The installation of the model failed" }
+          foreach ($model in "tinyasr", "cohere") {
+          & $cli --data-dir $data models install $model --languages nl,en
+          if ($LASTEXITCODE -ne 0) { throw "The installation of $model failed" }
           foreach ($lang in "en", "auto") {
-            $words = & $cli --data-dir $data transcribe "pkg\app\look\test-en.wav" --mode memo --model tinyasr --lang $lang --format txt --no-save | Out-String
-            Write-Host "Words (${lang}): $words"
-            if ($LASTEXITCODE -ne 0 -or $words -notmatch "country") { throw "TinyASR did not write the words with --lang $lang" }
+            $words = & $cli --data-dir $data transcribe "pkg\app\look\test-en.wav" --mode memo --model $model --lang $lang --format txt --no-save | Out-String
+            Write-Host "Words ($model, ${lang}): $words"
+            if ($LASTEXITCODE -ne 0 -or $words -notmatch "country") { throw "$model did not write the words with --lang $lang" }
+          }
           }
 
       # Windows itself reads these formats. The same words must come out of each file.
@@ -221,7 +223,7 @@ jobs:
           }
           if ($failed) { throw "No words from: $failed" }
           Set-Content "$env:RUNNER_TEMP\right.txt" "Ask not what your country can do for you, ask what you can do for your country."
-          & $cli --data-dir "$env:RUNNER_TEMP\data" bench "$env:RUNNER_TEMP\en.m4a" --reference "$env:RUNNER_TEMP\right.txt" --lang en --engine tinyasr --out "$env:RUNNER_TEMP\bench.json"
+          & $cli --data-dir "$env:RUNNER_TEMP\data" bench "$env:RUNNER_TEMP\en.m4a" --reference "$env:RUNNER_TEMP\right.txt" --lang en --engine cohere --out "$env:RUNNER_TEMP\bench.json"
           if ($LASTEXITCODE -ne 0) { throw "The benchmark does not read an M4A file" }
           $bench = Get-Content "$env:RUNNER_TEMP\bench.json" -Raw | ConvertFrom-Json
           Write-Host "Benchmark of the M4A file: word error rate $($bench.wer_vs_reference), $($bench.live_stt_ms) ms"

@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# build.sh linux|windows|macos OUT : makes moustache-ears, the recognizer for TinyASR.
+# build.sh linux|windows|macos OUT : makes moustache-ears, the recognizer for Cohere and TinyASR.
 #
 # The engine is blood-stt, at one commit. `ears.blood` is the only file that Moustache adds.
 # Linux and Windows are made on Linux (clang, lld, mingw-w64). macOS is made on a Mac.

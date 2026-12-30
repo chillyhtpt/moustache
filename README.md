@@ -86,5 +86,5 @@ Start the workflow "Release" by hand to publish the version in `pkg/core/version
 
 ## License
 
-MIT. The libraries and the models have their own licenses. TinyASR runs in the separate program `moustache-ears`. Its source is in `engine`, and its licenses are in `moustache-ears-licenses.txt` next to the program.
+MIT. The libraries and the models have their own licenses. Cohere Transcribe and TinyASR run in the separate program `moustache-ears`. Its source is in `engine`, and its licenses are in `moustache-ears-licenses.txt` next to the program.
 The test recording `test-en.wav` is a part of the inaugural address of John F. Kennedy in 1961. It is in the public domain. The fonts Grandstander and Nunito Sans have the [SIL Open Font License](pkg/app/look/FONTS-LICENSE.txt).

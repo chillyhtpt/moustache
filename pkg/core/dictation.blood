@@ -20,7 +20,7 @@ pub struct Target {
 }
 
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Engine { TinyAsr, Parakeet, Gemma }
+pub enum Engine { Cohere, TinyAsr, Parakeet, Gemma }
 
 @derive(Eq)
 pub struct Word { pub text: str, pub start_ms: u64, pub end_ms: u64 }

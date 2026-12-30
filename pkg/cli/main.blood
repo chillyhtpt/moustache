@@ -27,7 +27,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         std.os.Libc
         moustache.platform.Pipes.Live
         moustache.Companion.Live
-        moustache.speech.TinyAsr.Live(moustache.speech.TinyConfig.from_root(models, ears_program()))
+        moustache.speech.Ears.Live(moustache.speech.EarsConfig.from_root(models, ears_program()))
         moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(models, processors))
         moustache.Recognizer.Live
         moustache.Polisher.Live
@@ -44,7 +44,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     } }
 }
 
-/// The program that runs TinyASR, next to this one.
+/// The program that runs Cohere and TinyASR, next to this one.
 pub fn ears_program() -> str needs { std.sys.Process } {
     let own = (try std.sys.Process.self_path()).ok() ?? ""
     let end: u64 = 0

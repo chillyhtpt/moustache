@@ -14,10 +14,10 @@ pub enum SpeechJob {
     Score { engine: moustache.Engine, language: str, samples: Vec<f32> }
     /// Closes the files of a model, so the user can delete it.
     Unload(moustache.ui.ModelPart)
-    /// The languages that TinyASR expects.
+    /// The languages that Cohere and TinyASR expect.
     Speak(Vec<str>)
-    /// Writes the words of the test recording with TinyASR.
-    TestTiny { sound: str, languages: Vec<str> }
+    /// Writes the words of the test recording with Cohere or TinyASR.
+    TestModel { engine: moustache.Engine, sound: str, languages: Vec<str> }
 }
 
 /// The parts of the engines that `moustache.Recognizer` does not have.
@@ -28,30 +28,30 @@ pub shareable service Engines {
     /// Closes the files of one model.
     fn let_go(part: moustache.ui.ModelPart)
     fn use_languages(languages: [str])
-    /// Whether TinyASR gives words for the test recording. A file that is not there is no.
-    fn test_tiny(sound: str, languages: [str]) -> bool
+    /// Whether Cohere or TinyASR gives words for the test recording. A file that is not there is no.
+    fn test_model(engine: moustache.Engine, sound: str, languages: [str]) -> bool
 }
 
-pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech.Parakeet, moustache.speech.Speakers, moustache.speech.TinyAsr, std.sys.Fs } {
+pub layer Engines.Live: Engines needs { moustache.speech.Gemma, moustache.speech.Parakeet, moustache.speech.Speakers, moustache.speech.Ears, std.sys.Fs } {
     fn warm(engine: moustache.Engine) fails { moustache.SpeechError } {
-        match engine { .TinyAsr => moustache.speech.TinyAsr.prewarm()?, .Gemma => moustache.speech.Gemma.prewarm()?, .Parakeet => moustache.speech.Parakeet.prewarm()? }
+        match engine { .Cohere => moustache.speech.Ears.prewarm(.Cohere)?, .TinyAsr => moustache.speech.Ears.prewarm(.TinyAsr)?, .Gemma => moustache.speech.Gemma.prewarm()?, .Parakeet => moustache.speech.Parakeet.prewarm()? }
     }
     fn rest() {
         let _ = moustache.speech.Gemma.unload_if_idle()
         let _ = moustache.speech.Parakeet.unload_if_idle()
-        let _ = moustache.speech.TinyAsr.unload_if_idle()
+        let _ = moustache.speech.Ears.unload_if_idle()
         let _ = moustache.speech.Speakers.unload_if_idle()
     }
     fn let_go(part: moustache.ui.ModelPart) {
-        match part { .Gemma => moustache.speech.Gemma.unload(), .Parakeet => moustache.speech.Parakeet.unload(), .Speakers => moustache.speech.Speakers.unload(), .TinyAsr => moustache.speech.TinyAsr.unload() }
+        match part { .Gemma => moustache.speech.Gemma.unload(), .Parakeet => moustache.speech.Parakeet.unload(), .Speakers => moustache.speech.Speakers.unload(), .Cohere | .TinyAsr => moustache.speech.Ears.unload() }
     }
-    fn use_languages(languages: [str]) { moustache.speech.TinyAsr.speak(languages) }
-    fn test_tiny(sound: str, languages: [str]) -> bool {
+    fn use_languages(languages: [str]) { moustache.speech.Ears.speak(languages) }
+    fn test_model(engine: moustache.Engine, sound: str, languages: [str]) -> bool {
         let bytes = std.sys.Fs.read(sound) ?? []
         // The recording is English. The file of another language must also give words for it.
         let language = if languages.any({ l => l == "en" }) || languages.is_empty() { "en" } else { languages[0].clone() }
         let samples = moustache.speech.samples_of_wav(bytes) ?? { return false }
-        match move (try moustache.speech.TinyAsr.transcribe(samples, .Some(language))) { .Ok(heard) => heard.words.len() >= 2, .Err(_) => false }
+        match move (try moustache.speech.Ears.transcribe(if engine is .Cohere { .Cohere } else { .TinyAsr }, samples, .Some(language))) { .Ok(heard) => heard.words.len() >= 2, .Err(_) => false }
     }
 }
 
@@ -60,7 +60,7 @@ pub bundle Speech = { moustache.Recognizer, moustache.Polisher, moustache.speech
 pub fn SpeechJob.ticket(job: SpeechJob) -> Option<Ticket> {
     match job {
         .Prepare { ticket, .. } | .Recognize { ticket, .. } | .Rewrite { ticket, .. } => .Some(ticket),
-        .Warm(_) | .Recover { .. } | .LearnVoice { .. } | .Score { .. } | .Unload(_) | .Speak(_) | .TestTiny { .. } => .None,
+        .Warm(_) | .Recover { .. } | .LearnVoice { .. } | .Score { .. } | .Unload(_) | .Speak(_) | .TestModel { .. } => .None,
     }
 }
 
@@ -74,7 +74,7 @@ pub fn do_speech(move job: SpeechJob) -> Vec<News> needs { Speech } {
         .Recover { recording, recipe } => [recover(move recording, recipe)],
         .Score { engine, language, samples } => [score(engine, language, move samples)],
         .Speak(languages) => { Engines.use_languages(languages); [] },
-        .TestTiny { sound, languages } => [.TinyTested(Engines.test_tiny(sound, languages))],
+        .TestModel { engine, sound, languages } => [.ModelTested { engine, works: Engines.test_model(engine, sound, languages) }],
         .Unload(part) => { Engines.let_go(part); [.ModelUnloaded(part)] },
         .LearnVoice(samples) => match move (try moustache.speech.Speakers.voiceprint(samples)) {
             .Ok(.Some(print)) => [.VoiceprintIs(print)],

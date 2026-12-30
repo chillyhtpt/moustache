@@ -19,11 +19,11 @@ layer Parakeet.Echo: Parakeet {
     fn unload() {}
 }
 
-layer TinyAsr.Echo: TinyAsr {
+layer Ears.Echo: Ears {
     fn speak(_languages: [str]) {}
-    fn prewarm() fails { moustache.SpeechError } {}
-    fn transcribe(_samples: [f32], language: Option<str>) -> moustache.Heard fails { moustache.SpeechError } {
-        moustache.Heard { text: "tiny", language: language.clone() }
+    fn prewarm(_model: ModelId) fails { moustache.SpeechError } {}
+    fn transcribe(model: ModelId, _samples: [f32], language: Option<str>) -> moustache.Heard fails { moustache.SpeechError } {
+        moustache.Heard { text: if model is .Cohere { "cohere" } else { "tiny" }, language: language.clone() }
     }
     fn unload_if_idle() -> EngineState { .Unloaded }
     fn unload() {}
@@ -33,7 +33,7 @@ priv fn silence(count: u64) -> Vec<f32> { [0.0 for _ in 0..count] }
 
 test "Gemma gets the sound and its answer becomes one line" {
     provide { Gemma.Echo(" one\ntwo ") } {
-        provide { moustache.Recognizer.Live, Parakeet.Echo, TinyAsr.Echo } {
+        provide { moustache.Recognizer.Live, Parakeet.Echo, Ears.Echo } {
             let heard = moustache.Recognizer.transcribe(.Gemma, silence(160), .Some("nl"), [])?
             assert heard.text == "sound: one two"
             assert heard.language == .Some("nl")
@@ -42,23 +42,24 @@ test "Gemma gets the sound and its answer becomes one line" {
 }
 
 test "the fallback engine is Parakeet" {
-    provide { Gemma.Echo(""), Parakeet.Echo, TinyAsr.Echo } {
+    provide { Gemma.Echo(""), Parakeet.Echo, Ears.Echo } {
         provide { moustache.Recognizer.Live } {
             assert moustache.Recognizer.transcribe(.Parakeet, silence(160), .None, [])?.text == "parakeet"
         }
     }
 }
 
-test "the standard engine is TinyASR" {
-    provide { Gemma.Echo(""), Parakeet.Echo, TinyAsr.Echo } {
+test "Cohere and TinyASR run in the same program" {
+    provide { Gemma.Echo(""), Parakeet.Echo, Ears.Echo } {
         provide { moustache.Recognizer.Live } {
             assert moustache.Recognizer.transcribe(.TinyAsr, silence(160), .Some("nl"), [])?.text == "tiny"
+            assert moustache.Recognizer.transcribe(.Cohere, silence(160), .Some("nl"), [])?.text == "cohere"
         }
     }
 }
 
 test "Gemma refuses more than 30 seconds" {
-    provide { Gemma.Echo(""), Parakeet.Echo, TinyAsr.Echo } {
+    provide { Gemma.Echo(""), Parakeet.Echo, Ears.Echo } {
         provide { moustache.Recognizer.Live } {
             assert (try moustache.Recognizer.transcribe(.Gemma, silence(480_001), .None, [])) is .Err(.AudioTooLong { limit_ms: 30_000 })
             assert (try moustache.Recognizer.transcribe(.Gemma, silence(480_000), .None, [])) is .Ok(_)
@@ -67,7 +68,7 @@ test "Gemma refuses more than 30 seconds" {
 }
 
 test "no sound gives no words and no engine call" {
-    provide { Gemma.Echo("x"), Parakeet.Echo, TinyAsr.Echo } {
+    provide { Gemma.Echo("x"), Parakeet.Echo, Ears.Echo } {
         provide { moustache.Recognizer.Live } {
             assert moustache.Recognizer.transcribe(.Gemma, [], .None, [])?.text == ""
         }

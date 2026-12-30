@@ -28,7 +28,7 @@ pub fn main() -> u8 {
         moustache.speech.Gemma.Live(moustache.speech.GemmaConfig.from_root(root, root)),
         moustache.speech.Parakeet.Live(moustache.speech.ParakeetConfig.from_root(root, 4)),
         moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(root, 4)),
-        moustache.speech.NoTiny, moustache.Recognizer.Live, moustache.Polisher.Live,
+        moustache.speech.NoEars, moustache.Recognizer.Live, moustache.Polisher.Live,
     } {
         let start = std.sys.Clock.now()
         let result = try start_job(args)

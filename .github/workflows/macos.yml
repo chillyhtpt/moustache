@@ -93,7 +93,7 @@ jobs:
           blood build moustache.mac.main -o "$RUNNER_TEMP/programs/Moustache"
           blood build moustache.maccli.main -o "$RUNNER_TEMP/programs/moustache-cli"
           blood build moustache.pictures.main -o "$RUNNER_TEMP/look"
-      - name: Build the recognizer for TinyASR
+      - name: Build the recognizer for Cohere and TinyASR
         run: engine/build.sh macos "$RUNNER_TEMP/ears"
       - name: Make the application and the disk image
         id: bundle
@@ -116,18 +116,20 @@ jobs:
           open -n -W "$RUNNER_TEMP/out/Moustache.app" --stderr "$RUNNER_TEMP/probe.txt" --args --probe || true
           cat "$RUNNER_TEMP/probe.txt"
           grep -q "^permissions" "$RUNNER_TEMP/probe.txt"
-      - name: TinyASR writes the words of the test recording
+      - name: Cohere and TinyASR write the words of the test recording
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |
           set -euo pipefail
           cli="$RUNNER_TEMP/out/Moustache.app/Contents/MacOS/moustache-cli"
           export MOUSTACHE_DATA_DIR="$RUNNER_TEMP/with a space é"
           "$cli" --version
-          "$cli" models install tinyasr --languages en
+          for model in cohere tinyasr; do
+          "$cli" models install $model --languages en
           "$cli" models
-          "$cli" transcribe --model tinyasr --lang en --mode memo --no-summarize --no-save --format txt pkg/app/look/test-en.wav | tee "$RUNNER_TEMP/words.txt"
+          "$cli" transcribe --model $model --lang en --mode memo --no-summarize --no-save --format txt pkg/app/look/test-en.wav | tee "$RUNNER_TEMP/words.txt"
           # The recognizer for Linux writes the same words.
           grep -qi "ask what you can do for your country" "$RUNNER_TEMP/words.txt"
+          done
       - name: Parakeet, the speakers and Gemma write the words too
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |
@@ -139,6 +141,7 @@ jobs:
           afconvert -f m4af -d aac pkg/app/look/test-en.wav "$RUNNER_TEMP/test.m4a"
           try() { echo "== $*"; "$cli" transcribe --lang en --no-summarize --no-save --format txt "$@" | tee "$RUNNER_TEMP/words.txt"; grep -qi "country" "$RUNNER_TEMP/words.txt" || { echo "::error::No words: $*"; failed=1; }; }
           try --model parakeet --mode memo pkg/app/look/test-en.wav
+          try --model cohere --mode meeting pkg/app/look/test-en.wav
           try --model parakeet --mode meeting pkg/app/look/test-en.wav
           try --model parakeet --mode memo "$RUNNER_TEMP/test.m4a"
           try --model gemma --mode memo pkg/app/look/test-en.wav

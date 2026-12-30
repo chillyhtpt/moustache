@@ -3,7 +3,7 @@ namespace moustache.app
 test "each model writes the text that the user read, and nothing stays on the disk" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
         let words = moustache.voice_text("en") ?? ""
-        // The order of the models is TinyASR, Parakeet, Gemma. The second one misses the last word.
+        // The order of the models is Cohere, Parakeet, Gemma. The second one misses the last word.
         Computer.will_hear([words.clone(), std.text.replace(words, " team?", ""), words.clone()])
         let r = open_rig(EVERY_MODEL)?
         r.press(.Go(.VoiceTest))
@@ -14,7 +14,7 @@ test "each model writes the text that the user read, and nothing stays on the di
         r.press(.StopVoiceTest)
         let page = r.state.voice_test.clone()
         assert page.step == .Done
-        assert [one.engine for one in page.scores] == [.TinyAsr, .Parakeet, .Gemma]
+        assert [one.engine for one in page.scores] == [.Cohere, .Parakeet, .Gemma]
         assert [one.errors for one in page.scores] == [.Some(0), .Some(1), .Some(0)]
         assert dictations()?.is_empty()
     }

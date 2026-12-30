@@ -11,7 +11,7 @@ $began = Get-Date
 . "$PSScriptRoot/desk.ps1"
 
 function Get-Ears { Get-Process moustache-ears -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$dir\*" } }
-# TinyASR runs in its own program. The other models are in Moustache itself.
+# Cohere and TinyASR run in their own program. The other models are in Moustache itself.
 function Get-Megabytes($process) {
   $process.Refresh()
   $sum = $process.PrivateMemorySize64
@@ -35,7 +35,7 @@ function Start-WithModels {
   while ((Get-Date) -lt $end -and -not $app.HasExited -and $high -lt $before + 600) { Start-Sleep -Milliseconds 500; if (-not $app.HasExited) { $high = [math]::Max($high, (Get-Megabytes $app)) } }
   if ($app.HasExited) { throw "Moustache stopped with code $($app.ExitCode) while it loaded its models" }
   Write-Host "Memory: $before MB before the click, $high MB after it"
-  # The small program of TinyASR starts for the first dictation, and then has its model. Without it, a large model must be in Moustache.
+  # The program for Cohere and TinyASR starts for the first dictation, and then has its model. Without it, a large model must be in Moustache.
   $ears = Get-Ears | Select-Object -First 1
   $size = if ($ears) { [math]::Round($ears.PrivateMemorySize64 / 1MB) } else { 0 }
   Write-Host "The recognizer moustache-ears has $size MB"

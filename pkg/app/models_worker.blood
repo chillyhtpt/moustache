@@ -6,7 +6,8 @@ pub fn find_models(root: str, languages: [str]) -> Models needs { std.sys.Fs } {
         gemma: moustache.speech.is_installed(moustache.speech.ModelId.Gemma.files(), root),
         parakeet: moustache.speech.is_installed(moustache.speech.ModelId.Parakeet.files(), root),
         speakers: moustache.speech.is_installed(speaker_files(), root),
-        tiny: moustache.speech.is_installed(moustache.speech.tiny_files(languages), root),
+        tiny: moustache.speech.is_installed(moustache.speech.ears_files(.TinyAsr, languages), root),
+        cohere: moustache.speech.is_installed(moustache.speech.ears_files(.Cohere, languages), root),
     }
 }
 
@@ -30,10 +31,11 @@ priv fn needs_libraries(id: moustache.speech.ModelId, root: str) -> bool needs {
 /// Deletes the files of a model that no engine uses.
 pub fn delete_model(part: moustache.ui.ModelPart, root: str, languages: [str]) -> Vec<News> needs { std.sys.Fs } {
     // The libraries stay, because another model can use them.
-    let ids: Vec<moustache.speech.ModelId> = match part { .Gemma => [.Gemma], .Parakeet => [.Parakeet], .Speakers => [.Segmentation, .Voiceprint], .TinyAsr => [] }
+    let ids: Vec<moustache.speech.ModelId> = match part { .Gemma => [.Gemma], .Parakeet => [.Parakeet], .Speakers => [.Segmentation, .Voiceprint], .TinyAsr | .Cohere => [] }
     let files: Vec<moustache.speech.ModelFile> = []
     for id in ids { files.append_move(id.own_files()) }
-    if part is .TinyAsr { files = moustache.speech.every_tiny_file() }
+    if part is .TinyAsr { files = moustache.speech.every_ears_file(.TinyAsr) }
+    if part is .Cohere { files = moustache.speech.every_ears_file(.Cohere) }
     let out: Vec<News> = []
     if (try moustache.speech.uninstall(files, root)) is .Err(_) { out.push(.Tell(.Said("${moustache.SYSTEM} did not delete the model. Start Moustache again, and then try again."))) }
     out.push(.ModelsAre(find_models(root, languages)))
@@ -44,7 +46,8 @@ pub fn delete_model(part: moustache.ui.ModelPart, root: str, languages: [str]) -
 pub fn install_models(root: str, wanted: Wanted, tell: |move News| -> () from { tell }) needs { moustache.Fetch, moustache.Sha256, std.sys.Fs } {
     let before = find_models(root, wanted.languages)
     let missing: Vec<Vec<moustache.speech.ModelFile>> = []
-    if wanted.tiny && !before.tiny { missing.push(moustache.speech.tiny_files(wanted.languages)) }
+    if wanted.tiny && !before.tiny { missing.push(moustache.speech.ears_files(.TinyAsr, wanted.languages)) }
+    if wanted.cohere && !before.cohere { missing.push(moustache.speech.ears_files(.Cohere, wanted.languages)) }
     if wanted.parakeet && !before.parakeet { missing.push(moustache.speech.ModelId.Parakeet.files()) }
     if wanted.speakers && !before.speakers { missing.push(speaker_files()) }
     if wanted.gemma && !before.gemma { missing.push(moustache.speech.ModelId.Gemma.files()) }

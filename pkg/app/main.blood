@@ -48,7 +48,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             std.os.Libc
             moustache.platform.Pipes.Live
             moustache.Companion.Live
-            moustache.speech.TinyAsr.Live(moustache.speech.TinyConfig.from_root(folders.models, ears_program(program_folder() ?? "")))
+            moustache.speech.Ears.Live(moustache.speech.EarsConfig.from_root(folders.models, ears_program(program_folder() ?? "")))
             moustache.platform.UserLanguages.Live
             moustache.speech.Speakers.Live(moustache.speech.SpeakersConfig.from_root(folders.models, processors))
             moustache.Recognizer.Live

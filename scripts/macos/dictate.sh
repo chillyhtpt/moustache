@@ -45,7 +45,7 @@ wait_until 10 "the dictation key works" shows "The key works"
 save_screen key
 press "Continue"; sleep 1
 press "Finish" || true
-wait_until 240 "TinyASR is here" test -s "$data/models/tinyasr/en-ru-uk.tzf.gz"
+wait_until 240 "Cohere is here" test -s "$data/models/cohere-transcribe-2-nano/cohere-transcribe-2.0-nano-Q4_K_M.gguf"
 sleep 10
 
 note=$PICTURES/note.txt

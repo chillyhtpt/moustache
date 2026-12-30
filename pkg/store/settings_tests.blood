@@ -36,14 +36,14 @@ test "every setting survives the file" {
 test "the default recognizer of the preview 3.0.0 does not stay" {
     let rows: Map<str, str> = Map.new()
     rows.insert("speech.engine", "Gemma")
-    assert settings_of(Fields { values: rows }).speech.engine == .TinyAsr
+    assert settings_of(Fields { values: rows }).speech.engine == .Cohere
 }
 
-test "version 1.0 moves to TinyASR, and its old model goes away only after a test" {
+test "version 1.0 moves to Cohere, and its old model goes away only after a test" {
     let rows: Map<str, str> = Map.new()
     rows.insert("speech.recognizer", "Parakeet")
     let speech = settings_of(Fields { values: rows }).speech
-    assert speech.engine == .TinyAsr && speech.old_model == .DeleteAfterTest
+    assert speech.engine == .Cohere && speech.old_model == .DeleteAfterTest
 }
 
 test "a user of version 1.0 who chose Gemma keeps Gemma" {

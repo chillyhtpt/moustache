@@ -1,15 +1,16 @@
 /// The models on this computer.
 namespace moustache.cli
 
-priv const MODELS: [moustache.speech.ModelId; 5] = [.TinyAsr, .Gemma, .Parakeet, .Segmentation, .Voiceprint]
+priv const MODELS: [moustache.speech.ModelId; 6] = [.Cohere, .TinyAsr, .Gemma, .Parakeet, .Segmentation, .Voiceprint]
 
 /// The name on the command line and in JSON.
 pub fn model_key(id: moustache.speech.ModelId) -> str {
-    match id { .TinyAsr => "tinyasr", .Gemma => "gemma", .Parakeet => "parakeet", .Segmentation => "speaker-turns", .Voiceprint => "speaker-voices" }
+    match id { .Cohere => "cohere", .TinyAsr => "tinyasr", .Gemma => "gemma", .Parakeet => "parakeet", .Segmentation => "speaker-turns", .Voiceprint => "speaker-voices" }
 }
 
 pub fn model_name(id: moustache.speech.ModelId) -> str {
     match id {
+        .Cohere => "Cohere Transcribe 2 Nano (speech)",
         .TinyAsr => "TinyASR (speech, one file for some languages)",
         .Gemma => "Gemma 4 E2B (speech, AI polish and notes)",
         .Parakeet => "Parakeet TDT 0.6B v3 (speech)",
@@ -22,7 +23,7 @@ pub fn model_name(id: moustache.speech.ModelId) -> str {
 pub shareable service Models { fn installed(id: moustache.speech.ModelId) -> bool }
 
 pub layer Models.InFolder(root: str): Models needs { std.sys.Fs } {
-    fn installed(id: moustache.speech.ModelId) -> bool { if id is .TinyAsr { moustache.speech.has_tiny_pack(root) } else { moustache.speech.is_installed(id.files(), root) } }
+    fn installed(id: moustache.speech.ModelId) -> bool { if id is .Cohere | .TinyAsr { moustache.speech.has_language(id, root) } else { moustache.speech.is_installed(id.files(), root) } }
 }
 
 pub layer Models.Fixed(ready: Vec<moustache.speech.ModelId>): Models {
@@ -61,12 +62,12 @@ pub fn models_text(models: [ModelState]) -> str {
     out
 }
 
-/// `languages` is for TinyASR.
+/// `languages` is for Cohere and TinyASR.
 pub fn install_models(key: ModelKey, root: str, languages: [str]) needs { moustache.Fetch, moustache.Sha256, std.sys.Fs, Progress } fails { Fault } {
-    let ids: Vec<moustache.speech.ModelId> = match key { .Tinyasr => [.TinyAsr], .Gemma => [.Gemma], .Parakeet => [.Parakeet], .Speakers => [.Segmentation, .Voiceprint] }
+    let ids: Vec<moustache.speech.ModelId> = match key { .Cohere => [.Cohere], .Tinyasr => [.TinyAsr], .Gemma => [.Gemma], .Parakeet => [.Parakeet], .Speakers => [.Segmentation, .Voiceprint] }
     for id in ids {
         let name = model_name(id)
-        let files = if id is .TinyAsr { moustache.speech.tiny_files(languages) } else { id.files() }
+        let files = if id is .Cohere | .TinyAsr { moustache.speech.ears_files(id, languages) } else { id.files() }
         if moustache.speech.is_installed(files, root) {
             Progress.say("$name is already installed.")
             continue

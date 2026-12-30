@@ -69,7 +69,7 @@ test "the spare engine writes the saved sound when the first engine fails" {
         let r = open_rig_with(.Gemma, EVERY_MODEL)?
         r.press(.AcceptBanner)
         assert dictations()?[0].heard == "words before the crash"
-        assert dictations()?[0].engine == .Some(.Parakeet)
+        assert dictations()?[0].engine == .Some(.Cohere)
     }
 }
 

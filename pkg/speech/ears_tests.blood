@@ -3,23 +3,23 @@ namespace moustache.speech
 priv const NL_FILE: str = "nl-sv-no-da-is-af.tzf.gz"
 
 test "each language pack has a fixed address, a size and a complete SHA-256" {
-    for file in every_tiny_file() {
+    for file in every_ears_file(.TinyAsr) {
         assert file.url.starts_with("https://huggingface.co/TelegramMessenger/TinyASR/resolve/") && !file.url.contains("/main/") && file.url.ends_with(file.name)
         assert file.size > 1_000_000 && file.sha256.len == 64 && std.enc.is_lower_hex(file.sha256)
     }
 }
 
 test "Dutch and English get their two files and the shared files" {
-    let names = [f.name.clone() for f in tiny_files(["nl", "en"])]
+    let names = [f.name.clone() for f in ears_files(.TinyAsr, ["nl", "en"])]
     assert names == ["silero_vad.onnx.gz", "tinylid.bin.gz", NL_FILE, "en-ru-uk.tzf.gz"]
 }
 
 test "two languages in one file need one download" {
-    assert tiny_files(["fr", "de"]).len() == 3
-    assert tiny_files(["nl", "sv", "nl"]).len() == 3
+    assert ears_files(.TinyAsr, ["fr", "de"]).len() == 3
+    assert ears_files(.TinyAsr, ["nl", "sv", "nl"]).len() == 3
 }
 
-test "a language without a file adds nothing" { assert tiny_files(["xx"]).len() == 2 && !tiny_knows("xx") }
+test "a language without a file adds nothing" { assert ears_files(.TinyAsr, ["xx"]).len() == 2 && !tiny_knows("xx") }
 
 test "the languages of the computer become the languages of the user" {
     assert languages_for(["nl-NL", "en-US", "nl-BE"]) == ["nl", "en"]
@@ -29,7 +29,7 @@ test "the languages of the computer become the languages of the user" {
 }
 
 test "a request has the form that the recognizer reads" {
-    let bytes = ears_request(7, ["nl"], [0.0, 1.0, -1.0])
+    let bytes = ears_request(.TinyAsr, 7, ["nl"], [0.0, 1.0, -1.0])
     let list = "nl=$NL_FILE"
     assert bytes[0] == 114
     assert bytes[1].to_u64() == 6 + list.len() + 6
@@ -55,4 +55,13 @@ test "an answer for another question, an error and noise are errors" {
 
 test "a language that the user did not choose has its name in the answer" {
     assert heard_by_ears("{\"id\":1,\"language\":\"nl\",\"other\":\"de\",\"words\":[]}", 1)?.other_language == .Some("de")
+}
+
+test "Cohere needs one file for its languages, and a file of TinyASR for another language" {
+    let shared = ["cohere-transcribe-2.0-nano-Q4_K_M.gguf", "silero_vad.onnx.gz", "tinylid.bin.gz"]
+    assert [f.name.clone() for f in ears_files(.Cohere, ["nl", "en"])] == shared
+    let files = ears_files(.Cohere, ["nl", "ru"])
+    assert files.len() == 4 && files[3].name == "en-ru-uk.tzf.gz"
+    // All files of a model are in its folder, because the program opens only that folder.
+    for file in files { assert file.folder("/m") == "/m/cohere-transcribe-2-nano" }
 }

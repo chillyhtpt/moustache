@@ -23,8 +23,8 @@ pub struct WindowLimits {
 
 pub fn WindowLimits.of(engine: moustache.Engine) -> WindowLimits {
     match engine {
-        // TinyASR divides long sound itself. The same parts as Parakeet keep the words of a long dictation on time.
-        .TinyAsr | .Parakeet => WindowLimits {
+        // Cohere and TinyASR divide long sound themselves. The same parts as Parakeet keep the words of a long dictation on time.
+        .Cohere | .TinyAsr | .Parakeet => WindowLimits {
             whole: seconds_of_audio(25), longest: seconds_of_audio(24), earliest_cut: seconds_of_audio(14),
             latest_cut: seconds_of_audio(22),
         },

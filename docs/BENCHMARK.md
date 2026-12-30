@@ -4,18 +4,17 @@ Date: 2026-12-30.
 
 ## Result
 
-TinyASR is the smallest and the fastest model in this test, but it makes more errors than Parakeet in Dutch.
-The limit for a new standard model was a maximum of 1.0 percentage point more errors than Parakeet in Dutch.
-TinyASR has 1.86 percentage points more errors. Thus this version is not released with TinyASR as the standard.
+Cohere Transcribe 2.0 Nano is the standard model of the next version. It makes the fewest errors of the small models in Dutch and in English.
+Moustache finds each change of language at a pause. Thus a recording with Dutch and English has almost as few errors as a recording with one language.
 
-Cohere Transcribe 2.0 Nano makes the fewest errors of the small models. It is a candidate for the standard model.
+TinyASR is smaller and faster, but it makes more errors than Parakeet in Dutch: 1.86 percentage points. The limit was 1.0. TinyASR stays a choice in Settings.
 
 ## Method
 
 - The recordings are the public test set of FLEURS. Each model gets the same recordings.
 - The computer is a standard Linux processor of GitHub Actions, without a graphics card.
 - The word error rate (WER) is the number of wrong, missing and extra words, divided by the number of correct words. Case and punctuation do not count.
-- TinyASR finds the language itself, Dutch or English, as in Moustache.
+- TinyASR and Parakeet v3 find the language themselves. In the first two tables, blood-stt gets the language for the other models.
 - The time is the time for all recordings. Two runs can be on different computers, so a small difference in time has no meaning.
 
 The workflow `.github/workflows/benchmark.yml` does this test.
@@ -50,7 +49,25 @@ This test uses 240 recordings for each language.
 Parakeet v3 uses the program of Moustache. The other models use blood-stt.
 The first version of Cohere Transcribe is not in the table, because blood-stt cannot run it. Nemotron 3.5 was not measured.
 
+## Two languages
+
+In this test each model finds the language itself. "Dutch and English" is one recording with a Dutch and an English sentence, and half a second between them.
+The settings of Moustache were chosen with the first 120 recordings. The 115 other recordings have other sentences, and were used only to check the result.
+
+| Model | Dutch | English | Dutch and English | Other sentences | Memory |
+| --- | --: | --: | --: | --: | --: |
+| Cohere Transcribe 2.0 Nano in Moustache | 5.38% | 4.82% | 5.56% | 6.41% | 736 MB |
+| Cohere Transcribe 2.0 Nano in blood-stt | 5.21% | 4.82% | 17.05% | 19.21% | 753 MB |
+| Cohere Transcribe 2.0 in blood-stt | 3.64% | 3.74% | 15.97% | - | 3,241 MB |
+| Parakeet Ultra in blood-stt | 7.02% | 5.26% | 10.71% | 11.42% | 991 MB |
+| TinyASR in Moustache | 11.95% | 8.51% | 10.69% | 12.08% | 192 MB |
+| Parakeet v3 in Moustache | 9.34% | 7.28% | 38.38% | - | 1,296 MB |
+
+Each one-language test has 240 recordings. In 6 of the 235 mixed recordings, Cohere in Moustache has more than 35% errors.
+
 ## Limits of this test
+
+- The mixed recordings have a pause between the languages. A change of language without a pause, or an English word in a Dutch sentence, was not measured.
 
 - FLEURS has sentences that people read aloud. A dictation or a meeting has another kind of speech.
 - The test has no names and terms of a user, and no dictionary.

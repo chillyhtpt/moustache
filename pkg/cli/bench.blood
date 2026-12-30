@@ -37,13 +37,15 @@ pub struct BenchRow { pub setup: str, pub wall_ms: u64, pub outcome: Outcome }
 @derive(Eq)
 priv struct Setup { name: str, engine: BenchEngine, dictionary: bool }
 
-priv const SETUPS: [Setup; 6] = [
+priv const SETUPS: [Setup; 8] = [
     Setup { name: "1-parakeet", engine: .Parakeet, dictionary: false },
     Setup { name: "2-parakeet-dict", engine: .Parakeet, dictionary: true },
     Setup { name: "3-gemma", engine: .Gemma, dictionary: false },
     Setup { name: "4-gemma-dict", engine: .Gemma, dictionary: true },
     Setup { name: "5-tinyasr", engine: .Tinyasr, dictionary: false },
     Setup { name: "6-tinyasr-dict", engine: .Tinyasr, dictionary: true },
+    Setup { name: "7-cohere", engine: .Cohere, dictionary: false },
+    Setup { name: "8-cohere-dict", engine: .Cohere, dictionary: true },
 ]
 
 /// Removes the times and the speaker names of a transcript.
@@ -169,7 +171,7 @@ pub fn measure_engine(o: BenchOptions, engine: moustache.Engine) -> BenchResult
         dictionary: moustache.text.Dictionary.new(used.clone()), remove_fillers: false,
     }
     let timer = std.time.Timer.start()
-    // Without a language, TinyASR chooses between Dutch and English, as `models install tinyasr` does for a new user.
+    // Without a language, Cohere and TinyASR choose between Dutch and English.
     let spoken: Vec<str> = if language is .Some(code) { [code.clone()] } else { ["nl", "en"] }
     Engines.speak(spoken)
     Engines.prepare(engine) catch { e => fail .Speech(e) }
@@ -234,7 +236,7 @@ priv fn setup_arguments(setup: Setup, o: BenchOptions, home: Home) -> Vec<str> {
     let file = "${o.out_dir}/${setup.name}"
     let args = [
         "--data-dir", home.root.clone(), "bench", "--reference", o.reference.clone(), "--lang", o.lang.clone(),
-        "--engine", match setup.engine { .Gemma => "gemma", .Parakeet => "parakeet", .Tinyasr => "tinyasr" }, "--out", "$file.json", "--transcript-out", "$file.transcript.md",
+        "--engine", match setup.engine { .Gemma => "gemma", .Parakeet => "parakeet", .Tinyasr => "tinyasr", .Cohere => "cohere" }, "--out", "$file.json", "--transcript-out", "$file.transcript.md",
     ]
     if o.dict is .Some(path) { args.append_move(["--dict", path.clone()]) }
     if o.terms is .Some(list) { args.append_move(["--terms", list.clone()]) }
