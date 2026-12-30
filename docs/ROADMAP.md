@@ -2,7 +2,7 @@
 
 Date: 2026-12-30.
 
-## Ready on the branch `tinyasr`, not released
+## New in version 1.1.0
 
 - Cohere Transcribe 2.0 Nano as the standard speech model. TinyASR, Parakeet and Gemma are choices. See [BENCHMARK.md](BENCHMARK.md).
 - A change of language in one recording.

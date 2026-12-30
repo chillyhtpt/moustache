@@ -4,7 +4,7 @@ Date: 2026-12-30.
 
 ## Result
 
-Cohere Transcribe 2.0 Nano is the standard model of the next version. It makes the fewest errors of the small models in Dutch and in English.
+Cohere Transcribe 2.0 Nano is the standard model of version 1.1.0. It makes the fewest errors of the small models in Dutch and in English.
 Moustache finds each change of language at a pause. Thus a recording with Dutch and English has almost as few errors as a recording with one language.
 
 TinyASR is smaller and faster, but it makes more errors than Parakeet in Dutch: 1.86 percentage points. The limit was 1.0. TinyASR stays a choice in Settings.

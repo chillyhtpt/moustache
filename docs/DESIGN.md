@@ -1,6 +1,6 @@
 # Moustache design
 
-Date: 2026-12-26. Status: version 1.0.1.
+Date: 2026-12-30. Status: version 1.1.0.
 
 ## Goal
 
@@ -119,7 +119,7 @@ The main window offers this recording again. Moustache moves the recording to th
 
 | Engine | Runtime | Use |
 | --- | --- | --- |
-| Cohere Transcribe 2.0 Nano | `moustache-ears`, a separate program | Default speech recognition of the next version. One file of 335 MB has 14 languages |
+| Cohere Transcribe 2.0 Nano | `moustache-ears`, a separate program | Default speech recognition. One file of 335 MB has 14 languages |
 | TinyASR | `moustache-ears` | A choice in Settings, with one file for each group of languages. Cohere uses these files for a language that it does not have |
 | Gemma 4 E2B | LiteRT-LM 0.21.0 | AI polish, meeting notes, and speech recognition when the other models cannot do it |
 | Parakeet TDT 0.6B v3 | sherpa-onnx 2.0.3 | Default speech recognition of version 1.0. The spare for Cohere and TinyASR |

@@ -74,7 +74,7 @@ moustache-cli status
 Each release has a file with the SHA-256 value and an attestation of its source:
 
 ```powershell
-gh attestation verify .\Moustache_1.0.1_x64-setup.exe -R chillyhtpt/moustache
+gh attestation verify .\Moustache_1.1.0_x64-setup.exe -R chillyhtpt/moustache
 ```
 
 ## For developers

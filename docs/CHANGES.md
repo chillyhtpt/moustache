@@ -1,4 +1,4 @@
-## Next version (not released)
+## New in 1.1.0
 
 - Moustache uses Cohere Transcribe 2.0 Nano for speech. It makes fewer errors than Parakeet in Dutch and in English, and it uses less memory.
 - You can change the language in one dictation. Make a short pause between the two languages.
