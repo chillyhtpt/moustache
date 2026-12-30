@@ -14,7 +14,8 @@ Date: 2026-12-30.
 
 ## Known limit
 
-- The engine does not tell when Cohere heard each word. Moustache makes an estimate. In a meeting, words near a change of speaker can get the wrong speaker.
+- The engine does not tell when Cohere heard each word. Moustache makes an estimate. Moustache separates the speakers before the model hears them, so this has an effect only when persons speak at the same time.
+  A test with one recording of eight turns had each sentence with the correct speaker turn. A real meeting was not tested.
 
 ## Ideas, not decided
 
