@@ -4,20 +4,17 @@ Date: 2026-12-30.
 
 ## Ready on the branch `tinyasr`, not released
 
-- TinyASR as a speech model, with a file for each group of languages.
+- Cohere Transcribe 2.0 Nano as the standard speech model. TinyASR, Parakeet and Gemma are choices. See [BENCHMARK.md](BENCHMARK.md).
+- A change of language in one recording.
 - The choice of languages in setup, and an offer to add a language.
 - A safe change from the model of version 1.0.
 - The tour after setup.
 - The page "Test my voice".
 - `moustache-cli bench` reads M4A files.
 
-## Decision for the owner
+## Known limit
 
-TinyASR did not reach the limit for Dutch. See [BENCHMARK.md](BENCHMARK.md). There are three options:
-
-1. **Cohere Transcribe 2.0 Nano as the standard.** It makes about half of the errors of TinyASR in Dutch. It knows 14 languages, and its file has 335 MB.
-2. **Parakeet stays the standard.** TinyASR is a choice in Settings for a computer with little memory.
-3. **TinyASR as the standard,** with more errors in Dutch than version 1.0.
+- The engine does not tell when Cohere heard each word. Moustache makes an estimate. In a meeting, words near a change of speaker can get the wrong speaker.
 
 ## Ideas, not decided
 

@@ -108,9 +108,9 @@ test "status and models tell what is missing" {
         let status = std.json.decode<Status>(std.sys.Stdio.Capture.stdout_text()?)?
         assert status.meetings == 0
         assert status.data_problem == .None
-        assert [m.installed for m in status.models] == [false, false, true, false, false]
+        assert [m.installed for m in status.models] == [false, false, false, true, false, false]
         assert run_words(["models"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("[missing]    Gemma")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("[missing]    Cohere")
     }
 }
 

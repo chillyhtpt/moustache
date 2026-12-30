@@ -1,7 +1,9 @@
 ## Next version (not released)
 
-- Moustache can use TinyASR of Telegram for speech. It is much smaller than Parakeet, and it uses much less memory.
-- Setup asks which languages you speak. It starts with the languages of your Windows, and downloads only their files.
+- Moustache uses Cohere Transcribe 2.0 Nano for speech. It makes fewer errors than Parakeet in Dutch and in English, and it uses less memory.
+- You can change the language in one dictation. Make a short pause between the two languages.
+- You can select TinyASR of Telegram in Settings. It is the smallest model.
+- Setup asks which languages you speak. It starts with the languages of your Windows, and downloads only the files that they need.
 - When you speak a language that has no file yet, Moustache offers to add it.
 - An update from version 1.0 changes the speech model in a safe way. Moustache deletes the old model only after the new model wrote the words of a test recording on your computer.
 - You can still select Parakeet or Gemma in Settings. Moustache downloads the model again when it is not on your computer.

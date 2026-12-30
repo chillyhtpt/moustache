@@ -119,9 +119,10 @@ The main window offers this recording again. Moustache moves the recording to th
 
 | Engine | Runtime | Use |
 | --- | --- | --- |
-| TinyASR | `moustache-ears`, a separate program | Default speech recognition on the branch `tinyasr`, with one file for each group of languages |
+| Cohere Transcribe 2.0 Nano | `moustache-ears`, a separate program | Default speech recognition of the next version. One file of 335 MB has 14 languages |
+| TinyASR | `moustache-ears` | A choice in Settings, with one file for each group of languages. Cohere uses these files for a language that it does not have |
 | Gemma 4 E2B | LiteRT-LM 0.21.0 | AI polish, meeting notes, and speech recognition when Parakeet cannot do it |
-| Parakeet TDT 0.6B v3 | sherpa-onnx 2.0.3 | Default speech recognition of version 1.0. The spare for TinyASR |
+| Parakeet TDT 0.6B v3 | sherpa-onnx 2.0.3 | Default speech recognition of version 1.0. The spare for Cohere and TinyASR |
 
 The user selected Parakeet as the default for speech on 2026-12-25.
 The runtimes are not in the installer. They come with the models, in the folder `models/libraries`. Moustache loads a runtime at its first use.
@@ -132,10 +133,15 @@ Google publishes a FLEURS word error rate of 0.09 for Gemma 4 E2B. Google does n
 A benchmark on 2026-12-23 compared the two engines on 120 public Dutch FLEURS recordings (21 minutes) on a GitHub processor.
 Parakeet had a word error rate of 11.7% in 94 seconds. Gemma had 14.4% in 396 seconds.
 
-### TinyASR
+### Cohere and TinyASR
 
-TinyASR is a set of small speech models of Telegram. `engine/ears.blood` uses it through blood-stt, at one fixed commit.
+`engine/ears.blood` uses both models through blood-stt, at one fixed commit. TinyASR is a set of small speech models of Telegram.
 Moustache starts `moustache-ears` for the first dictation, and talks to it through its standard input and output. A crash of this program does not stop Moustache.
+When the user has more than one language, `moustache-ears` divides the recording at each pause of 0.28 seconds or more.
+The language detector gives the chance of each language for each piece. The program selects the most probable row of languages, and each change has a cost.
+Then the model hears each part in its own language. This prevents that a model leaves out the sentence in the other language.
+blood-stt does not give the time of a word for Cohere. Each word gets a share of the speech time, by its length.
+Only one of the two models is in the memory.
 `moustache-ears` needs a processor with AVX2. Without AVX2 the test recording fails, and Moustache uses Parakeet.
 
 `pkg/speech/packs.blood` has the files of all languages. Moustache downloads only the files for the languages in the settings.
@@ -143,11 +149,11 @@ At the first start it takes the languages of the Windows display and of the keyb
 
 An update from version 1.0 has these steps:
 
-1. Moustache reads the old settings. Parakeet was the standard, so it changes to TinyASR. A user of Gemma keeps Gemma.
-2. It downloads TinyASR, and compares the size and the SHA-256 of each file. The old model does the work during this time.
-3. It writes the words of the recording `test-en.wav` with TinyASR.
+1. Moustache reads the old settings. Parakeet was the standard, so it changes to Cohere. A user of Gemma keeps Gemma.
+2. It downloads Cohere, and compares the size and the SHA-256 of each file. The old model does the work during this time.
+3. It writes the words of the recording `test-en.wav` with Cohere.
 4. After a good result it deletes Parakeet, when no dictation, meeting or import runs. It never deletes Gemma.
-5. After a bad result it selects Parakeet in the settings, and downloads it when it is not there. The user can select TinyASR again.
+5. After a bad result it selects Parakeet in the settings, and downloads it when it is not there. The user can select Cohere again.
 
 A new installation and a new language get the same test. A normal start does not, because the test keeps the model in the memory.
 
