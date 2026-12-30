@@ -346,3 +346,4 @@ A file name in the "Evidence" column is a test file, unless the text says someth
 - The compiler needs more than 1.3 GB of memory to write the Windows code of the app or of the command line. The Linux server stopped both builds at this limit. Only the smaller programs `moustache.platform.probe.main` and `moustache.speech.check.main` gave Windows code there.
 - `blood test` for `pkg/store`, `pkg/app` and `pkg/core` also exceeds this limit. Test each file of `pkg/store` and `pkg/app` separately. `pkg/core` has no tests of its own.
 - The version for the Mac is a test version. See "macOS".
+- A copy that came from version 1.0 through "Update now" keeps the uninstaller of that version. After an uninstall, the three new files stay in the folder of the program: `moustache-ears.exe`, `moustache-ears-licenses.txt` and `test-en.wav`.

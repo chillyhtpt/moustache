@@ -78,6 +78,16 @@ test "a model that is new gets its test, and a normal start does not" {
     }
 }
 
+test "the download is ready without a model that the user does not have" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
+        let r = open_updated(Models { parakeet: true })?
+        r.send(.Tell(.DownloadIs(.Running { done: 1, total: 37 })))
+        assert !(r.state.download is .Ready)
+        r.send(.ModelsAre(Models { parakeet: true, tiny: true }))
+        assert r.state.download is .Ready
+    }
+}
+
 test "Gemma is never deleted by an update" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.None, moustache.store.Store.Live(.Memory), Computer.InMemory, MeetingSound.OfComputer, Tapes.InMemory, Switch.Live } {
         let r = open_updated(EVERY_MODEL)?
