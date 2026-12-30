@@ -16,6 +16,11 @@ on:
         type: string
         default: '["ears", "cli:parakeet", "stt:cohere-2-nano", "stt:cohere-2", "stt:cohere-1", "stt:whisper-turbo", "stt:whisper-large-v3", "stt:parakeet-ultra"]'
 
+      languages:
+        description: "JSON list: nl, en, and mix (a Dutch and an English sentence in one recording)"
+        type: string
+        default: '["nl", "en"]'
+
 permissions:
   contents: read
 
@@ -69,7 +74,7 @@ jobs:
       fail-fast: false
       matrix:
         engine: ${{ fromJSON(inputs.engines) }}
-        language: [nl, en]
+        language: ${{ fromJSON(inputs.languages) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

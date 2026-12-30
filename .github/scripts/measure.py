@@ -1,9 +1,12 @@
-"""Measures one recognizer on public recordings (FLEURS, CC BY 4.0): measure.py ENGINE nl|en COUNT WORK
+"""Measures one recognizer on public recordings (FLEURS, CC BY 4.0): measure.py ENGINE nl|en|mix COUNT WORK
 
 ENGINE is one of these:
   ears         moustache-ears with Dutch and English allowed, so its language detection is in the result
   cli:NAME     moustache-cli with the model NAME, as a user starts it
-  stt:NAME     another model in the program of blood-stt, from the list below
+  stt:NAME     another model in the program of blood-stt, from the list below. It gets the language
+  stt:NAME:auto  the same, but the model finds the language itself
+
+"mix" has a Dutch and an English sentence in each recording, in turn with Dutch first and with English first.
 
 Each recording is a request of its own. The result is WORK/result.json, and one line for the summary.
 """
@@ -76,6 +79,37 @@ def timed(command):
 
 
 def recordings(code, count, work):
+    return mixed(count, work) if code == "mix" else single(code, count, work / code)
+
+
+def seconds_of(sound):
+    with wave.open(str(sound)) as file:
+        return file.getnframes() / file.getframerate()
+
+
+def mixed(count, work):
+    """Two sentences with half a second between them. At most 28 seconds, so each model hears them in one piece."""
+    dutch, english = single("nl", count * 2, work / "nl"), single("en", count * 2, work / "en")
+    chosen = []
+    for pair in zip(dutch, english):
+        if len(chosen) == count:
+            break
+        if sum(seconds_of(sound) for sound, _ in pair) > 27.5:
+            continue
+        first, second = pair if len(chosen) % 2 == 0 else pair[::-1]
+        sound = work / f"mix{len(chosen):04}.wav"
+        with wave.open(str(sound), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", ""))
+            for i, (part, _) in enumerate((first, second)):
+                if i:
+                    out.writeframes(bytes(16000))
+                with wave.open(str(part)) as file:
+                    out.writeframes(file.readframes(file.getnframes()))
+        chosen.append((sound, f"{first[1]} {second[1]}"))
+    return chosen
+
+
+def single(code, count, work):
     name, sha256 = SOUND[code]
     archive = get(f"{FLEURS}/{name}/audio/test.tar.gz", sha256, work / "sound" / "test.tar.gz")
     subprocess.run(["tar", "-xzf", archive, "-C", work / "sound"], check=True)
@@ -96,6 +130,9 @@ def recordings(code, count, work):
 def main():
     engine, code, count, work = sys.argv[1], sys.argv[2], int(sys.argv[3]), pathlib.Path(sys.argv[4])
     kind, _, name = engine.partition(":")
+    name, _, how = name.partition(":")
+    if kind == "stt" and code == "mix" and how != "auto":
+        raise SystemExit("A mixed recording has no single language: use :auto")
     clips = recordings(code, count, work)
     programs, models = work / "programs", work / "models"
     result = {"engine": engine, "language": code, "clips": len(clips)}
@@ -112,7 +149,7 @@ def main():
             began = time.monotonic()
             answer = ears.hear(data)
             seconds += time.monotonic() - began
-            wrong_language += answer["language"] != code
+            wrong_language += code != "mix" and answer["language"] != code
             found.append(answer["text"])
         status = pathlib.Path(f"/proc/{ears.process.pid}/status").read_text()
         result |= {"seconds": round(seconds, 1), "memory_mb": int(re.search(r"VmHWM:\s+(\d+)", status)[1]) // 1024, "wrong_language": wrong_language}
@@ -120,7 +157,7 @@ def main():
     elif kind == "stt":
         path, sha256 = GGUF[name]
         model = get(f"https://huggingface.co/handy-computer/{path}", sha256, models / path.rsplit("/", 1)[1])
-        start = [programs / "blood-stt", "file", model, models / "silero_vad.onnx.gz", f"language={code}"]
+        start = [programs / "blood-stt", "file", model, models / "silero_vad.onnx.gz", *([] if how == "auto" else [f"language={code}"])]
         _, load, _ = timed([*start, clips[0][0]])
         text, seconds, memory = timed([*start, *(sound for sound, _ in clips)])
         found = text.split("\n")[: len(clips)]
