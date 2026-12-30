@@ -12,6 +12,7 @@ pub layer Permissions.Mac(): Permissions needs { MacSystem } {
         })
     }
     fn ask(what: MacPermission) { if std.os.target() is .MacOs { MacSystem.ask(what.number()) } }
+    fn stop_waiting() { if std.os.target() is .MacOs { MacSystem.stop_waiting() } }
 }
 
 priv fn allowed_from(answer: i32) -> Allowed { match answer { 0 => .NotAsked, 1 => .Yes, _ => .No } }

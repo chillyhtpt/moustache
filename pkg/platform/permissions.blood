@@ -26,10 +26,13 @@ pub shareable service Permissions {
     fn state() -> Option<MacAccess>
     /// Shows the question of macOS, or opens its settings when it does not ask again.
     fn ask(what: MacPermission)
+    /// Moustache ends: nothing waits for the answer of the user any more.
+    fn stop_waiting()
 }
 
 /// Windows and Linux.
 pub layer Permissions.None: Permissions {
     fn state() -> Option<MacAccess> { .None }
     fn ask(_what: MacPermission) {}
+    fn stop_waiting() {}
 }

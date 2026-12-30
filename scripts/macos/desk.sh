@@ -22,7 +22,7 @@ wait_until() {
 copies() { pgrep -f "^$program" || true; }
 is_running() { [ -n "$(copies)" ]; }
 # A test before this one can leave its copy when it fails.
-end_old_copy() { pkill -f "/Moustache.app/Contents/MacOS/Moustache" && sleep 2 || true; }
+end_old_copy() { pkill -f "/Moustache.app/Contents/MacOS/Moustache" && sleep 2 || true; killall UserNotificationCenter 2> /dev/null || true; }
 has_ended() { [ -z "$(copies)" ]; }
 
 # Each start goes through `open`, as the Finder does it. Only then macOS sees Moustache as the program that asks.

@@ -53,10 +53,12 @@ jobs:
           PACKAGES: ${{ matrix.work }}
         run: |
           set -uo pipefail
-          # The test programs are not in an application bundle, so they get the folder of the libraries. The compiler does
-          # not give DYLD_LIBRARY_PATH to them.
-          sed -i.old "s|-Wl,-rpath,@loader_path/../Frameworks|&\", \"-Wl,-rpath,$PWD/pkg/speech/native/macos|" pkg/speech/package.blood
-          grep "macos: Link" pkg/speech/package.blood
+          # The test programs are not in an application bundle, so @rpath does not find the libraries. Here the libraries
+          # tell their complete path to the linker.
+          for name in liblitert-lm.dylib libsherpa-onnx-c-api.dylib; do
+            file="$PWD/pkg/speech/native/macos/$name"
+            install_name_tool -id "$file" "$file" && codesign --force --sign - "$file"
+          done
           failed=()
           for p in $PACKAGES; do
             echo "== $p"

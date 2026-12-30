@@ -148,6 +148,7 @@ pub fn run(folders: moustache.platform.Folders, start: StartMode, problem: Optio
         if problem is .Some(text) { owner.carry(lines, .Tell(.Said(text.clone()))) }
         while owner.turn(lines) {}
         owner.desk.state.main_open = false
+        moustache.platform.Permissions.stop_waiting()
         moustache.platform.Keyboard.stop()
         moustache.platform.NotificationArea.hide()
         mark_running(folders.data, std.sys.Clock.wall(), "saves its data and ends")

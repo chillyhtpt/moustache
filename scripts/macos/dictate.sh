@@ -14,6 +14,8 @@ hold() { look key 0x3D 0x80040 on; }
 release() { look key 0x3D 0x80040 off; }
 
 end_old_copy
+# As after an installation, so the setup opens. The models can stay.
+rm -rf "$data/data"
 allow || fail "This runner does not let the test give permissions"
 probe
 [[ $(permissions) == *"accessibility Allowed.Yes"* ]] || fail "The permission does not count"
@@ -25,12 +27,6 @@ echo "$sound"
 
 start_app
 wait_until 30 "the window opens" has_window
-sleep 6
-press "Settings" || fail "There is no button for the settings"
-sleep 1
-press "Help and data" || fail "There is no button for help"
-sleep 1
-press "Start setup" || fail "The setup does not start again"
 wait_until 10 "the setup opens" shows "Which languages"
 press "Continue"
 wait_until 10 "the step for the microphone opens" shows "Can Moustache hear you"

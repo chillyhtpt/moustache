@@ -228,13 +228,18 @@ static AudioStreamBasicDescription mono(double rate) {
                                          .mBytesPerPacket = 4, .mFramesPerPacket = 1, .mBytesPerFrame = 4, .mChannelsPerFrame = 1, .mBitsPerChannel = 32};
 }
 
-// The first use of the microphone shows the question of macOS. The worker waits for the answer.
+static _Atomic bool g_ends;
+
+/// Moustache ends, so no worker waits for an answer of the user any more.
+void moustache_platform_mac_stop_waiting(void) { atomic_store(&g_ends, true); }
+
+// The first use of the microphone shows the question of macOS. The worker waits for the answer, or for the end.
 static bool may_use_microphone(void) {
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
     if (status == AVAuthorizationStatusNotDetermined) {
         dispatch_semaphore_t answered = dispatch_semaphore_create(0);
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) { (void)granted; dispatch_semaphore_signal(answered); }];
-        dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+        while (!atomic_load(&g_ends) && dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0) {}
         status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
     }
     return status == AVAuthorizationStatusAuthorized;

@@ -12,6 +12,7 @@ pub shareable extern service MacSystem {
     fn unlock() = "moustache_platform_mac_unlock"
     fn access(which: u32) -> i32 = "moustache_platform_mac_access"
     fn ask(which: u32) = "moustache_platform_mac_ask"
+    fn stop_waiting() = "moustache_platform_mac_stop_waiting"
     fn login_item() -> i32 = "moustache_platform_mac_login_item"
     fn set_login_item(on: u32) -> i32 = "moustache_platform_mac_set_login_item"
     fn is_dark() -> u32 = "moustache_platform_mac_is_dark"
